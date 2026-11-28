@@ -500,6 +500,7 @@ Purgeon --help
 
 **Options:**
 - `--preset` is `quick`, `standard` (the default) or `deep`.
+- Use --list-snapshots --json for a list of saved snapshots that scripts and local AI can read. It returns IDs, names, dates and depth settings, not the files or registry entries inside the snapshots.
 - A snapshot is named by its id, its name, or `latest`. Compare two snapshots, or one with `now`.
 - `--report` saves a comparison as HTML, JSON or plain text, depending on the file extension.
 - `--monitor` runs an installer, waits for it and saves the recording under Monitored Programs, with live tracking as administrator.

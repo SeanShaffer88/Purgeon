@@ -38,6 +38,8 @@ const invalid = [
   ['missing monitor name', ['--monitor', 'C:\\setup.exe', '--name'], /Give --name a value/],
   ['missing autostart value', ['--autostart'], /Use --autostart/],
   ['invalid autostart value', ['--autostart', 'maybe'], /Use --autostart/],
+  ['repeated list JSON flag', ['--list-snapshots', '--json', '--JSON'], /only once/],
+  ['unexpected list JSON flag value', ['--list-snapshots', '--json', 'true'], /Unexpected argument/],
   ['extra list argument', ['--list-snapshots', 'extra'], /Unexpected argument/],
   ['option before command', ['--preset', 'quick', '--snapshot', 'Before'], /Unknown command/],
   ['dash-prefixed value', ['--snapshot', '-Before'], /Unknown option/],
@@ -74,6 +76,7 @@ test('parses every documented operation and preserves names and paths', () => {
     [['--compare', 'Before', 'now', '--report', 'C:\\Reports\\my changes.json'], '--compare', ['Before', 'now'], { '--report': 'C:\\Reports\\my changes.json' }],
     [['--compare', 'Before', 'After'], '--compare', ['Before', 'After'], {}],
     [['--list-snapshots'], '--list-snapshots', [], {}],
+    [['--list-snapshots', '--JSON'], '--list-snapshots', [], { '--json': true }],
     [['--monitor', 'C:\\Downloads\\My setup.exe', '--name', 'My Program'], '--monitor', ['C:\\Downloads\\My setup.exe'], { '--name': 'My Program' }],
     [['--maintenance'], '--maintenance', [], {}],
     [['--autostart', 'ON'], '--autostart', ['ON'], {}],
@@ -110,6 +113,33 @@ test('valid requests initialize once before accessing their operation', async ()
   await runCli(['--list-snapshots'], async () => { calls.push('initialize'); });
   assert.deepEqual(calls, ['initialize', 'list']);
   assert.match(output, /No snapshots yet/);
+});
+
+test('snapshot listing emits structured metadata only without opening snapshot files', async () => {
+  const newest = { id: '2', name: 'New test', created: '2026-01-02', preset: 'quick' };
+  const older = { id: '1', name: 'Old test', created: '2026-01-01', preset: 'deep' };
+  let files = [...[1, 2].map((id) => ({ file: true, name: id + '.json' })), { file: true, name: '2.snap' }];
+  let output = '';
+  const reads = [];
+  setSys({
+    makeDir: async () => {},
+    readDir: async () => files,
+    readText: async (file) => {
+      reads.push(file);
+      const match = file.match(/([12])\.json$/);
+      assert.ok(match, 'must only open the metadata files');
+      return JSON.stringify({ ...(+match[1] === 2 ? newest : older), unrelated: 'redacted' });
+    },
+    print: async (text) => { output = text; },
+    quit: async (code) => { assert.equal(code, 0); },
+  });
+  await runCli(['--list-snapshots', '--json'], () => snapshots.setRoot('C:\\unused\\snapshots'));
+  assert.deepEqual(JSON.parse(output), { ok: true, output: [newest, older], code: 0 });
+  assert.equal(reads.length, 2);
+  files = [];
+  await runCli(['--list-snapshots', '--JSON']);
+  assert.deepEqual(JSON.parse(output), { ok: true, output: [], code: 0 });
+  assert.equal(reads.length, 2);
 });
 
 test('snapshot dispatch preserves its name and selected depth', async () => {
