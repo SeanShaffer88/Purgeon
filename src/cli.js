@@ -2,7 +2,7 @@
 //
 //   Purgeon --snapshot "Before installing X" [--preset quick|standard|deep]
 //   Purgeon --compare <before> <after|now> [--report file.html|.json|.txt]
-//   Purgeon --list-snapshots
+//   Purgeon --list-snapshots [--json]
 //   Purgeon --maintenance
 //   Purgeon --monitor "<installer>" [--name "<program name>"]
 //   Purgeon --autostart on|off
@@ -157,6 +157,10 @@ async function run(args) {
   }
   if (cmd === '--list-snapshots') {
     const list = await snapshots.list();
+    if (flag(args, '--json')) {
+      const output = list.map(({ id, name, created, preset }) => ({ id, name, created, preset }));
+      return JSON.stringify({ ok: true, output, code: EXIT_OK }, null, 2) + '\r\n';
+    }
     if (!list.length) return wrap(true, 'No snapshots yet.\r\n');
     const local = (iso) => {
       const t = new Date(iso);

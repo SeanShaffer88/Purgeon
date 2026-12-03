@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Local tools can now list saved snapshots without reading their contents or parsing the display text.
+
 ## 1.6.1 - 2026-11-05
 
 ### Fixed

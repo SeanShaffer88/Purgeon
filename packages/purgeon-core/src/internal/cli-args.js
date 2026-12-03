@@ -3,7 +3,7 @@
 const COMMANDS = {
   '--snapshot': { values: 1, options: ['--preset'], missing: 'Give the snapshot a name: --snapshot "Before installing X"' },
   '--compare': { values: 2, options: ['--report'], missing: 'Name two snapshots to compare, or a snapshot and "now".' },
-  '--list-snapshots': { values: 0, options: [] },
+  '--list-snapshots': { values: 0, options: [], flags: ['--json'] },
   '--monitor': { values: 1, options: ['--name'], missing: 'Name the installer: --monitor "C:\\Downloads\\setup.exe"' },
   '--maintenance': { values: 0, options: [] },
   '--autostart': { values: 1, options: [], missing: 'Use --autostart on or --autostart off.' },
@@ -39,8 +39,13 @@ export function parseCliArgs(args) {
     if (Object.hasOwn(COMMANDS, key) || key === '-h' || key === '/?') {
       throw new Error('Use one command at a time. Run --help on its own for help.');
     }
-    if (!spec.options.includes(key)) throw new Error(`Unknown option "${arg}" for ${command}. Use --help for available options.`);
+    const isFlag = spec.flags?.includes(key);
+    if (!isFlag && !spec.options.includes(key)) throw new Error(`Unknown option "${arg}" for ${command}. Use --help for available options.`);
     if (Object.hasOwn(options, key)) throw new Error(`Use ${key} only once.`);
+    if (isFlag) {
+      options[key] = true;
+      continue;
+    }
     if (!isValue(args[i + 1])) throw new Error(`Give ${key} a value.`);
     options[key] = args[++i];
   }
