@@ -191,6 +191,26 @@ jobs:
             release/
             release-manifest.json
             release-evidence/
+      # upload-artifact v4 finalizes asynchronously; poll with a delay between
+      # attempts so the re-download below does not race the artifact becoming visible.
+      - name: Wait for the build artifact to become visible
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = 'Purgeon-windows'
+          $uri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts?per_page=100"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          for ($attempt = 1; $attempt -le 12; $attempt++) {
+            $found = $false
+            try {
+              $page = Invoke-RestMethod -Uri $uri -Headers $headers
+              $found = [bool]($page.artifacts | Where-Object { $_.name -eq $name -and -not $_.expired })
+            } catch { Write-Host "Artifact lookup attempt $attempt failed: $($_.Exception.Message)" }
+            if ($found) { Write-Host 'Artifact is visible; proceeding to download.'; exit 0 }
+            if ($attempt -lt 12) { Start-Sleep -Seconds 15 }
+          }
+          throw "Artifact $name did not become visible after 12 attempts."
       - name: Re-download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
