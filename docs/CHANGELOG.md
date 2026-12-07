@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.3 - 2026-12-07
+
+### Fixed
+- Release CI waits for the `Purgeon-windows` artifact to become visible before re-downloading (12 attempts, 15s delay between attempts), fixing the intermittent "Artifact not found" tag-run failure (#118).
+
 ## 1.6.2 - 2026-12-07
 
 ### Changed

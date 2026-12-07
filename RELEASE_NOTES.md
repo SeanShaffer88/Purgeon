@@ -1,3 +1,19 @@
+# Purgeon 1.6.3
+
+Windows x64 patch release.
+
+- Release CI now waits for the `Purgeon-windows` build artifact to become visible before re-downloading it, polling up to 12 times with a 15-second delay between attempts. This removes the intermittent "Artifact not found" failure seen when downloading immediately after upload (issue #118).
+
+## Qualification limits
+
+This release is unsigned. Windows may display a publisher warning. Live vendor removal, UAC, Safe Mode, and vendor utilities outliving Purgeon remain unverified.
+
+## Downloads and rollback
+
+Choose `Purgeon-Setup-x64.exe` to install or `Purgeon-Portable-x64.zip` for the portable edition. The ZIP includes the portable executable, LICENSE, and PORTABLE.txt.
+
+---
+
 # Purgeon 1.6.2
 
 Windows x64 patch release.
