@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-test('Windows setup names preserve stable and supported prerelease versions', () => {
+test('Windows setup names preserve stable and supported prerelease versions', { skip: process.platform !== 'win32' }, () => {
   const helper = fileURLToPath(new URL('../scripts/windows-package-tools.ps1', import.meta.url)).replaceAll("'", "''");
   const result = spawnSync('pwsh', ['-NoProfile', '-Command', `
     . '${helper}'

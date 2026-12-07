@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, copyFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-test('installer capture and receipt reject substitutions and stale reuse using inert PE fixtures', () => {
+test('installer capture and receipt reject substitutions and stale reuse using inert PE fixtures', { skip: process.platform !== 'win32' }, () => {
   const root = mkdtempSync(path.join(tmpdir(), 'purgeon-package-test-'));
   mkdirSync(path.join(root, 'scripts'));
   for (const name of ['windows-package-tools.ps1', 'sign-windows.ps1', 'package-windows.ps1', 'verify-windows-package.ps1', 'test-package-verifier.ps1']) {

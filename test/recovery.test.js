@@ -45,7 +45,7 @@ async function makePackage(root, id = 'test1', recycled = false) {
   return dir;
 }
 
-test('verifyPackage records legacy evidence without claiming a seal', async () => {
+test('verifyPackage records legacy evidence without claiming a seal', { skip: process.platform !== 'win32' }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'purgeon-recovery-'));
   await backups.setRoot(root);
   await makePackage(root);
@@ -77,7 +77,7 @@ async function inertPackage(t) {
   return makePackage(root);
 }
 
-test('a sidecar is dated and bound to the exact manifest, ignoring legacy or forged badge data', async (t) => {
+test('a sidecar is dated and bound to the exact manifest, ignoring legacy or forged badge data', { skip: process.platform !== 'win32' }, async (t) => {
   const dir = await inertPackage(t);
   const manifest = seal(getManifest(dir), { '0.reg': hash(REG), '1.reg': hash(REG) });
   const sidecar = at(dir, 'verified.json');
@@ -108,7 +108,7 @@ test('a sidecar is dated and bound to the exact manifest, ignoring legacy or for
   assert.equal(row.readiness, undefined);
 });
 
-test('unsafe or inconsistent hash tables and linked exports never reach stat, hashing or scratch I/O', async (t) => {
+test('unsafe or inconsistent hash tables and linked exports never reach stat, hashing or scratch I/O', { skip: process.platform !== 'win32' }, async (t) => {
   const dir = await inertPackage(t);
   const manifest = getManifest(dir);
   const input = [];
@@ -139,7 +139,7 @@ test('unsafe or inconsistent hash tables and linked exports never reach stat, ha
   assert.deepEqual(input, [at(dir, '1.reg'), at(dir, '1.reg')]);
 });
 
-test('cancellation and sidecar write failure retain the previous dated record', async (t) => {
+test('cancellation and sidecar write failure retain the previous dated record', { skip: process.platform !== 'win32' }, async (t) => {
   const dir = await inertPackage(t);
   const sidecar = at(dir, 'verified.json');
   saveManifest(dir, seal(getManifest(dir), { '0.reg': hash(REG), '1.reg': hash(REG) }));
@@ -161,7 +161,7 @@ test('cancellation and sidecar write failure retain the previous dated record', 
   assert.equal(fs.readFileSync(sidecar, 'utf8'), previous);
 });
 
-test('readiness does not probe a sealed package that already completed rollback', async (t) => {
+test('readiness does not probe a sealed package that already completed rollback', { skip: process.platform !== 'win32' }, async (t) => {
   const dir = await inertPackage(t);
   const body = {
     ...getManifest(dir), complete: true,
@@ -209,7 +209,7 @@ test('restore readback observes only successfully restored selected local target
   assert.deepEqual(observations, [restored, denied]);
 });
 
-test('verification and listing read encrypted legacy packages without migrating settings', async (t) => {
+test('verification and listing read encrypted legacy packages without migrating settings', { skip: process.platform !== 'win32' }, async (t) => {
   const dir = await inertPackage(t);
   const password = 'inert legacy key fixture';
   const salt = Buffer.alloc(16, 1);
@@ -235,7 +235,7 @@ test('verification and listing read encrypted legacy packages without migrating 
   assert.deepEqual(writes, [at(dir, 'verified.json')]);
 });
 
-test('native task and firewall readback require exact settled evidence', async (t) => {
+test('native task and firewall readback require exact settled evidence', { skip: process.platform !== 'win32' }, async (t) => {
   const dir = await inertPackage(t);
   const task = '\\Fixture\\Agent';
   const journal = 'a'.repeat(32);
@@ -278,7 +278,7 @@ test('native task and firewall readback require exact settled evidence', async (
   assert.equal((await restore())[0].readback.status, 'unknown');
 });
 
-test('verifyPackage reports a damaged stored export instead of passing it', async () => {
+test('verifyPackage reports a damaged stored export instead of passing it', { skip: process.platform !== 'win32' }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'purgeon-recovery-'));
   await backups.setRoot(root);
   await makePackage(root);

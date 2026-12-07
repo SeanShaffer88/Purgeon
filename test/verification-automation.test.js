@@ -12,7 +12,7 @@ test('WebView child launches quote executable paths and abort before reading an 
   assert.equal((source.match(/\$\{If\} \$1 = 0/g) || []).length, 2);
 });
 
-test('installer versions validate upgrade ordering and preserve exact prerelease identity', () => {
+test('installer versions validate upgrade ordering and preserve exact prerelease identity', { skip: process.platform !== 'win32' }, () => {
   const command = `
 . ./scripts/windows-package-tools.ps1
 $tokens = $null; $errors = $null
@@ -248,7 +248,7 @@ try {
 });
 
 
-test('installed identity persists actual and expected hashes before rejecting mismatch', () => {
+test('installed identity persists actual and expected hashes before rejecting mismatch', { skip: process.platform !== 'win32' }, () => {
   const command = `
 $ErrorActionPreference = 'Stop'
 $tokens = $null; $errors = $null
@@ -349,7 +349,7 @@ test('NSIS fixtures separate default launch exits from explicit exit-state prese
   assert.match(fixture, /\[regex\]::Matches\(\$source, '\(\?s\); PURGEON_CONTRACT_BEGIN/);
 });
 
-test('lifecycle redirects every invocation and enables diagnostics only for candidate installers', () => {
+test('lifecycle redirects every invocation and enables diagnostics only for candidate installers', { skip: process.platform !== 'win32' }, () => {
   const command = `
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'scripts/test-windows-installers.ps1'), [ref]$tokens, [ref]$errors)

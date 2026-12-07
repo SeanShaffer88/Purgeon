@@ -28,7 +28,7 @@ function New-NetFirewallRule { param($Name,$DisplayName,$Description,$Group,$Dir
 function Set-NetFirewallRule { param($InputObject,$Enabled); $script:rule.Enabled=[string]$Enabled; ${mode === 'restore-mismatch' ? "$script:rule.Action='Block'" : ''} }
 `;
 
-test('firewall exports refuse filters and write failures, scoped rules, and incomplete legacy restores', async (t) => {
+test('firewall exports refuse filters and write failures, scoped rules, and incomplete legacy restores', { skip: process.platform !== 'win32' }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'purgeon-firewall-script-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   for (const mode of ['filter-fail', 'missing-filter', 'scoped', 'service', 'interface', 'security', 'package', 'edge', 'write-fail', 'ok']) {

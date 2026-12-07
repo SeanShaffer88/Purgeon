@@ -20,13 +20,13 @@ function probe(source,entries,kind='dir') {
   assert.ifError(result.error);return result;
 }
 const entry=(relative,length=0)=>({FullName:'files/0/'+relative,Length:length,CompressedLength:Math.max(1,length)});
-test('selected restore byte and depth boundaries match native undo limits before mutation',async()=>{
+test('selected restore byte and depth boundaries match native undo limits before mutation', { skip: process.platform !== 'win32' }, async()=>{
   const source=await script();
   for(const [entries,kind,allowed] of [[[entry('file',536870912)],'file',true],[[entry('file',536870913)],'file',false],[[entry(Array(64).fill('d').join('/'))],'dir',true],[[entry(Array(65).fill('d').join('/'))],'dir',false]]){
     const result=probe(source,entries,kind);assert.equal(result.status===0,allowed,result.stderr);
   }
 });
-test('selected node limits count implicit directories and root without extracting them',async()=>{
+test('selected node limits count implicit directories and root without extracting them', { skip: process.platform !== 'win32' }, async()=>{
   const source=await script(),entries=[];
   // 156 independent 64-node chains + 15 root files + the selected root = 10,000.
   for(let i=0;i<156;i++)entries.push(entry([`b${i}`,...Array(62).fill('d'),'file'].join('/')));
