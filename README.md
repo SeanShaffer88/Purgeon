@@ -590,15 +590,20 @@ npm install
 npm run dev
 ```
 
-`npm test` runs the JavaScript safety tests. Native check commands are in
-[AGENTS.md](AGENTS.md). `npm run dist` builds a single native NSIS bundle.
-For the complete distribution, install both Rust targets with
-`rustup target add i686-pc-windows-msvc x86_64-pc-windows-msvc`, then run
-`npm run dist:windows`. The output directory must be empty; existing files are
-never silently removed. CI runs the native gates on both targets, builds the three
-assets, tests silent install/uninstall on its disposable x64 runner, then downloads
-and verifies the artifact again. A version tag publishes those three files only.
-The internal hash manifest is CI evidence and is not a separate release asset.
+`npm test` runs the JavaScript safety tests. Tests that exercise real Windows
+tools (PowerShell cmdlets, WMI, PE fixtures, Windows environment variables and
+drive-letter paths) declare `{ skip: process.platform !== 'win32' }`, so they
+are skipped automatically on non-Windows hosts and run in full on the Windows
+CI runners; the suite is green on every platform and fully enforced on
+Windows. Native check commands are in [AGENTS.md](AGENTS.md). Windows releases
+are x64-only: `npm run dist:windows` builds exactly `Purgeon-Setup-x64.exe` and
+`Purgeon-Portable-x64.zip`. The output directory must be empty; existing files
+are never silently removed. CI runs the full gate (lint, typecheck, safety
+tests, native fmt/clippy/tests for `x86_64-pc-windows-msvc`), builds the two
+assets, tests silent install/uninstall on its disposable x64 runner, then
+downloads and verifies the artifacts again. A version tag publishes those two
+files only. The internal hash manifest is CI evidence and is not a separate
+release asset.
 
 ## How it works
 

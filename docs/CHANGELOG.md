@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.2 - 2026-12-07
+
+### Changed
+- Windows-only integration tests (PowerShell/WMI/PE fixtures, Windows env vars and drive-letter paths) now declare `{ skip: process.platform !== 'win32' }`, so `npm test` is green on non-Windows hosts while running in full on Windows CI. No test logic or safety contracts changed.
+
+### Fixed
+- README now documents the test gating and the x64-only release assets (`Purgeon-Setup-x64.exe`, `Purgeon-Portable-x64.zip`).
+
 ## Unreleased
 
 - Local tools can now list saved snapshots without reading their contents or parsing the display text.
