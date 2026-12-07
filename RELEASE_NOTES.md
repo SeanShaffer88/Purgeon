@@ -1,3 +1,20 @@
+# Purgeon 1.6.2
+
+Windows x64 patch release.
+
+- The JavaScript safety suite is now green on every host: tests that exercise real Windows tools (PowerShell cmdlets, WMI, PE fixtures, Windows environment variables and drive-letter paths) declare `{ skip: process.platform !== 'win32' }` and are skipped automatically off Windows. They still run in full on the Windows CI runners, so release-blocking coverage is unchanged. No test logic, assertions or safety contracts were modified.
+- Documentation now states the test-gating behavior and the x64-only release shape (`Purgeon-Setup-x64.exe` and `Purgeon-Portable-x64.zip` only).
+
+## Qualification limits
+
+This release is unsigned. Windows may display a publisher warning. Live vendor removal, UAC, Safe Mode, and vendor utilities outliving Purgeon remain unverified.
+
+## Downloads and rollback
+
+Choose `Purgeon-Setup-x64.exe` to install or `Purgeon-Portable-x64.zip` for the portable edition. The ZIP includes the portable executable, LICENSE, and PORTABLE.txt.
+
+---
+
 # Purgeon 1.6.1
 
 Windows x64 patch release focused on Remove AV reliability.
