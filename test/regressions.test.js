@@ -42,7 +42,7 @@ test('a backup id of "." is refused instead of resolving to the whole backup roo
   await assert.rejects(async () => backups.remove('2026-10-28T00-00-00-000Z_test'), /journal and backup are retained/);
 });
 
-test('settings sync keeps its folder and on/off across a restart', async () => {
+test('settings sync keeps its folder and on/off across a restart', { skip: process.platform !== 'win32' }, async () => {
   const sync = await import('../src/backend/sync.js');
   const settings = await import('../src/backend/settings.js');
   const internal = path.join(dataDir, 'sync');

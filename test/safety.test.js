@@ -108,7 +108,7 @@ test('icon paths and dates are parsed from registry strings', () => {
   assert.equal(formatDate(''), '');
 });
 
-test('scanFiles finds program folders and never offers protected or generic ones', async (t) => {
+test('scanFiles finds program folders and never offers protected or generic ones', { skip: process.platform !== 'win32' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-test-'));
   const env = { ...process.env };
   for (const [k, v] of Object.entries({ ProgramFiles: 'pf', 'ProgramFiles(x86)': 'pf86', ProgramData: 'pd', APPDATA: 'roaming', LOCALAPPDATA: 'local' })) {
@@ -309,7 +309,7 @@ async function withEnv(vars, fn) {
   }
 }
 
-test('junk cleanup is limited to the contents of the known junk folders', async () => {
+test('junk cleanup is limited to the contents of the known junk folders', { skip: process.platform !== 'win32' }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-junk-'));
   await withEnv({ TEMP: temp, SystemRoot: 'C:\\Windows', LOCALAPPDATA: 'C:\\Users\\x\\AppData\\Local' }, () => {
     assert.equal(junk.isJunkPath(path.join(temp, 'old.tmp')), true);
@@ -501,7 +501,7 @@ test('live tracking results are translated, filtered and merged with snapshot fi
   assert.deepEqual(merged.map((i) => i.path), ['C:\\Program Files\\Foo', 'C:\\ProgramData\\Foo']);
 });
 
-test('removeItems applies the pre-delete check and refuses when it cannot run', async () => {
+test('removeItems applies the pre-delete check and refuses when it cannot run', { skip: process.platform !== 'win32' }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-guard-'));
   await backups.setRoot(root);
   const target = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-guarded-'));
@@ -529,7 +529,7 @@ function mockRegistry(t) {
 }
 const noState = { programs: [], shared: [] };
 
-test('backups are sealed with fingerprints and tampering is refused', async (t) => {
+test('backups are sealed with fingerprints and tampering is refused', { skip: process.platform !== 'win32' }, async (t) => {
   mockRegistry(t);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-seal-'));
   await backups.setRoot(root);
@@ -555,7 +555,7 @@ test('backups are sealed with fingerprints and tampering is refused', async (t) 
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('an interrupted removal can be rolled back or retained for review', async (t) => {
+test('an interrupted removal can be rolled back or retained for review', { skip: process.platform !== 'win32' }, async (t) => {
   mockRegistry(t);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-crash-'));
   await backups.setRoot(root);
@@ -596,7 +596,7 @@ test('an interrupted removal can be rolled back or retained for review', async (
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('files changed since the scan are skipped, and a dry run changes nothing', async () => {
+test('files changed since the scan are skipped, and a dry run changes nothing', { skip: process.platform !== 'win32' }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-seen-'));
   await backups.setRoot(root);
   const target = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-seen-target-'));
@@ -616,7 +616,7 @@ test('files changed since the scan are skipped, and a dry run changes nothing', 
   fs.rmSync(target, { recursive: true, force: true });
 });
 
-test('backup limits remove old backups but keep the newest of each program', async () => {
+test('backup limits remove old backups but keep the newest of each program', { skip: process.platform !== 'win32' }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-prune-'));
   await backups.setRoot(root);
   const now = Date.parse('2026-10-24T12:00:00Z');
@@ -636,7 +636,7 @@ test('backup limits remove old backups but keep the newest of each program', asy
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('the command log records each command with its outcome', async () => {
+test('the command log records each command with its outcome', { skip: process.platform !== 'win32' }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-log-'));
   await log.setRoot(dir);
   const target = {

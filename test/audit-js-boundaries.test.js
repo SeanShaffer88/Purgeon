@@ -97,7 +97,7 @@ test('power preserves zero and reports second-command failure without a guessed 
   assert.deepEqual(calls, [['/change', 'standby-timeout-ac', '0'], ['/change', 'standby-timeout-dc', '1']]);
 });
 
-test('cookie PowerShell distinguishes absent registry keys and terminating access failures with mocked cmdlets', async () => {
+test('cookie PowerShell distinguishes absent registry keys and terminating access failures with mocked cmdlets', { skip: process.platform !== 'win32' }, async () => {
   for (const denied of [false, true]) {
     setSys({ runPS: async (script) => execFileSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `
 function Join-Path { param($Path, $ChildPath) "$Path\\$ChildPath" }

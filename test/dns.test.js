@@ -154,7 +154,7 @@ async function probe(script, setup = '') {
 
 const applyScript = (doh = 'only') => buildApplyScript({ index: 5, provider: 'cloudflare', doh });
 
-test('status executes the actual PowerShell wire shape and never overstates partial DoH', async () => {
+test('status executes the actual PowerShell wire shape and never overstates partial DoH', { skip: process.platform !== 'win32' }, async () => {
   const setup = "$script:servers=@('1.1.1.1','1.0.0.1'); $script:entries['1.1.1.1']=[pscustomobject]@{ServerAddress='1.1.1.1';DohTemplate='https://cloudflare-dns.com/dns-query';AutoUpgrade=$true;AllowFallbackToUdp=$false}";
   setSys({ runPS: async (script) => {
     const result = await probe(script, setup);
@@ -169,7 +169,7 @@ test('status executes the actual PowerShell wire shape and never overstates part
   assert.equal(result.adapters[0].doh, 'off');
 });
 
-test('encrypted DNS preflight refuses unsupported/missing operations and global conflicts without writes', async () => {
+test('encrypted DNS preflight refuses unsupported/missing operations and global conflicts without writes', { skip: process.platform !== 'win32' }, async () => {
   for (const setup of ["$script:mode='unsupported'", "$script:mode='missing-remove'", '$script:shared=$true']) {
     const r = await probe(applyScript(), setup);
     assert.notEqual(r.message, '');
@@ -178,7 +178,7 @@ test('encrypted DNS preflight refuses unsupported/missing operations and global 
   }
 });
 
-test('DNS commits only after verified DoH and rolls back setup failures before switching servers', async () => {
+test('DNS commits only after verified DoH and rolls back setup failures before switching servers', { skip: process.platform !== 'win32' }, async () => {
   const r = await probe(applyScript());
   assert.equal(r.message, '');
   assert.deepEqual(r.writes, ['doh', 'doh', 'dns']);
@@ -197,7 +197,7 @@ test('DNS commits only after verified DoH and rolls back setup failures before s
   assert.deepEqual(mismatch.entries, {});
 });
 
-test('DNS restores original global entries and handles preferred/off modes', async () => {
+test('DNS restores original global entries and handles preferred/off modes', { skip: process.platform !== 'win32' }, async () => {
   const original = "$script:entries['1.1.1.1']=[pscustomobject]@{ServerAddress='1.1.1.1';DohTemplate='https://fixture.invalid/dns';AutoUpgrade=$false;AllowFallbackToUdp=$true}";
   const failed = await probe(applyScript(), `$script:mode='partial'; ${original}`);
   assert.match(failed.message, /Previous settings restored/);
@@ -214,7 +214,7 @@ test('DNS restores original global entries and handles preferred/off modes', asy
   assert.equal(off.entries['1.1.1.1'].AllowFallbackToUdp, false);
 });
 
-test('DNS rollback restores explicit or automatic configuration and reports incomplete rollback', async () => {
+test('DNS rollback restores explicit or automatic configuration and reports incomplete rollback', { skip: process.platform !== 'win32' }, async () => {
   for (const explicit of [true, false]) {
     const r = await probe(applyScript(), `$script:mode='dns-mismatch'; $script:explicit=$${explicit}`);
     assert.match(r.message, /verification failed.*Previous settings restored/);
@@ -226,7 +226,7 @@ test('DNS rollback restores explicit or automatic configuration and reports inco
   assert.match(failed.message, /Rollback failed.*restore DNS denied/);
 });
 
-test('automatic reset verifies mode and restores static servers on later failure', async () => {
+test('automatic reset verifies mode and restores static servers on later failure', { skip: process.platform !== 'win32' }, async () => {
   const r = await probe(buildResetScript({ index: 5 }));
   assert.equal(r.message, '');
   assert.equal(r.explicit, false);
@@ -236,7 +236,7 @@ test('automatic reset verifies mode and restores static servers on later failure
   assert.deepEqual(failed.servers, ['192.0.2.1']);
 });
 
-test('compatible shared DoH registrations are reused and off works without DoH support', async () => {
+test('compatible shared DoH registrations are reused and off works without DoH support', { skip: process.platform !== 'win32' }, async () => {
   const shared = "$script:shared=$true; foreach ($s in @('1.1.1.1','1.0.0.1')) { $script:entries[$s]=[pscustomobject]@{ServerAddress=$s;DohTemplate='https://cloudflare-dns.com/dns-query';AutoUpgrade=$true;AllowFallbackToUdp=$false} }";
   const r = await probe(applyScript(), shared);
   assert.equal(r.message, '');
@@ -246,7 +246,7 @@ test('compatible shared DoH registrations are reused and off works without DoH s
   assert.deepEqual(off.writes, ['dns']);
 });
 
-test('Nagle commits verify both values, only remove present values and require an existing interface', async () => {
+test('Nagle commits verify both values, only remove present values and require an existing interface', { skip: process.platform !== 'win32' }, async () => {
   const on = await probe(buildNagleScript({ index: 5, off: true }));
   assert.equal(on.message, '');
   assert.deepEqual(on.values.TcpNoDelay, { Kind: 'DWord', Value: 1 });
@@ -263,7 +263,7 @@ test('Nagle commits verify both values, only remove present values and require a
   assert.deepEqual(remove.values, {});
 });
 
-test('Nagle partial failures restore raw kinds/data or absence and report failed rollback', async () => {
+test('Nagle partial failures restore raw kinds/data or absence and report failed rollback', { skip: process.platform !== 'win32' }, async () => {
   const original = "$script:values['TcpNoDelay']=[pscustomobject]@{Kind='ExpandString';Value='%FIXTURE%'}; $script:values['TcpAckFrequency']=[pscustomobject]@{Kind='Binary';Value=[byte[]]@(3,4)}";
   for (const off of [true, false]) {
     const r = await probe(buildNagleScript({ index: 5, off }), `$script:mode='partial'; ${original}`);

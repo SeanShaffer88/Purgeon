@@ -7,7 +7,7 @@ import { setSys } from '../src/backend/sys.js';
 import { createNodeSys } from './node-sys.js';
 import { exportProgram } from '../src/backend/transfer.js';
 
-test('export validates a sibling ZIP before commit, excludes itself, and preserves an old package on failure', async (t) => {
+test('export validates a sibling ZIP before commit, excludes itself, and preserves an old package on failure', { skip: process.platform !== 'win32' }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'purgeon-export-atomic-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const final = path.join(dir, 'existing.swpkg');

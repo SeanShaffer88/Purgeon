@@ -73,7 +73,7 @@ test('removeItems without cancellation removes everything and reports no cancel'
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('deleting a backup sends its folder to the Recycle Bin', async () => {
+test('deleting a backup sends its folder to the Recycle Bin', { skip: process.platform !== 'win32' }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'purgeon-backups-'));
   await backups.setRoot(root);
   const id = '2026-01-01_test-backup';

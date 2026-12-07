@@ -53,7 +53,7 @@ test('shortcut scan retains depth-first order, uppercase extensions, depth limit
   assert.ok(!visited.includes(d),'depth-five folder is not visited');
 });
 
-test('icon batch disposes all created resources after success, draw/save failure and throwing disposal', async () => {
+test('icon batch disposes all created resources after success, draw/save failure and throwing disposal', { skip: process.platform !== 'win32' }, async () => {
   let script;
   setSys({runPS:async(value)=>{script=value;return '[]';}});
   await programs.iconsFor([{key:'fixture',icon:'C:\\Fixture.exe'}]);

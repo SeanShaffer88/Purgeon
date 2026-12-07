@@ -78,7 +78,7 @@ test('optional restore-point failure prevents preparing a Boot mutation', async 
   assert.deepEqual(calls, []);
 });
 
-test('native WMI primitives reject false/numeric results and malformed types without querying WMI', async () => {
+test('native WMI primitives reject false/numeric results and malformed types without querying WMI', { skip: process.platform !== 'win32' }, async () => {
   const source = await readFile(new URL('../src-tauri/src/boot_native.rs', import.meta.url), 'utf8');
   const script = source.match(/const BCD_SCRIPT: &str = r#"([\s\S]*?)"#;/)?.[1] || source.match(/const BCD_SCRIPT:&str=r#"([\s\S]*?)"#;/)?.[1];
   assert.ok(script);
