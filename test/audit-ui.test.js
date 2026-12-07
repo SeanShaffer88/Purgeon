@@ -65,14 +65,18 @@ test('unmounted disk discovery ignores rejection and pending list results', asyn
   assert.equal(calls.includes('disk:measure'), false);
 });
 
-test('mounted disk discovery still lists and measures folders', async () => {
+test('disk view lists drives on mount but only scans after the user picks one', async () => {
   const calls = [];
   const view = diskHarness((name) => {
     calls.push(name);
     return Promise.resolve(name === 'disk:drives' ? [{ root: 'C:\\' }] : name === 'disk:list' ? { entries: [{ path: 'C:\\folder', bytes: 0, pending: true }] } : name === 'disk:measure' ? { measured: [{ path: 'C:\\folder', bytes: 10 }], complete: true } : undefined);
   });
   await settle();
-  assert.deepEqual(calls, ['disk:drives', 'disk:measureCancel', 'disk:list', 'disk:measure']);
+  assert.deepEqual(calls, ['disk:drives'], 'mounting the view must not start a scan');
+  assert.ok(view.updates.some((value) => Array.isArray(value) && value[0]?.root === 'C:\\'), 'drives are listed for the user to choose');
+  await view.scan('C:\\');
+  await settle();
+  assert.deepEqual(calls, ['disk:drives', 'disk:measureCancel', 'disk:list', 'disk:measure'], 'the scan starts only from the explicit user action');
   assert.ok(view.updates.some((value) => value?.complete === true && value.total === 10));
   view.cleanup();
 });

@@ -325,7 +325,7 @@ From there, **Uninstall** and **Analyze Leftovers** are one click away.
 
 ![Junk files by category](docs/screenshots/junk.png)
 
-**Cleaner** (`Ctrl+8`) finds files that Windows and programs recreate when needed, with their sizes:
+**Cleaner** (`Ctrl+8`) finds files that Windows and programs recreate when needed, with their sizes. Nothing is scanned until you press **Scan for junk files** — opening the view never starts a scan by itself, and cleaning always asks for confirmation first:
 - temporary files (yours and Windows'), keeping anything used in the last day;
 - crash dumps and Windows error reports;
 - the Explorer thumbnail cache and DirectX shader caches;
