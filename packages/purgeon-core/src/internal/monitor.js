@@ -127,12 +127,22 @@ function recordItems(comparison) {
   return items;
 }
 
+// The current user's SID, from the typed native operation when the host
+// provides it; hosts without it (older builds, the Node test layer) fall back
+// to the fixed PowerShell identity script this replaced in the app.
+async function currentSid() {
+  if (typeof sys.currentUserSid === 'function') {
+    try { return await sys.currentUserSid(); } catch { /* fall back to the script form */ }
+  }
+  return runPS('[Security.Principal.WindowsIdentity]::GetCurrent().User.Value').catch(() => '');
+}
+
 // Merges snapshot items with live tracking items and computes uninstall keys.
 // Used by both finish() (permanent record) and testInstallFinish() (disposable test).
 async function buildItems(session, comparison, tracked) {
   let items = recordItems(comparison).map((item) => ({ ...item, source: 'snapshot', evidence: 'Unattributed snapshot difference', score: 35, confidence: 'low', reason: `${item.reason}; ownership is not established by timing` }));
   if (tracked) {
-    const sid = (await runPS('[Security.Principal.WindowsIdentity]::GetCurrent().User.Value').catch(() => '')).trim();
+    const sid = (await currentSid()).trim();
     const live = await stillPresent(liveItems(tracked, sid, path.basename(session.installer || 'the installer')));
     items = mergeItems(items, live);
   }
@@ -286,6 +296,9 @@ export function cleanNotes(notes) {
 }
 
 async function setNotes(id, notes) {
+  // Same validation remove() applies: the id becomes a file name, so anything
+  // but digits could reach outside the programs directory on the read below.
+  if (!/^\d+$/.test(String(id))) throw new Error('Invalid monitor id');
   const file = path.join(storeDir, 'programs', `${id}.json`);
   const record = JSON.parse(await sys.readText(file));
   record.notes = cleanNotes(notes);
