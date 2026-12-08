@@ -7,6 +7,7 @@ param(
     [ValidateRange(1,120)][int] $TimeoutSeconds = 45
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/windows-package-tools.ps1"
 function Get-QuiescentInventory {
     param(
         [Parameter(Mandatory)][scriptblock] $Snapshot,
@@ -97,12 +98,15 @@ try {
         $data = Join-Path $env:APPDATA 'com.seanshaffer.sweepuninstall'
     } else {
         $extract = Join-Path $out 'portable with spaces'
-        # The portable package is a PortableApps.com installer: run it
-        # silently into a folder and run the payload from the package
-        # layout. Its data belongs in the package's Data folder.
-        $paf = Join-Path $Directory "PurgeonPortable_$($manifest.version).paf.exe"
-        $install = Start-Process -FilePath $paf -ArgumentList "/S /D=$extract" -Wait -PassThru -WindowStyle Hidden
-        if ($install.ExitCode -ne 0) { throw "Portable package install failed with exit code $($install.ExitCode)." }
+        # The portable package is a PortableApps.com installer: obtain the
+        # payload layout it carries (the real silent install first, bounded
+        # and logged; inert extraction if the installer hangs, as it is
+        # known to do on headless CI) and run the payload from the package
+        # layout. Its data belongs in the package's Data folder. The report
+        # records how the payload was obtained.
+        $packageManifest = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
+        $paf = Join-Path $Directory "PurgeonPortable_$($packageManifest.version).paf.exe"
+        $report.payloadSource = Expand-PortablePackage $paf $extract
         $exe = Get-ChildItem -LiteralPath $extract -Filter 'purgeon.exe' -Recurse -File | Select-Object -First 1 -ExpandProperty FullName
         if (!$exe) { throw 'Portable package did not install a purgeon.exe.' }
         $data = Join-Path $extract 'Data/Purgeon Data'

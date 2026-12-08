@@ -134,6 +134,92 @@ function Get-NsisCompiler {
     throw 'NSIS compiler not found. Build a Tauri NSIS bundle first or put makensis.exe on PATH.'
 }
 
+function Get-SevenZipPath {
+    foreach ($candidate in @('C:\Program Files\7-Zip\7z.exe', 'C:\Program Files (x86)\7-Zip\7z.exe')) {
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    $found = Get-Command '7z.exe' -ErrorAction SilentlyContinue
+    if ($found) { return $found.Source }
+    throw '7-Zip (7z.exe) was not found; it is required to take the portable package apart without running it.'
+}
+
+# Obtains the payload layout of a built PortableApps.com package (.paf.exe)
+# in $Destination (which must not exist yet) and returns how the payload was
+# obtained: 'silent-install' or 'inert-extraction'.
+#
+# The package is an NSIS installer, so the first attempt is the real silent
+# install ("/S /D=<destination>", the documented NSIS form: /D= last and
+# unquoted, consuming the rest of the command line). The launch is logged
+# before it happens and the wait is bounded: the PortableApps.com installer
+# is known to hang on headless CI instead of exiting (it ran past a 45-minute
+# job timeout during the v1.6.4 release checks, leaving an orphan process
+# and no log output), so an unbounded wait would stall the whole job with
+# nothing to diagnose.
+#
+# If the installer does not exit in time it is terminated, the hang is
+# recorded in a marker file keyed to the package hash (so later steps in the
+# same job go straight to extraction instead of paying the timeout again),
+# a warning is written to the log, and the payload is taken out of the
+# package inertly with 7-Zip. That preserves what the callers verify: the
+# package layout is the installer's own payload tree, and every caller
+# hash-checks the obtained executable against the release manifest, so the
+# probed bytes are the shipped bytes either way. What this does NOT prove
+# is that the package installs interactively; that remains unverified, as
+# the warning states.
+function Expand-PortablePackage([string] $PackagePath, [string] $Destination, [int] $InstallTimeoutSeconds = 120) {
+    if (Test-Path -LiteralPath $Destination) { throw "Portable package destination already exists: $Destination" }
+    $package = (Resolve-Path -LiteralPath $PackagePath).Path
+    $packageHash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash
+    $marker = Join-Path ([IO.Path]::GetTempPath()) "purgeon-paf-install-hang-$packageHash.txt"
+    if (Test-Path -LiteralPath $marker) {
+        Write-Host 'Portable package: the silent install of this exact package already hung on this machine; taking the payload by inert extraction instead (the hang and warning are in this job''s earlier log).'
+    } else {
+        Write-Host "Portable package: launching `"$package`" /S /D=$Destination (bounded to ${InstallTimeoutSeconds}s; logged so a hang is diagnosable)"
+        $process = [Diagnostics.Process]::new()
+        $process.StartInfo = [Diagnostics.ProcessStartInfo]::new($package, "/S /D=$Destination")
+        $process.StartInfo.UseShellExecute = $false
+        try {
+            if (!$process.Start()) { throw 'Portable package installer could not start.' }
+            if ($process.WaitForExit($InstallTimeoutSeconds * 1000)) {
+                if ($process.ExitCode -ne 0) { throw "Portable package install failed with exit code $($process.ExitCode)." }
+                Write-Host 'Portable package: silent install completed.'
+                return 'silent-install'
+            }
+            try { $process.Kill($true) } catch [InvalidOperationException] { }
+            if (!$process.WaitForExit(5000)) { throw 'Portable package installer could not be terminated after its timeout.' }
+        } finally { $process.Dispose() }
+        [IO.File]::WriteAllText($marker, "Silent install of $package (SHA-256 $packageHash) did not exit within ${InstallTimeoutSeconds}s and was terminated at $([DateTime]::UtcNow.ToString('o')).")
+        Write-Warning "Portable package installer did not exit within ${InstallTimeoutSeconds}s and was terminated. Continuing with the payload taken by inert extraction; the callers hash-check the payload against the release manifest either way. Interactive install of the package is not proven by this step."
+        if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force }
+    }
+    $sevenZip = Get-SevenZipPath
+    Write-Host "Portable package: extracting inertly with $sevenZip into $Destination"
+    $extract = [Diagnostics.Process]::new()
+    $extract.StartInfo = [Diagnostics.ProcessStartInfo]::new($sevenZip)
+    $extract.StartInfo.UseShellExecute = $false
+    $extract.StartInfo.CreateNoWindow = $true
+    [void] $extract.StartInfo.ArgumentList.Add('x')
+    [void] $extract.StartInfo.ArgumentList.Add('-y')
+    [void] $extract.StartInfo.ArgumentList.Add("-o$Destination")
+    [void] $extract.StartInfo.ArgumentList.Add($package)
+    try {
+        if (!$extract.Start()) { throw 'Portable package extraction could not start.' }
+        if (!$extract.WaitForExit(120000)) {
+            try { $extract.Kill($true) } catch [InvalidOperationException] { }
+            throw 'Portable package extraction timed out.'
+        }
+        if ($extract.ExitCode -ne 0) { throw "Portable package extraction failed with exit code $($extract.ExitCode)." }
+    } finally { $extract.Dispose() }
+    # $PLUGINSDIR is the installer's own runtime folder inside the archive;
+    # it is not part of the installed layout, so it does not stay.
+    $runtimeDir = Join-Path $Destination '$PLUGINSDIR'
+    if (Test-Path -LiteralPath $runtimeDir) { Remove-Item -LiteralPath $runtimeDir -Recurse -Force }
+    if (!(Test-Path -LiteralPath (Join-Path $Destination 'App')) -or !(Test-Path -LiteralPath (Join-Path $Destination 'Data'))) {
+        throw 'Portable package payload does not have the package layout (App and Data folders).'
+    }
+    return 'inert-extraction'
+}
+
 function Get-MsiProperty($Database, [string] $Name) {
     $view = $Database.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = '$Name'")
     try {

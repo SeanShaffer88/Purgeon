@@ -84,13 +84,15 @@ try {
     $portableName = 'Purgeon-Portable-x64.exe'
     if ($mode -eq 'Release') {
         & "$PSScriptRoot/verify-windows-package.ps1" -Directory $Directory -Manifest $Manifest -EvidenceDirectory $EvidenceDirectory | Out-Null
-        # The portable package is a PortableApps.com installer: install it
-        # silently and probe the payload it lays down.
+        # The portable package is a PortableApps.com installer: obtain the
+        # payload layout it carries and probe the payload. The acquisition
+        # tries the real silent install first (bounded and logged) and
+        # falls back to inert extraction if the installer hangs, which it
+        # is known to do on headless CI; the report records which happened.
         $releaseManifest = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
         $packagePath = Join-Path $Directory "PurgeonPortable_$($releaseManifest.version).paf.exe"
         $extract = Join-Path $scratch 'portable with spaces'
-        $install = Start-Process -FilePath $packagePath -ArgumentList "/S /D=$extract" -Wait -PassThru -WindowStyle Hidden
-        if ($install.ExitCode -ne 0) { throw "Portable package install failed with exit code $($install.ExitCode)." }
+        $report.payloadSource = Expand-PortablePackage $packagePath $extract
         $exe = Get-ChildItem -LiteralPath $extract -Filter 'purgeon.exe' -Recurse -File | Select-Object -First 1 -ExpandProperty FullName
         if (!$exe) { throw 'Portable package did not install a purgeon.exe.' }
         $portableKey = 'purgeon.exe'
