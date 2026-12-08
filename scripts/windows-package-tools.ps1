@@ -115,7 +115,7 @@ function Assert-InstalledPackageEvidence($Manifest, [string] $EvidenceDirectory)
         $receipt.assets.'Purgeon-Setup-x64.exe' -ne $Manifest.assets.'Purgeon-Setup-x64.exe' -or $receipt.assets.$pafName -ne $Manifest.assets.$pafName) {
         throw 'Package receipt artifact binding mismatch. Rebuild or download matching evidence.'
     }
-    if ($receipt.paf.sha256 -ne $Manifest.assets.$pafName -or $Manifest.portable.$pafName -ne $Manifest.assets.$pafName) {
+    if ($receipt.paf.sha256 -ne $Manifest.assets.$pafName) {
         throw 'Package receipt artifact binding mismatch. Rebuild or download matching evidence.'
     }
     # Download validation intentionally never resolves the build machine's source paths.

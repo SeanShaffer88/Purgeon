@@ -60,6 +60,10 @@ $evidence | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $testManifest -En
 # Keep the receipt's outer artifact binding consistent to reach the inner gate.
 $receipt = Get-Content -LiteralPath "$testEvidence/receipt.json" -Raw | ConvertFrom-Json
 $receipt.assets.$pafKey = $newHash
+# The retained evidence copy is the same tampered file, so every receipt
+# binding stays consistent and the portable-map gate is what must fire.
+Copy-Item -LiteralPath $pafPath -Destination (Join-Path $testEvidence 'PurgeonPortable.paf.exe') -Force
+$receipt.paf = Get-PackageFileIdentity (Join-Path $testEvidence 'PurgeonPortable.paf.exe')
 $receipt | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$testEvidence/receipt.json"
 Expect-Failure $verify 'Portable hash mismatch'
 Write-Output 'Passed 6 negative packaging checks: payload substitution, installer binding, existing output, extra asset, changed portable package and recomputed package hash.'
