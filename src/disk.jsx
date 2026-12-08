@@ -1,7 +1,7 @@
 import { tx } from './backend/i18n.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { formatBytes } from './format.js';
-import { crumbsOf, parentOf, shareText, sortEntries, systemDriveRoot } from './backend/diskusage.js';
+import { crumbsOf, parentOf, shareText, sortEntries } from './backend/diskusage.js';
 
 const api = window.api;
 
@@ -58,12 +58,9 @@ export function DiskUsageView({ filter, onError, onStatus }) {
       .invoke('disk:drives')
       .then((d) => {
         if (!active) return;
+        // Opening the view only lists the drives; a scan starts only when the
+        // user picks a drive below.
         setDrives(d);
-        // Opening the view scans a drive straight away: the system drive
-        // when it is listed, otherwise the first one.
-        const start = d.find((x) => x.root.toLowerCase() === systemDriveRoot().toLowerCase()) || d[0];
-        if (start) scan(start.root);
-        else setData({ entries: [], total: 0, complete: true });
       })
       .catch((e) => {
         if (!active) return;
@@ -125,6 +122,11 @@ export function DiskUsageView({ filter, onError, onStatus }) {
         )}
       </div>
 
+      {!scanning && !data && (
+        <div className="list-empty-actionable">
+          <div>{tx("Nothing is scanned until you choose a drive above.")}</div>
+        </div>
+      )}
       {scanning && !data && <div className="list-empty">{tx("Measuring… the biggest folders can take a while.")}</div>}
       {data && !shown.length && <div className="list-empty">{data.entries.length ? tx("Nothing here matches the search.") : tx("This folder is empty, or Purgeon cannot read it.")}</div>}
       {data && !scanning && !data.complete && <div className="disk-note">{tx("Scan stopped — sizes below are what was measured before it stopped.")}</div>}

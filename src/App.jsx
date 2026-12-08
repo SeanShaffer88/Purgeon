@@ -7,6 +7,7 @@ import { planHtml } from './dialog-shared.jsx';
 import { WelcomeDialog, FirstRunTips, FIRST_RUN_TIPS, SettingHelp, SHORTCUTS, ShortcutsDialog, UpdateAvailableDialog, UserGuide } from './onboarding.jsx';
 import { setConfirmUI } from './backend/api.js';
 import { iconPathFor } from './backend/programs.js';
+import { CATEGORIES as JUNK_CATEGORIES } from './backend/junk.js';
 import { applyZoom, nextStep } from './zoom.js';
 import { ACTION_TIPS, installTips } from './tips.js';
 import { BUILTIN_GROUPS } from './builtins.js';
@@ -1526,9 +1527,10 @@ const [reducedMotion, setReducedMotion] = useState(false);
   const openMaintenance = async () => {
     setBusy(tx("Reading the maintenance schedule…"));
     try {
-      const [s, status, cats] = await Promise.all([api.invoke('settings:get'), api.invoke('maintenance:status'), api.invoke('junk:scan').catch(() => [])]);
+      // The category list is static; opening this dialog never starts a scan.
+      const [s, status] = await Promise.all([api.invoke('settings:get'), api.invoke('maintenance:status')]);
       const defaults = { enabled: false, day: 'Sunday', time: '10:00', snapshot: true, junk: ['usertemp', 'dumps', 'wer', 'thumbs', 'shaders'] };
-      setModal({ type: 'maintenance', settings: { ...defaults, ...(s.maintenance || {}) }, status, categories: cats.map((c) => ({ id: c.id, label: c.label })) });
+      setModal({ type: 'maintenance', settings: { ...defaults, ...(s.maintenance || {}) }, status, categories: JUNK_CATEGORIES.map((c) => ({ id: c.id, label: c.label })) });
     } finally {
       setBusy('');
     }

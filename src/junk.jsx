@@ -19,7 +19,10 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
   const [scanCancelled, setScanCancelled] = useState(false);
   const cancelRef = useRef(false);
 
+  // Scans only ever start from the Scan button (scanRun stays 0 until then);
+  // selecting this view never scans by itself.
   useEffect(() => {
+    if (scanRun === 0) return;
     setScanCancelled(false);
     cancelRef.current = false;
     setCats(null);
@@ -56,10 +59,11 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
   const sysPicked = (system || []).filter((c) => chosenSys.has(c.id));
 
   useEffect(() => {
+    if (scanRun === 0) return onStatus('Cleaner');
     if (!cats) return onStatus('Scanning for junk files');
     const all = cats.reduce((n, c) => n + c.bytes, 0);
     onStatus(`${formatBytes(all)} of junk files found, ${formatBytes(total)} selected`);
-  }, [cats, total]);
+  }, [cats, total, scanRun]);
 
   const shown = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -77,6 +81,12 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
     <div className="list-empty-actionable">
       <div>{tx("Scan cancelled — nothing was cleaned.")}</div>
       <button className="btn" onClick={() => setScanRun((n) => n + 1)}>{tx("Scan Again")}</button>
+    </div>
+  );
+  if (scanRun === 0 && !scanCancelled) return (
+    <div className="list-empty-actionable">
+      <div>{tx("Nothing is scanned until you start it. The scan only reads the known junk folders; cleaning still asks for confirmation.")}</div>
+      <button className="btn" onClick={() => setScanRun((n) => n + 1)}>{tx("Scan for junk files")}</button>
     </div>
   );
   if (!cats) return (
