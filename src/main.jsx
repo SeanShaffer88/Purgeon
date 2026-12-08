@@ -30,7 +30,9 @@ async function start() {
   };
   window.addEventListener('focus', refit);
   document.addEventListener('visibilitychange', refit);
-  setInterval(refit, 1000);
+  // The bad size only ever arrives with a window resize (restore/unminimize),
+  // so listen for that instead of polling every second.
+  window.addEventListener('resize', refit);
 }
 
 start().catch((e) => {
