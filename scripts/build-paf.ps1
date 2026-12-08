@@ -14,6 +14,12 @@
 #      NSIS package of the builder, not the builder:
 #      PortableApps.comInstaller.exe is taken out of it with 7-Zip (which
 #      a windows-latest runner carries) and the package itself is never run.
+#      The extracted builder package is also where the branding goes: its
+#      App\installer\PortableApps.comInstaller.bmp and .ico are replaced
+#      with Purgeon's banner and program icon, hash-checked, before the
+#      wizard runs — the wizard copies those two files into the tree and
+#      compiles them, and deletes any bitmap of that name placed in the
+#      tree itself (see the note at the bottom of this header).
 #   3. `paf-tree` reads packaging/installer.toml (its [paf] section is
 #      Purgeon's part of it) and the payload folder and makes the
 #      PortableApps tree. It is NOT told to invoke the installer: the tree
@@ -27,9 +33,9 @@
 #      - App\AppInfo\installer.bmp, the installer's left-side banner,
 #        drawn here from the app's own icon (src-tauri/icons/icon.png) on
 #        Purgeon's charcoal, so the banner always shows the program as it
-#        ships. It is placed in AppInfo, the slot the PortableApps.com
-#        Installer reads its custom installer graphics from — never loose
-#        in the tree, where the installer wizard would drop it.
+#        ships. The tree copy is the package's own record of the banner;
+#        the banner a user sees is the one compiled from the builder
+#        package's App\installer slot in step 2, from these same bytes.
 #      The app itself does the rest: in the package layout it resolves
 #      its data root to the package's Data folder (portable_dir /
 #      paf_data_root in src-tauri/src/lib.rs), so settings, backups and
@@ -41,12 +47,35 @@
 #      tree. The builder names it with the version as written (three
 #      parts); a four-part padded name is renamed to the three-part
 #      release name.
+#   6. The built .paf.exe is read back before it is handed out: 7-Zip
+#      opens it and a post-build preflight proves the compiled-in banner
+#      is Purgeon's (the wizard image at $PLUGINSDIR\modern-wizard.bmp,
+#      hash-equal to the drawn banner), the installer's file icon
+#      carries the program icon's frame, and the Data-preserving
+#      upgrade rule is inside. A failure stops the build — v1.6.4
+#      shipped the wizard's default banner because nothing read the
+#      built file back.
+#
+# NOTE on the banner (verified against the official installer 3.9.26's
+# own wizard source, Other\Source\InstallerWizard.nsi in the pinned
+# package, and against the shipped v1.6.4 artifact): before compiling,
+# the wizard deletes any Other\Source\PortableApps.comInstaller.bmp
+# already in the tree and copies in the one from the builder package's
+# own App\installer folder. A banner placed only in the tree therefore
+# never shows — v1.6.4's .paf.exe carried the wizard's default image,
+# proven by extracting the shipped file and finding the default bitmap
+# at $PLUGINSDIR\modern-wizard.bmp. The branding that compiles is the
+# builder package's: step 2 replaces App\installer\
+# PortableApps.comInstaller.bmp with the drawn banner and
+# App\installer\PortableApps.comInstaller.ico with
+# src-tauri/icons/icon.ico inside the extracted builder package, and
+# step 6 reads the built .paf.exe back to prove both landed.
 #
 # Preflight, before the builder runs (this release's standing checks):
 # the tree's AppInfo icon is byte-identical to the app icon the manifest
 # names, the root launcher copy is byte-identical to the payload
 # executable (so its icon is the app icon too), installer.ini carries the
-# three upgrade lines, and installer.bmp is a 164x314 BMP. The staged
+# three upgrade lines, and installer.bmp is a 328x628 24-bit BMP. The staged
 # tree is also read back against the builder's unattended contract —
 # help.html at the root, appicon_16.png and appicon_32.png in AppInfo,
 # and appinfo.ini carrying Type=PortableApps.comFormat plus the version
@@ -60,7 +89,7 @@
 # read back.
 #
 # Example (release pipeline, from scripts/package-windows.ps1):
-#   scripts/build-paf.ps1 -PayloadDir stage -Version 1.6.4 `
+#   scripts/build-paf.ps1 -PayloadDir stage -Version 1.6.5 `
 #     -OutputDir release
 
 [CmdletBinding()]
@@ -90,6 +119,44 @@ $ProgressPreference = 'SilentlyContinue'
 
 function Sha256([string]$path) {
     return (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+}
+
+# The largest PNG frame of an .ico file (the 256px frame, width byte
+# 0), returned as raw bytes — the same bytes a compiled exe carries
+# in its icon resources, so a byte search proves an exe was built
+# from this icon.
+function Get-IcoPngFrame([string]$path) {
+    $bytes = [System.IO.File]::ReadAllBytes($path)
+    if ($bytes.Length -lt 6 -or $bytes[0] -ne 0 -or $bytes[1] -ne 0 -or $bytes[2] -ne 1 -or $bytes[3] -ne 0) {
+        throw "$path is not an .ico file."
+    }
+    $count = [System.BitConverter]::ToUInt16($bytes, 4)
+    for ($i = 0; $i -lt $count; $i++) {
+        $off = 6 + ($i * 16)
+        $width = $bytes[$off]
+        $size = [System.BitConverter]::ToInt32($bytes, $off + 8)
+        $dataOff = [System.BitConverter]::ToInt32($bytes, $off + 12)
+        if ($width -eq 0 -and $size -gt 8 -and $dataOff + $size -le $bytes.Length -and
+            $bytes[$dataOff] -eq 0x89 -and $bytes[$dataOff + 1] -eq 0x50 -and
+            $bytes[$dataOff + 2] -eq 0x4E -and $bytes[$dataOff + 3] -eq 0x47) {
+            return ,$bytes[$dataOff..($dataOff + $size - 1)]
+        }
+    }
+    throw "$path has no 256px PNG frame."
+}
+
+# True when $needle's bytes occur verbatim inside $haystack's bytes.
+function Test-BytesContain([byte[]]$haystack, [byte[]]$needle) {
+    if ($needle.Length -eq 0 -or $needle.Length -gt $haystack.Length) { return $false }
+    for ($i = 0; $i -le $haystack.Length - $needle.Length; $i++) {
+        if ($haystack[$i] -ne $needle[0]) { continue }
+        $found = $true
+        for ($j = 1; $j -lt $needle.Length; $j++) {
+            if ($haystack[$i + $j] -ne $needle[$j]) { $found = $false; break }
+        }
+        if ($found) { return $true }
+    }
+    return $false
 }
 
 # Run a program to the end with its output captured and a timeout: a
@@ -172,13 +239,16 @@ function Get-Pinned([string]$name, [string]$url, [long]$size, [string]$sha256, [
     }
 }
 
-# Draw the installer's left-side banner: 164x314, Purgeon's charcoal,
+# Draw the installer's left-side banner: 328x628, Purgeon's charcoal,
 # the app's own icon art, the program name and tagline, a crimson rule.
-# Drawn at build time from src-tauri/icons/icon.png so it cannot drift
-# from the icon the program ships.
+# 328x628 is the size of the wizard's own bitmap in the builder package
+# (App\installer\PortableApps.comInstaller.bmp), so the drawn banner
+# replaces it at its native size and compiles byte-for-byte. Drawn at
+# build time from src-tauri/icons/icon.png so it cannot drift from the
+# icon the program ships.
 function New-InstallerBanner([string]$iconPng, [string]$destination) {
     Add-Type -AssemblyName System.Drawing
-    $bitmap = [System.Drawing.Bitmap]::new(164, 314)
+    $bitmap = [System.Drawing.Bitmap]::new(328, 628, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     try {
         $graphics.Clear([System.Drawing.Color]::FromArgb(23, 24, 28))
@@ -186,23 +256,23 @@ function New-InstallerBanner([string]$iconPng, [string]$destination) {
         $graphics.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
         $icon = [System.Drawing.Image]::FromFile($iconPng)
         try {
-            $graphics.DrawImage($icon, [System.Drawing.Rectangle]::new(42, 28, 80, 80))
+            $graphics.DrawImage($icon, [System.Drawing.Rectangle]::new(84, 56, 160, 160))
         } finally { $icon.Dispose() }
-        $nameFont = [System.Drawing.Font]::new('Segoe UI', 15, [System.Drawing.FontStyle]::Bold)
-        $tagFont = [System.Drawing.Font]::new('Segoe UI', 8)
+        $nameFont = [System.Drawing.Font]::new('Segoe UI', 30, [System.Drawing.FontStyle]::Bold)
+        $tagFont = [System.Drawing.Font]::new('Segoe UI', 16)
         try {
             $white = [System.Drawing.Brushes]::White
             $gray = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(176, 180, 188))
             try {
                 $nameSize = $graphics.MeasureString('PURGEON', $nameFont)
-                $graphics.DrawString('PURGEON', $nameFont, $white, (164 - $nameSize.Width) / 2, 122)
-                $graphics.DrawString('Windows uninstaller', $tagFont, $gray, 30, 152)
-                $graphics.DrawString('that removes what', $tagFont, $gray, 30, 168)
-                $graphics.DrawString('programs leave behind', $tagFont, $gray, 24, 184)
+                $graphics.DrawString('PURGEON', $nameFont, $white, (328 - $nameSize.Width) / 2, 244)
+                $graphics.DrawString('Windows uninstaller', $tagFont, $gray, 60, 304)
+                $graphics.DrawString('that removes what', $tagFont, $gray, 60, 336)
+                $graphics.DrawString('programs leave behind', $tagFont, $gray, 48, 368)
             } finally { $gray.Dispose() }
         } finally { $nameFont.Dispose(); $tagFont.Dispose() }
         $rule = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(172, 30, 54))
-        try { $graphics.FillRectangle($rule, 0, 306, 164, 8) } finally { $rule.Dispose() }
+        try { $graphics.FillRectangle($rule, 0, 612, 328, 16) } finally { $rule.Dispose() }
     } finally { $graphics.Dispose() }
     try { $bitmap.Save($destination, [System.Drawing.Imaging.ImageFormat]::Bmp) }
     finally { $bitmap.Dispose() }
@@ -276,6 +346,28 @@ try {
     }
     Write-Host "  builder: $((Get-Item -LiteralPath $builder).Length) bytes"
 
+    # ---- 1b. branding into the wizard's own slot -----------------------
+    # The wizard copies $EXEDIR\App\installer\*.* into the tree's
+    # Other\Source and compiles PortableApps.comInstaller.bmp/.ico
+    # into the .paf.exe — and deletes any bitmap of that name placed
+    # in the tree first. So the custom banner and installer icon go
+    # HERE, in the extracted builder package, never only in the tree.
+    $bannerSource = Join-Path $work 'installer.bmp'
+    New-InstallerBanner (Join-Path $repoRoot 'src-tauri/icons/icon.png') $bannerSource
+    $bannerHash = Sha256 $bannerSource
+    $appIconPath = Join-Path $repoRoot 'src-tauri/icons/icon.ico'
+    $iconHash = Sha256 $appIconPath
+    $iconFrame = Get-IcoPngFrame $appIconPath
+    $wizardBmp = Join-Path $builderDir 'App\installer\PortableApps.comInstaller.bmp'
+    $wizardIco = Join-Path $builderDir 'App\installer\PortableApps.comInstaller.ico'
+    if (-not (Test-Path -LiteralPath $wizardBmp)) { throw "The builder package holds no App\installer\PortableApps.comInstaller.bmp — the pin moved; re-check the branding slot." }
+    if (-not (Test-Path -LiteralPath $wizardIco)) { throw "The builder package holds no App\installer\PortableApps.comInstaller.ico — the pin moved; re-check the branding slot." }
+    Copy-Item -LiteralPath $bannerSource -Destination $wizardBmp -Force
+    Copy-Item -LiteralPath $appIconPath -Destination $wizardIco -Force
+    if ((Sha256 $wizardBmp) -ne $bannerHash) { throw "The custom banner did not land in the builder package." }
+    if ((Sha256 $wizardIco) -ne $iconHash) { throw "The program icon did not land in the builder package." }
+    Write-Host "  branding: custom banner + program icon in the builder's App\installer slot"
+
     # ---- 2. the tree ---------------------------------------------------
     $tree = Join-Path $work 'PurgeonPortable'
     Write-Host '--- paf-tree'
@@ -307,9 +399,10 @@ try {
     }
     [System.IO.File]::WriteAllText($installerIni,
         "[MainDirectories]`r`nRemoveAppDirectory=true`r`nRemoveDataDirectory=false`r`nRemoveOtherDirectory=true`r`n")
-    # The banner, drawn from the app's own icon art.
+    # The banner's tree copy, from the same drawn bytes branded into the
+    # builder package in step 1b (the compiled banner comes from there).
     $banner = Join-Path $tree 'App\AppInfo\installer.bmp'
-    New-InstallerBanner (Join-Path $repoRoot 'src-tauri/icons/icon.png') $banner
+    Copy-Item -LiteralPath $bannerSource -Destination $banner
 
     # ---- preflight: read the tree back ---------------------------------
     Write-Host '--- preflight'
@@ -346,10 +439,11 @@ try {
     }
     $bmpWidth = [BitConverter]::ToInt32($bmpBytes, 18)
     $bmpHeight = [BitConverter]::ToInt32($bmpBytes, 22)
-    if ($bmpWidth -ne 164 -or [Math]::Abs($bmpHeight) -ne 314) {
-        throw "Preflight: installer.bmp is ${bmpWidth}x$bmpHeight, not 164x314."
+    $bmpBits = [BitConverter]::ToInt16($bmpBytes, 28)
+    if ($bmpWidth -ne 328 -or [Math]::Abs($bmpHeight) -ne 628 -or $bmpBits -ne 24) {
+        throw "Preflight: installer.bmp is ${bmpWidth}x${bmpHeight} at $bmpBits bits per pixel, not the wizard bitmap's 328x628 at 24."
     }
-    Write-Host '  icons match the app icon; installer.ini carries the upgrade rule; banner is a 164x314 BMP in AppInfo; the unattended contract reads back (help.html, appicon_16/32.png, appinfo.ini format and version entries)'
+    Write-Host '  icons match the app icon; installer.ini carries the upgrade rule; banner is a 328x628 24-bit BMP in AppInfo; the unattended contract reads back (help.html, appicon_16/32.png, appinfo.ini format and version entries)'
 
     # ---- 4. the builder, and the read-back ------------------------------
     Write-Host '--- PortableApps.com Installer'
@@ -376,6 +470,34 @@ try {
     if ($bytes.Length -lt 2 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
         throw "$pafName does not start with MZ: it is not a Windows program."
     }
+
+    # ---- post-build preflight: read the branding + cleanup back out of
+    # the BUILT .paf.exe. The wizard compiles the banner and icon INTO
+    # the installer; it does not ship Other\Source in the payload, so no
+    # tree-side file can prove what compiled. The banner is read back as
+    # the file 7-Zip surfaces as $PLUGINSDIR\modern-wizard.bmp and must
+    # be hash-equal to the drawn banner. A failure here is a release
+    # blocker, not a warning — v1.6.4 shipped the wizard's default
+    # banner precisely because nothing read the built file back.
+    $verifyDir = Join-Path $work 'verify'
+    $r = Invoke-Program $sevenZip @('x', '-y', "-o$verifyDir", $paf) 120
+    if ($r.Code -ne 0) { throw "7-Zip could not open the built $pafName (exit $($r.Code)): $($r.Out) $($r.Err)" }
+    $preflight = New-Object System.Collections.Generic.List[string]
+    $builtBmp = Join-Path $verifyDir '$PLUGINSDIR\modern-wizard.bmp'
+    if (-not (Test-Path -LiteralPath $builtBmp)) { $preflight.Add('built .paf.exe holds no $PLUGINSDIR\modern-wizard.bmp (the compiled-in installer banner is missing)') }
+    elseif ((Sha256 $builtBmp) -ne $bannerHash) { $preflight.Add('built .paf.exe banner is not the drawn Purgeon banner (the wizard compiled a different image)') }
+    if (-not (Test-BytesContain $bytes $iconFrame)) { $preflight.Add('built .paf.exe does not carry the program icon frame (its file icon is not src-tauri/icons/icon.ico)') }
+    $builtInstallerIni = Join-Path $verifyDir 'App\AppInfo\installer.ini'
+    if (-not (Test-Path -LiteralPath $builtInstallerIni)) { $preflight.Add('built .paf.exe holds no App\AppInfo\installer.ini (the upgrade rule is missing)') }
+    else {
+        $builtIniText = [System.IO.File]::ReadAllText($builtInstallerIni)
+        foreach ($need in @('RemoveAppDirectory=true', 'RemoveDataDirectory=false', 'RemoveOtherDirectory=true')) {
+            if (-not $builtIniText.Contains($need)) { $preflight.Add("installer.ini in the built .paf.exe is missing '$need'") }
+        }
+    }
+    if ($preflight.Count -gt 0) { throw "PAF preflight failed: $($preflight -join '; ')." }
+    Write-Host '  post-build preflight: compiled banner + icon match the drawn banner and the program icon; Data-preserving upgrade rule inside the built artifact'
+
     $outFile = Join-Path $OutputDir $pafName
     Copy-Item -LiteralPath $paf -Destination $outFile -Force
     Write-Host "Built $outFile"
