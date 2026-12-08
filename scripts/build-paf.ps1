@@ -46,8 +46,18 @@
 # the tree's AppInfo icon is byte-identical to the app icon the manifest
 # names, the root launcher copy is byte-identical to the payload
 # executable (so its icon is the app icon too), installer.ini carries the
-# three upgrade lines, and installer.bmp is a 164x314 BMP. Any failure
-# stops the build; nothing is claimed that was not read back.
+# three upgrade lines, and installer.bmp is a 164x314 BMP. The staged
+# tree is also read back against the builder's unattended contract —
+# help.html at the root, appicon_16.png and appicon_32.png in AppInfo,
+# and appinfo.ini carrying Type=PortableApps.comFormat plus the version
+# entries: the wizard (InstallerWizard.nsi in the pinned builder
+# package) logs an error for every missing piece, and a logged error
+# keeps it from exiting unattended. paf-tree generates and verifies
+# those pieces itself; the read-backs here are the release's own check
+# that the staged tree the builder is about to consume has them, so a
+# future packer change fails fast naming the gap instead of hanging a
+# CI job. Any failure stops the build; nothing is claimed that was not
+# read back.
 #
 # Example (release pipeline, from scripts/package-windows.ps1):
 #   scripts/build-paf.ps1 -PayloadDir stage -Version 1.6.4 `
@@ -314,6 +324,22 @@ try {
     foreach ($line in @('RemoveAppDirectory=true', 'RemoveDataDirectory=false', 'RemoveOtherDirectory=true')) {
         if ($iniText -notmatch [regex]::Escape($line)) { throw "Preflight: installer.ini is missing '$line'." }
     }
+    # The unattended contract, read back from the staged tree (see the
+    # header): every piece the builder wizard logs an error for.
+    if (-not (Test-Path -LiteralPath (Join-Path $tree 'help.html'))) {
+        throw 'Preflight: help.html is missing at the tree root; the builder wizard logs an error for it and will not exit unattended.'
+    }
+    foreach ($png in @('appicon_16.png', 'appicon_32.png')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $tree "App\AppInfo\$png"))) {
+            throw "Preflight: App\AppInfo\$png is missing; the builder wizard logs an error for it and will not exit unattended."
+        }
+    }
+    $appinfoText = Get-Content -Raw -LiteralPath (Join-Path $tree 'App\AppInfo\appinfo.ini')
+    foreach ($needle in @('Type=PortableApps.comFormat', 'AppID=PurgeonPortable', "PackageVersion=$padded", "DisplayVersion=$Version", 'Start=App\Purgeon\purgeon.exe')) {
+        if (-not $appinfoText.Contains($needle)) {
+            throw "Preflight: appinfo.ini is missing '$needle'; the builder wizard logs an error for missing appinfo entries and will not exit unattended."
+        }
+    }
     $bmpBytes = [System.IO.File]::ReadAllBytes($banner)
     if ($bmpBytes.Length -lt 26 -or $bmpBytes[0] -ne 0x42 -or $bmpBytes[1] -ne 0x4D) {
         throw 'Preflight: installer.bmp is not a BMP file.'
@@ -323,7 +349,7 @@ try {
     if ($bmpWidth -ne 164 -or [Math]::Abs($bmpHeight) -ne 314) {
         throw "Preflight: installer.bmp is ${bmpWidth}x$bmpHeight, not 164x314."
     }
-    Write-Host '  icons match the app icon; installer.ini carries the upgrade rule; banner is a 164x314 BMP in AppInfo'
+    Write-Host '  icons match the app icon; installer.ini carries the upgrade rule; banner is a 164x314 BMP in AppInfo; the unattended contract reads back (help.html, appicon_16/32.png, appinfo.ini format and version entries)'
 
     # ---- 4. the builder, and the read-back ------------------------------
     Write-Host '--- PortableApps.com Installer'

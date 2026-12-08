@@ -145,55 +145,48 @@ function Get-SevenZipPath {
 
 # Obtains the payload layout of a built PortableApps.com package (.paf.exe)
 # in $Destination (which must not exist yet) and returns how the payload was
-# obtained: 'silent-install' or 'inert-extraction'.
+# obtained: 'inert-extraction'.
 #
-# The package is an NSIS installer, so the first attempt is the real silent
-# install ("/S /D=<destination>", the documented NSIS form: /D= last and
-# unquoted, consuming the rest of the command line). The launch is logged
-# before it happens and the wait is bounded: the PortableApps.com installer
-# is known to hang on headless CI instead of exiting (it ran past a 45-minute
-# job timeout during the v1.6.4 release checks, leaving an orphan process
-# and no log output), so an unbounded wait would stall the whole job with
-# nothing to diagnose.
+# The package is not run. That is not a shortcut: a PortableApps.com
+# installer cannot be run unattended outside the PortableApps.com
+# Platform. Its generated script (PortableApps.comInstaller.nsi, shipped
+# inside the pinned PortableApps.com Installer 3.9.26 package) executes
+# `SetSilent normal` in .onInit, discarding the NSIS /S switch, and only
+# returns to silent mode on the platform's automated-install path: a
+# /DESTINATION= argument, a PortableApps.com Platform verified by
+# product name and company in the destination's parent folder AND
+# running, and /SILENT=true in the platform's own key=value dialect.
+# Launched directly with /S /D=<dir> it opens its wizard and waits —
+# during the v1.6.4 release checks it sat past a 45-minute job timeout
+# that way, and with the wait bounded to 120 seconds it still never
+# exited. The /D= argument itself was passed correctly (a single
+# argument string, /D= last, so the spaced destination reached NSIS
+# intact); the installer does not take unattended orders in NSIS
+# dialect at all. An earlier version of this helper tried the install
+# first and fell back on a timeout; that attempt could never succeed,
+# so it is gone rather than left to burn two minutes per step and
+# imply otherwise.
 #
-# If the installer does not exit in time it is terminated, the hang is
-# recorded in a marker file keyed to the package hash (so later steps in the
-# same job go straight to extraction instead of paying the timeout again),
-# a warning is written to the log, and the payload is taken out of the
-# package inertly with 7-Zip. That preserves what the callers verify: the
-# package layout is the installer's own payload tree, and every caller
-# hash-checks the obtained executable against the release manifest, so the
-# probed bytes are the shipped bytes either way. What this does NOT prove
-# is that the package installs interactively; that remains unverified, as
-# the warning states.
-function Expand-PortablePackage([string] $PackagePath, [string] $Destination, [int] $InstallTimeoutSeconds = 120) {
+# The payload is therefore taken out of the package inertly with
+# 7-Zip. That preserves what the callers verify: the archive's payload
+# tree is the layout the installer itself would write, and every
+# caller hash-checks the obtained executable against the release
+# manifest, so the probed bytes are the shipped bytes. What this does
+# NOT prove is that the package installs interactively or from the
+# platform; that remains unverified, as the callers' evidence states.
+#
+# One layout note: the archive carries no Data entries. The tree's
+# Data folder is empty, an NSIS archive holds no trace of an empty
+# folder, and the installer creates Data on install (verified against
+# the archive listing of a shipped sibling package built the same
+# way). Extraction creates the empty Data folder afterwards, so what
+# callers see is the installed layout. App, which carries the
+# payload, must be in the archive; its absence is a failure.
+function Expand-PortablePackage([string] $PackagePath, [string] $Destination) {
     if (Test-Path -LiteralPath $Destination) { throw "Portable package destination already exists: $Destination" }
     $package = (Resolve-Path -LiteralPath $PackagePath).Path
-    $packageHash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash
-    $marker = Join-Path ([IO.Path]::GetTempPath()) "purgeon-paf-install-hang-$packageHash.txt"
-    if (Test-Path -LiteralPath $marker) {
-        Write-Host 'Portable package: the silent install of this exact package already hung on this machine; taking the payload by inert extraction instead (the hang and warning are in this job''s earlier log).'
-    } else {
-        Write-Host "Portable package: launching `"$package`" /S /D=$Destination (bounded to ${InstallTimeoutSeconds}s; logged so a hang is diagnosable)"
-        $process = [Diagnostics.Process]::new()
-        $process.StartInfo = [Diagnostics.ProcessStartInfo]::new($package, "/S /D=$Destination")
-        $process.StartInfo.UseShellExecute = $false
-        try {
-            if (!$process.Start()) { throw 'Portable package installer could not start.' }
-            if ($process.WaitForExit($InstallTimeoutSeconds * 1000)) {
-                if ($process.ExitCode -ne 0) { throw "Portable package install failed with exit code $($process.ExitCode)." }
-                Write-Host 'Portable package: silent install completed.'
-                return 'silent-install'
-            }
-            try { $process.Kill($true) } catch [InvalidOperationException] { }
-            if (!$process.WaitForExit(5000)) { throw 'Portable package installer could not be terminated after its timeout.' }
-        } finally { $process.Dispose() }
-        [IO.File]::WriteAllText($marker, "Silent install of $package (SHA-256 $packageHash) did not exit within ${InstallTimeoutSeconds}s and was terminated at $([DateTime]::UtcNow.ToString('o')).")
-        Write-Warning "Portable package installer did not exit within ${InstallTimeoutSeconds}s and was terminated. Continuing with the payload taken by inert extraction; the callers hash-check the payload against the release manifest either way. Interactive install of the package is not proven by this step."
-        if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force }
-    }
     $sevenZip = Get-SevenZipPath
-    Write-Host "Portable package: extracting inertly with $sevenZip into $Destination"
+    Write-Host "Portable package: taking the payload inertly with $sevenZip into $Destination (the package is not run: a PortableApps.com installer only runs unattended from the PortableApps.com Platform — see the comment above Expand-PortablePackage in windows-package-tools.ps1)"
     $extract = [Diagnostics.Process]::new()
     $extract.StartInfo = [Diagnostics.ProcessStartInfo]::new($sevenZip)
     $extract.StartInfo.UseShellExecute = $false
@@ -214,8 +207,16 @@ function Expand-PortablePackage([string] $PackagePath, [string] $Destination, [i
     # it is not part of the installed layout, so it does not stay.
     $runtimeDir = Join-Path $Destination '$PLUGINSDIR'
     if (Test-Path -LiteralPath $runtimeDir) { Remove-Item -LiteralPath $runtimeDir -Recurse -Force }
-    if (!(Test-Path -LiteralPath (Join-Path $Destination 'App')) -or !(Test-Path -LiteralPath (Join-Path $Destination 'Data'))) {
-        throw 'Portable package payload does not have the package layout (App and Data folders).'
+    if (!(Test-Path -LiteralPath (Join-Path $Destination 'App'))) {
+        throw 'Portable package payload does not have the package layout (no App folder).'
+    }
+    # The archive holds no Data folder (see the layout note above): the
+    # installer creates it on install, so extraction creates it here to
+    # complete the installed layout.
+    $dataDir = Join-Path $Destination 'Data'
+    if (!(Test-Path -LiteralPath $dataDir)) {
+        New-Item -ItemType Directory -Path $dataDir | Out-Null
+        Write-Host 'Portable package: the archive carries no Data folder (it is empty in the package and the installer creates it on install); an empty Data folder was created to complete the installed layout.'
     }
     return 'inert-extraction'
 }

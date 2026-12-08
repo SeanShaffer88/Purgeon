@@ -99,11 +99,12 @@ try {
     } else {
         $extract = Join-Path $out 'portable with spaces'
         # The portable package is a PortableApps.com installer: obtain the
-        # payload layout it carries (the real silent install first, bounded
-        # and logged; inert extraction if the installer hangs, as it is
-        # known to do on headless CI) and run the payload from the package
-        # layout. Its data belongs in the package's Data folder. The report
-        # records how the payload was obtained.
+        # payload layout it carries and run the payload from the package
+        # layout. The package is not run — a PortableApps.com installer
+        # only runs unattended from the PortableApps.com Platform, so the
+        # payload is taken inertly (Expand-PortablePackage carries the
+        # evidence). Its data belongs in the package's Data folder. The
+        # report records how the payload was obtained.
         $packageManifest = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
         $paf = Join-Path $Directory "PurgeonPortable_$($packageManifest.version).paf.exe"
         $report.payloadSource = Expand-PortablePackage $paf $extract

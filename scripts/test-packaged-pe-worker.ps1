@@ -85,10 +85,11 @@ try {
     if ($mode -eq 'Release') {
         & "$PSScriptRoot/verify-windows-package.ps1" -Directory $Directory -Manifest $Manifest -EvidenceDirectory $EvidenceDirectory | Out-Null
         # The portable package is a PortableApps.com installer: obtain the
-        # payload layout it carries and probe the payload. The acquisition
-        # tries the real silent install first (bounded and logged) and
-        # falls back to inert extraction if the installer hangs, which it
-        # is known to do on headless CI; the report records which happened.
+        # payload layout it carries and probe the payload. The package is
+        # not run — a PortableApps.com installer only runs unattended
+        # from the PortableApps.com Platform, so the payload is taken
+        # inertly (Expand-PortablePackage carries the evidence) and the
+        # report records how it was obtained.
         $releaseManifest = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
         $packagePath = Join-Path $Directory "PurgeonPortable_$($releaseManifest.version).paf.exe"
         $extract = Join-Path $scratch 'portable with spaces'
