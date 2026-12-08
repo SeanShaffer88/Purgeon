@@ -41,9 +41,10 @@ Read `CONSTRAINTS.md` before writing code. Do not weaken it to make a change pas
   Application performance budgets are not yet established; do not invent results.
 - Do not merge or tag a release while full-gate blockers remain. Windows releases
   are x64-only and require exactly `Purgeon-Setup-x64.exe` and
-  `Purgeon-Portable-x64.zip`, built with `npm run dist:windows`. There is no x86
-  build and no MSI. The ZIP contains the single portable build
-  (`Purgeon-Portable-x64.exe`), LICENSE and PORTABLE.txt.
+  `PurgeonPortable_<version>.paf.exe`, built with `npm run dist:windows`. There is no x86
+  build and no MSI. The portable asset is a PortableApps.com package built by
+  `scripts/build-paf.ps1` from the payload (`purgeon.exe`, the `portable`
+  marker and PORTABLE.txt); package data lives in the package's `Data` folder.
   Verify downloaded contents/hashes. Installer mutation tests run only on disposable
   GitHub-hosted runners.
 

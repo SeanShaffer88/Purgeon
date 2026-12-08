@@ -326,10 +326,12 @@ milestone, not whole-product release certification.
   Legacy SweepUninstall identifiers remain only for existing data, package identity,
   task cleanup, shell integration and documented migration compatibility.
 - `npm run dist:windows` builds the x64 NSIS installer, then emits exactly
-  `Purgeon-Setup-x64.exe` and `Purgeon-Portable-x64.zip`. Purgeon is x64-only:
+  `Purgeon-Setup-x64.exe` and `PurgeonPortable_<version>.paf.exe`. Purgeon is x64-only:
   there is no x86 build and no MSI.
-- The ZIP has the portable executable, LICENSE and PORTABLE.txt at its root.
-  Portable data lives beside the executable. The package script rejects a
+- The portable package is a PortableApps.com installer built by
+  `scripts/build-paf.ps1` from the payload (`purgeon.exe`, the `portable`
+  marker and PORTABLE.txt). Package data lives in the package's `Data`
+  folder, which upgrades preserve. The package script rejects a
   nonempty output folder and verifies PE architecture, archive membership and
   hashes. Hash evidence is internal to CI, outside the two assets.
 - Tauri bundles the WebView2 bootstrapper rather than generating a PowerShell

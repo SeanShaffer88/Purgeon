@@ -2,7 +2,7 @@
 
 Dependency-free ESM extraction of [SeanShaffer88/Purgeon](https://github.com/SeanShaffer88/Purgeon), MIT, copyright Sean Shaffer. The app composes the same canonical implementations through private repository wrappers. No npm registry publication is configured or performed.
 
-Install a locally produced tarball with `npm install --offline --ignore-scripts ./purgeon-core-1.6.3.tgz`. Produce it with `npm pack ./packages/purgeon-core --ignore-scripts`. See [CAPABILITIES.md](./CAPABILITIES.md) for every named operation, channel, dependency and app-only boundary. Package exports are explicit; arbitrary dispatch and raw system access are unsupported. The export map is an API boundary, not a security sandbox against reading installed private files or malicious host adapters.
+Install a locally produced tarball with `npm install --offline --ignore-scripts ./purgeon-core-1.6.4.tgz`. Produce it with `npm pack ./packages/purgeon-core --ignore-scripts`. See [CAPABILITIES.md](./CAPABILITIES.md) for every named operation, channel, dependency and app-only boundary. Package exports are explicit; arbitrary dispatch and raw system access are unsupported. The export map is an API boundary, not a security sandbox against reading installed private files or malicious host adapters.
 
 ```js
 import { registerRuntime, initializeRuntime } from 'purgeon-core/runtime';
@@ -46,4 +46,4 @@ prevention; renderer URLs, paths, signer data and approval booleans are rejected
 
 `npm run test:package` packs the real artifact, installs it offline with scripts disabled into an independent temporary consumer, imports every supported subpath, checks every named operation before initialization and exercises fake-host settings, groups and dialog workflows plus denial, missing approval, failed initialization, ownership, serialization, tampering and no-retry cases. CI runs this check separately from the app regression suite. No new dependency is required.
 
-The root application stays private. The library tarball is a separate development deliverable; the Windows release asset contract remains exactly `Purgeon-Setup-x64.exe` and `Purgeon-Portable-x64.zip`. Native extraction into standalone crates, whole-backend static typing, coverage certification, live installer validation and independent multi-runtime hosts are outside this slice.
+The root application stays private. The library tarball is a separate development deliverable; the Windows release asset contract remains exactly `Purgeon-Setup-x64.exe` and `PurgeonPortable_<version>.paf.exe`. Native extraction into standalone crates, whole-backend static typing, coverage certification, live installer validation and independent multi-runtime hosts are outside this slice.

@@ -1,0 +1,63 @@
+# What Purgeon is, as CrimsonInstall reads it — for the portable package only.
+#
+# Purgeon's Setup program is still the Tauri NSIS bundle; this file is NOT
+# packed into a setup program. It exists so `crimsoninstall paf-tree`
+# (scripts/build-paf.ps1) can make the PortableApps.com Format tree for the
+# same payload. Only the fields paf-tree reads are load-bearing here; the
+# setup-only fields are written out so the file stays a complete, honest
+# CrimsonInstall manifest if that ever changes.
+#
+# The format is CrimsonInstall's own, and is not TOML proper: flat
+# key = value lines, strings in double quotes. Its schema is
+# docs/AI_PACKAGING.md in the CrimsonInstall repository.
+# Paths are relative to this file.
+
+program_name = "Purgeon"
+# Kept in step with package.json at release preparation; the build also
+# passes --version from package.json, which wins.
+version = "1.6.4"
+tagline = "Windows uninstaller that removes what programs leave behind"
+# What the package launches. At the root of the payload.
+exe_name = "purgeon.exe"
+publisher = "Sean Shaffer"
+license_file = "../LICENSE"
+icon_file = "../src-tauri/icons/icon.ico"
+
+# Setup-only fields (unused while the setup program is the Tauri bundle):
+# a per-user install, Start menu entry, no installer checkboxes for
+# autostart/tray/minimized — Purgeon offers those in the app itself.
+default_scope = "user"
+default_start_menu = true
+default_desktop = false
+show_autostart = false
+show_tray = false
+show_minimized = false
+
+# Windows 10, the first build of it: Purgeon is 64-bit Windows 10/11 only
+# (see PORTABLE.txt), and the Rust toolchain needs Windows 10 as well.
+min_windows_build = 10240
+
+# purgeon.exe is most of the payload and compresses to about half.
+compression = "deflate"
+
+# The PortableApps.com form of the same payload, for `crimsoninstall
+# paf-tree` (scripts/build-paf.ps1). The tree it makes is built into
+# PurgeonPortable_<version>.paf.exe by the official PortableApps.com
+# Installer, the release pinned as portableapps_installer in
+# packaging/crimsoninstall.json. package_version is not written here:
+# paf-tree derives it from version by padding to four parts
+# (1.6.4 -> 1.6.4.0). close_exe is not set either: the executable it would
+# name is purgeon.exe, which is the Start executable, and the official
+# installer already checks that one itself.
+[paf]
+name = "Purgeon Portable"
+appid = "PurgeonPortable"
+base_app_name = "Purgeon"
+category = "Utilities"
+description = "Windows uninstaller with leftover scanning, install monitoring and backups"
+homepage = "https://github.com/SeanShaffer88/Purgeon"
+language = "Multilingual"
+shareable = true
+open_source = true
+freeware = true
+commercial_use = true

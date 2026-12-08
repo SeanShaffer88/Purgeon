@@ -84,7 +84,19 @@ try {
     $portableName = 'Purgeon-Portable-x64.exe'
     if ($mode -eq 'Release') {
         & "$PSScriptRoot/verify-windows-package.ps1" -Directory $Directory -Manifest $Manifest -EvidenceDirectory $EvidenceDirectory | Out-Null
-        $archive = Join-Path $Directory 'Purgeon-Portable-x64.zip'
+        # The portable package is a PortableApps.com installer: obtain the
+        # payload layout it carries and probe the payload. The package is
+        # not run — a PortableApps.com installer only runs unattended
+        # from the PortableApps.com Platform, so the payload is taken
+        # inertly (Expand-PortablePackage carries the evidence) and the
+        # report records how it was obtained.
+        $releaseManifest = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
+        $packagePath = Join-Path $Directory "PurgeonPortable_$($releaseManifest.version).paf.exe"
+        $extract = Join-Path $scratch 'portable with spaces'
+        $report.payloadSource = Expand-PortablePackage $packagePath $extract
+        $exe = Get-ChildItem -LiteralPath $extract -Filter 'purgeon.exe' -Recurse -File | Select-Object -First 1 -ExpandProperty FullName
+        if (!$exe) { throw 'Portable package did not install a purgeon.exe.' }
+        $portableKey = 'purgeon.exe'
     } else {
         $source = (Resolve-Path -LiteralPath $ProbeExecutable).Path
         Assert-PeMachine $source 0x8664
@@ -95,17 +107,21 @@ try {
         $archive = Join-Path $scratch 'probe-portable.zip'
         Compress-Archive -LiteralPath @((Join-Path $stage.FullName $portableName), (Join-Path $stage.FullName 'LICENSE'), (Join-Path $stage.FullName 'PORTABLE.txt')) -DestinationPath $archive
     }
-    $extract = Join-Path $scratch 'portable with spaces'
-    Expand-Archive -LiteralPath $archive -DestinationPath $extract
-    $exe = Join-Path $extract $portableName
+    if ($mode -ne 'Release') {
+        $extract = Join-Path $scratch 'portable with spaces'
+        Expand-Archive -LiteralPath $archive -DestinationPath $extract
+        $exe = Join-Path $extract $portableName
+        $packagePath = $archive
+        $portableKey = $portableName
+    }
     Assert-PeMachine $exe 0x8664
     if ($mode -eq 'Release') {
         $expected = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
-        if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $expected.portable.$portableName) {
+        if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $expected.portable.$portableKey) {
             throw 'Extracted executable differs from the release manifest.'
         }
     } else { Assert-PackageFileIdentity $exe $identity }
-    $report.packageSha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    $report.packageSha256 = (Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash
     $report.executableSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
 
     $result = Invoke-PeWorkerProbe $exe $report

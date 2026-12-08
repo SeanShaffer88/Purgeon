@@ -13,7 +13,7 @@ Copy-Item -LiteralPath $Manifest -Destination $testManifest
 if (!$EvidenceDirectory) { $EvidenceDirectory = "$((Resolve-Path -LiteralPath $Directory).Path)-evidence" }
 $testEvidence = "$fixture-evidence"
 New-Item -ItemType Directory -Path $testEvidence | Out-Null
-foreach ($name in @('purgeon.exe','receipt.json')) { Copy-Item -LiteralPath (Join-Path $EvidenceDirectory $name) -Destination (Join-Path $testEvidence $name) }
+foreach ($name in @('purgeon.exe','receipt.json','PurgeonPortable.paf.exe')) { Copy-Item -LiteralPath (Join-Path $EvidenceDirectory $name) -Destination (Join-Path $testEvidence $name) }
 
 function Expect-Failure([scriptblock] $Action, [string] $Message) {
     try { & $Action } catch {
@@ -22,6 +22,7 @@ function Expect-Failure([scriptblock] $Action, [string] $Message) {
     }
     throw "Expected failure was accepted: $Message"
 }
+$package = Get-Content -Raw -LiteralPath "$root/package.json" | ConvertFrom-Json
 $verify = { & "$PSScriptRoot/verify-windows-package.ps1" -Directory $fixture -Manifest $testManifest -EvidenceDirectory $testEvidence }
 & $verify
 
@@ -45,23 +46,24 @@ Set-Content -LiteralPath $extra -Value 'extra asset'
 Expect-Failure $verify 'exactly the two'
 Remove-Item -LiteralPath $extra
 
-$archivePath = Join-Path $fixture 'Purgeon-Portable-x64.zip'
-$archive = [IO.Compression.ZipFile]::Open($archivePath, [IO.Compression.ZipArchiveMode]::Update)
-try {
-    $archive.GetEntry('PORTABLE.txt').Delete()
-    $entry = $archive.CreateEntry('PORTABLE.txt')
-    $writer = [IO.StreamWriter]::new($entry.Open())
-    try { $writer.Write('Changed portable instructions') } finally { $writer.Dispose() }
-} finally { $archive.Dispose() }
+$pafPath = Join-Path $fixture "PurgeonPortable_$($package.version).paf.exe"
+[IO.File]::AppendAllText($pafPath, 'tampered')
 Expect-Failure $verify 'Asset hash mismatch'
 
-# Even if someone recomputes the outer ZIP hash, each original entry is checked.
+# Even if someone recomputes the outer package hash, the manifest's
+# portable map must still name the package it describes.
 $evidence = Get-Content -LiteralPath $testManifest -Raw | ConvertFrom-Json
-$evidence.assets.'Purgeon-Portable-x64.zip' = (Get-FileHash -LiteralPath $archivePath).Hash
+$pafKey = "PurgeonPortable_$($package.version).paf.exe"
+$newHash = (Get-FileHash -LiteralPath $pafPath).Hash
+$evidence.assets.$pafKey = $newHash
 $evidence | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $testManifest -Encoding utf8
-# Keep the receipt's outer artifact binding consistent to reach the inner-entry gate.
+# Keep the receipt's outer artifact binding consistent to reach the inner gate.
 $receipt = Get-Content -LiteralPath "$testEvidence/receipt.json" -Raw | ConvertFrom-Json
-$receipt.assets.'Purgeon-Portable-x64.zip' = $evidence.assets.'Purgeon-Portable-x64.zip'
+$receipt.assets.$pafKey = $newHash
+# The retained evidence copy is the same tampered file, so every receipt
+# binding stays consistent and the portable-map gate is what must fire.
+Copy-Item -LiteralPath $pafPath -Destination (Join-Path $testEvidence 'PurgeonPortable.paf.exe') -Force
+$receipt.paf = Get-PackageFileIdentity (Join-Path $testEvidence 'PurgeonPortable.paf.exe')
 $receipt | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$testEvidence/receipt.json"
 Expect-Failure $verify 'Portable hash mismatch'
-Write-Output 'Passed 6 negative packaging checks: payload substitution, installer binding, existing output, extra asset, changed ZIP and changed entry.'
+Write-Output 'Passed 6 negative packaging checks: payload substitution, installer binding, existing output, extra asset, changed portable package and recomputed package hash.'

@@ -8,7 +8,7 @@ import path from 'node:path';
 test('installer capture and receipt reject substitutions and stale reuse using inert PE fixtures', { skip: process.platform !== 'win32' }, () => {
   const root = mkdtempSync(path.join(tmpdir(), 'purgeon-package-test-'));
   mkdirSync(path.join(root, 'scripts'));
-  for (const name of ['windows-package-tools.ps1', 'sign-windows.ps1', 'package-windows.ps1', 'verify-windows-package.ps1', 'test-package-verifier.ps1']) {
+  for (const name of ['windows-package-tools.ps1', 'sign-windows.ps1', 'package-windows.ps1', 'verify-windows-package.ps1', 'test-package-verifier.ps1', 'build-paf.ps1']) {
     copyFileSync(new URL(`../scripts/${name}`, import.meta.url), path.join(root, 'scripts', name));
   }
   const command = String.raw`
@@ -88,19 +88,19 @@ if ((Get-FileHash $main).Hash -eq $captured.payload.sha256) { throw 'Fixture var
 [void][IO.Directory]::CreateDirectory((Join-Path $PWD 'release-evidence'))
 Copy-Item $setup ./release/Purgeon-Setup-x64.exe
 Copy-Item ./capture/purgeon.exe ./release-evidence/purgeon.exe
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = [IO.Compression.ZipFile]::Open((Join-Path $PWD 'release/Purgeon-Portable-x64.zip'), [IO.Compression.ZipArchiveMode]::Create)
-$entries = [ordered]@{ 'Purgeon-Portable-x64.exe' = $main; 'LICENSE' = (Join-Path $PWD 'LICENSE'); 'PORTABLE.txt' = (Join-Path $PWD 'PORTABLE.txt') }
-$portable = [ordered]@{}
-try { foreach ($entry in $entries.GetEnumerator()) {
-  [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entry.Value, $entry.Key)
-  $portable[$entry.Key] = (Get-FileHash $entry.Value).Hash
-} } finally { $zip.Dispose() }
-$assets = @{ 'Purgeon-Setup-x64.exe' = (Get-FileHash ./release/Purgeon-Setup-x64.exe).Hash; 'Purgeon-Portable-x64.zip' = (Get-FileHash ./release/Purgeon-Portable-x64.zip).Hash }
+# Model the portable package: one NSIS-stub PE, copied to the release
+# folder under its versioned name and to evidence under its fixed name,
+# exactly as package-windows.ps1 lays the real package down.
+$pafFixture = Join-Path $PWD 'paf-fixture.exe'
+Write-Pe $pafFixture 0x14c 5
+Copy-Item $pafFixture ./release/PurgeonPortable_1.5.0-alpha.1.paf.exe
+Copy-Item $pafFixture ./release-evidence/PurgeonPortable.paf.exe
+$assets = @{ 'Purgeon-Setup-x64.exe' = (Get-FileHash ./release/Purgeon-Setup-x64.exe).Hash; 'PurgeonPortable_1.5.0-alpha.1.paf.exe' = (Get-FileHash ./release/PurgeonPortable_1.5.0-alpha.1.paf.exe).Hash }
+$portable = [ordered]@{ 'PurgeonPortable_1.5.0-alpha.1.paf.exe' = $assets.'PurgeonPortable_1.5.0-alpha.1.paf.exe'; 'purgeon.exe' = (Get-FileHash $main).Hash }
 $installed = @{ 'purgeon.exe' = @{ sha256 = $captured.payload.sha256; byteLength = 128; machine = 0x8664; bundleType = 'nsis'; installerSha256 = $assets.'Purgeon-Setup-x64.exe' } }
 $manifest = @{ schemaVersion = 2; version = '1.5.0-alpha.1'; assets = $assets; portable = $portable; installed = $installed }
 $manifest | ConvertTo-Json -Depth 6 | Set-Content ./release-manifest.json
-$receipt = @{ schemaVersion = 2; version = $manifest.version; target = 'x86_64-pc-windows-msvc'; buildId = $buildId; signing = 'unsigned'; inputs = (Get-PackageInputBinding $PWD.Path); mainBinary = $main; setupBinary = $setup; payload = $captured.payload; portable = (Get-PackageFileIdentity $main); installer = (Get-PackageFileIdentity $setup); assets = $assets }
+$receipt = @{ schemaVersion = 2; version = $manifest.version; target = 'x86_64-pc-windows-msvc'; buildId = $buildId; signing = 'unsigned'; inputs = (Get-PackageInputBinding $PWD.Path); mainBinary = $main; setupBinary = $setup; payload = $captured.payload; portable = (Get-PackageFileIdentity $main); installer = (Get-PackageFileIdentity $setup); paf = (Get-PackageFileIdentity (Join-Path $PWD 'release-evidence/PurgeonPortable.paf.exe')); assets = $assets }
 $receipt | ConvertTo-Json -Depth 6 | Set-Content ./release-evidence/receipt.json
 & ./scripts/verify-windows-package.ps1 -Directory release -Manifest release-manifest.json
 & ./scripts/test-package-verifier.ps1 -Directory release -Manifest release-manifest.json

@@ -1847,6 +1847,30 @@ async fn snapshot_subtree(path: String, key: String) -> Result<snapshot::Subtree
         .map_err(|e| e.to_string())?
 }
 
+/// If the program sits in a PortableApps.com package layout, return the
+/// package's `Data` folder: either the payload executable under
+/// `App\<name>` with a `Data` folder at the package root, or the
+/// package-root launcher copy with `App` and `Data` beside it. The
+/// PortableApps installer replaces `App` on upgrade and preserves
+/// `Data`, so package data belongs in `Data`, not beside the payload.
+fn paf_data_root(exe_dir: &Path) -> Option<PathBuf> {
+    if exe_dir.join("App").is_dir() && exe_dir.join("Data").is_dir() {
+        return Some(exe_dir.join("Data"));
+    }
+    let app_dir = exe_dir.parent()?;
+    if app_dir
+        .file_name()?
+        .to_string_lossy()
+        .eq_ignore_ascii_case("App")
+    {
+        let root = app_dir.parent()?;
+        if root.join("Data").is_dir() {
+            return Some(root.join("Data"));
+        }
+    }
+    None
+}
+
 /// Portable mode: when the program file's name contains "portable" (as the portable release's
 /// does) or a file named "portable" sits next to it, all data is kept in a "Purgeon Data"
 /// folder beside it instead of in the user's profile. Falls back to normal mode when that
@@ -1861,6 +1885,14 @@ fn portable_dir() -> Option<PathBuf> {
         .contains("portable");
     if !named && !dir.join("portable").exists() {
         return None;
+    }
+    // In a PortableApps.com package the data belongs in the package's
+    // Data folder: the installer replaces App on upgrade and preserves Data.
+    if let Some(data_root) = paf_data_root(dir) {
+        let data = data_root.join("Purgeon Data");
+        if fs::create_dir_all(&data).is_ok() {
+            return Some(data);
+        }
     }
     // A portable copy from before the rename keeps using its "SweepUninstall Data" folder.
     let old = dir.join("SweepUninstall Data");
@@ -2773,4 +2805,49 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Purgeon");
+}
+
+#[cfg(test)]
+mod paf_data_root_tests {
+    use super::paf_data_root;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("purgeon-paf-test-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn payload_layout_resolves_package_data() {
+        let root = scratch("payload");
+        let payload = root.join("App").join("Purgeon");
+        fs::create_dir_all(&payload).unwrap();
+        fs::create_dir_all(root.join("Data")).unwrap();
+        assert_eq!(paf_data_root(&payload), Some(root.join("Data")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn root_layout_resolves_package_data() {
+        let root = scratch("root");
+        fs::create_dir_all(root.join("App")).unwrap();
+        fs::create_dir_all(root.join("Data")).unwrap();
+        assert_eq!(paf_data_root(&root), Some(root.join("Data")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plain_folder_is_not_a_package() {
+        let dir = scratch("plain");
+        assert_eq!(paf_data_root(&dir), None);
+        let nested = dir.join("App").join("Purgeon");
+        fs::create_dir_all(&nested).unwrap();
+        // An App folder alone, with no package Data folder, is not a package.
+        assert_eq!(paf_data_root(&nested), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -530,11 +530,11 @@ original files. Purgeon is 64-bit only: it needs 64-bit Windows 10 or 11.
   users, with a Start Menu shortcut. Its last page offers to start Purgeon with
   Windows (unticked). Silent installation uses `/S`; an optional
   `/D=C:\Your Folder` must be last and unquoted.
-- **`Purgeon-Portable-x64.zip`** contains `Purgeon-Portable-x64.exe`, LICENSE,
-  and PORTABLE.txt. Extract everything first, then run the executable. Its data
-  lives in the adjacent `Purgeon Data` folder. Keep the whole folder when moving
-  to another PC. Names containing `portable`, or a neighboring file named
-  `portable`, enable this storage mode.
+- **`PurgeonPortable_1.6.4.paf.exe`** is the portable package
+  (PortableApps.com format). Run it and it places Purgeon in a folder you
+  choose; start it with `PurgeonPortable.exe` there. Settings, backups and
+  WebView2 data live in the package's `Data` folder, travel with the folder,
+  and are kept when a newer package replaces the program files.
 
 **Upgrading from SweepUninstall:** Purgeon is the same program under a new name.
 - Your settings, backups, snapshots, groups and Change History carry over: Purgeon uses the same data folder.
@@ -597,7 +597,7 @@ are skipped automatically on non-Windows hosts and run in full on the Windows
 CI runners; the suite is green on every platform and fully enforced on
 Windows. Native check commands are in [AGENTS.md](AGENTS.md). Windows releases
 are x64-only: `npm run dist:windows` builds exactly `Purgeon-Setup-x64.exe` and
-`Purgeon-Portable-x64.zip`. The output directory must be empty; existing files
+`PurgeonPortable_<version>.paf.exe`. The output directory must be empty; existing files
 are never silently removed. CI runs the full gate (lint, typecheck, safety
 tests, native fmt/clippy/tests for `x86_64-pc-windows-msvc`), builds the two
 assets, tests silent install/uninstall on its disposable x64 runner, then
