@@ -14,6 +14,11 @@ export async function checkExitMarker() {
 let timer = null;
 export function watchExitMarker() {
   if (timer) return;
+  // The 2s cadence is deliberate, not an unexamined poll: the native side only
+  // honors a marker for 120 seconds after the installer writes it, and the
+  // app must exit inside that window even while it sits in the tray, so
+  // neither a longer/backed-off interval nor visibility pausing is safe here.
+  // There is no event source for the marker file to wait on instead.
   timer = setInterval(() => { checkExitMarker().catch(() => {}); }, 2000);
   checkExitMarker().catch(() => {});
 }
