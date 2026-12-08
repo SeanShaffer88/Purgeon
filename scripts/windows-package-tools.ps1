@@ -51,7 +51,7 @@ function Get-PackageSigningBinding {
 function Get-PackageInputBinding([string] $Root) {
     # Include application, native and packaging inputs, excluding generated trees.
     $files = [Collections.Generic.List[string]]::new()
-    foreach ($folder in @('src', 'packages/purgeon-core/src', 'src-tauri/src', 'src-tauri/capabilities', 'src-tauri/icons', 'src-tauri/windows', '.cargo', 'src-tauri/.cargo', 'scripts', 'public')) {
+    foreach ($folder in @('src', 'packaging', 'packages/purgeon-core/src', 'src-tauri/src', 'src-tauri/capabilities', 'src-tauri/icons', 'src-tauri/windows', '.cargo', 'src-tauri/.cargo', 'scripts', 'public')) {
         $path = Join-Path $Root $folder
         if (Test-Path -LiteralPath $path) {
             foreach ($file in Get-ChildItem -LiteralPath $path -File -Recurse) { $files.Add($file.FullName) }
@@ -95,6 +95,7 @@ function Save-InstallerPayload([string] $Binary, [string] $CaptureContext) {
 
 function Assert-InstalledPackageEvidence($Manifest, [string] $EvidenceDirectory) {
     if ($Manifest.schemaVersion -ne 2) { throw 'Package manifest schema 2 is required. Rebuild the package.' }
+    $pafName = "PurgeonPortable_$($Manifest.version).paf.exe"
     $installed = $Manifest.installed.'purgeon.exe'
     if ($installed.machine -ne 0x8664 -or $installed.bundleType -cne 'nsis' -or $installed.installerSha256 -ne $Manifest.assets.'Purgeon-Setup-x64.exe') { throw 'Installed payload installer binding is invalid. Rebuild the package.' }
     $payload = Join-Path $EvidenceDirectory 'purgeon.exe'
@@ -102,16 +103,19 @@ function Assert-InstalledPackageEvidence($Manifest, [string] $EvidenceDirectory)
     Assert-PeMachine $payload 0x8664
     $receipt = Get-Content -LiteralPath (Join-Path $EvidenceDirectory 'receipt.json') -Raw | ConvertFrom-Json
     if ($receipt.signing -cnotmatch '^(unsigned|signed:[A-F0-9]{64})$' -or !$receipt.inputs -or !$receipt.mainBinary -or !$receipt.setupBinary) { throw 'Incomplete package receipt. Run a fresh Windows package build.' }
-    foreach ($identity in @($receipt.payload, $receipt.portable, $receipt.installer)) {
+    foreach ($identity in @($receipt.payload, $receipt.portable, $receipt.installer, $receipt.paf)) {
         if ($identity.sha256 -notmatch '^[A-Fa-f0-9]{64}$' -or $identity.byteLength -lt 64) { throw 'Invalid package receipt file identity. Run a fresh Windows package build.' }
     }
-    foreach ($name in @('Purgeon-Setup-x64.exe','Purgeon-Portable-x64.zip')) {
+    foreach ($name in @('Purgeon-Setup-x64.exe', $pafName)) {
         if ($receipt.assets.$name -notmatch '^[A-Fa-f0-9]{64}$') { throw 'Incomplete receipt artifact hashes. Run a fresh Windows package build.' }
     }
     if ($receipt.schemaVersion -ne 2 -or $receipt.buildId -cnotmatch '^[a-f0-9]{32}$' -or $receipt.version -cne $Manifest.version -or $receipt.target -cne 'x86_64-pc-windows-msvc' -or
         $receipt.payload.sha256 -ne $installed.sha256 -or $receipt.payload.byteLength -ne $installed.byteLength -or
-        $receipt.installer.sha256 -ne $installed.installerSha256 -or $receipt.portable.sha256 -ne $Manifest.portable.'Purgeon-Portable-x64.exe' -or
-        $receipt.assets.'Purgeon-Setup-x64.exe' -ne $Manifest.assets.'Purgeon-Setup-x64.exe' -or $receipt.assets.'Purgeon-Portable-x64.zip' -ne $Manifest.assets.'Purgeon-Portable-x64.zip') {
+        $receipt.installer.sha256 -ne $installed.installerSha256 -or $receipt.portable.sha256 -ne $Manifest.portable.'purgeon.exe' -or
+        $receipt.assets.'Purgeon-Setup-x64.exe' -ne $Manifest.assets.'Purgeon-Setup-x64.exe' -or $receipt.assets.$pafName -ne $Manifest.assets.$pafName) {
+        throw 'Package receipt artifact binding mismatch. Rebuild or download matching evidence.'
+    }
+    if ($receipt.paf.sha256 -ne $Manifest.assets.$pafName -or $Manifest.portable.$pafName -ne $Manifest.assets.$pafName) {
         throw 'Package receipt artifact binding mismatch. Rebuild or download matching evidence.'
     }
     # Download validation intentionally never resolves the build machine's source paths.

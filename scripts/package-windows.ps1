@@ -60,9 +60,10 @@ try {
         if ($receipt.schemaVersion -ne 2 -or $receipt.version -cne $version -or $receipt.target -cne 'x86_64-pc-windows-msvc' -or $receipt.signing -cne $signing -or $receipt.inputs -cne $inputs -or $receipt.mainBinary -ine $mainBinary -or $receipt.setupBinary -ine $setup64) { throw 'Stale package receipt. Run dist:windows without SkipBuild using a new output/evidence directory.' }
         Assert-PackageFileIdentity $mainBinary $receipt.portable
         Assert-PackageFileIdentity $setup64 $receipt.installer
+        Assert-PackageFileIdentity "$evidencePath/PurgeonPortable.paf.exe" $receipt.paf
         Assert-PackageFileIdentity "$evidencePath/purgeon.exe" $receipt.payload
         $priorManifest = @{ schemaVersion = 2; version = $receipt.version; assets = $receipt.assets;
-            portable = @{ 'Purgeon-Portable-x64.exe' = $receipt.portable.sha256 };
+            portable = @{ 'purgeon.exe' = $receipt.portable.sha256; "PurgeonPortable_$($receipt.version).paf.exe" = $receipt.paf.sha256 };
             installed = @{ 'purgeon.exe' = @{ sha256 = $receipt.payload.sha256; byteLength = $receipt.payload.byteLength; machine = 0x8664; bundleType = 'nsis'; installerSha256 = $receipt.installer.sha256 } } }
         $null = Assert-InstalledPackageEvidence $priorManifest $evidencePath
         $capture = @{ payload = $receipt.payload }
@@ -77,26 +78,33 @@ try {
             if ((Get-AuthenticodeSignature -LiteralPath $binary).Status -ne 'Valid') { throw "Final package input has no valid signature: $binary" }
         }
     }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zipPath = Join-Path ([IO.Path]::GetTempPath()) ('purgeon-package-' + [guid]::NewGuid().ToString('N') + '.zip')
-    $zip = [IO.Compression.ZipFile]::Open($zipPath, [IO.Compression.ZipArchiveMode]::Create)
-    try {
-        $entries = [ordered]@{
-            'Purgeon-Portable-x64.exe' = "$x64/purgeon.exe"
-            'LICENSE' = "$root/LICENSE"
-            'PORTABLE.txt' = "$root/PORTABLE.txt"
-        }
-        foreach ($entry in $entries.GetEnumerator()) {
-            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entry.Value, $entry.Key) | Out-Null
-        }
-    } finally { $zip.Dispose() }
+    $pafName = "PurgeonPortable_$version.paf.exe"
+    if ($SkipBuild) {
+        $pafPath = Join-Path $evidencePath 'PurgeonPortable.paf.exe'
+    } else {
+        # Stage the portable payload: the application, the marker file that
+        # turns portable storage on, and its instructions. The package is
+        # built by scripts/build-paf.ps1 (PortableApps.com Format); the
+        # payload folder it packs is exactly these three files.
+        $stageDirectory = Join-Path ([IO.Path]::GetTempPath()) ('purgeon-payload-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $stageDirectory | Out-Null
+        Copy-Item -LiteralPath $mainBinary -Destination (Join-Path $stageDirectory 'purgeon.exe')
+        [IO.File]::WriteAllText((Join-Path $stageDirectory 'portable'), "Purgeon portable package: settings and data live in the package's Data folder.`r`n")
+        Copy-Item -LiteralPath "$root/PORTABLE.txt" -Destination (Join-Path $stageDirectory 'PORTABLE.txt')
+        $pafOutput = Join-Path ([IO.Path]::GetTempPath()) ('purgeon-paf-out-' + [guid]::NewGuid().ToString('N'))
+        try {
+            & "$PSScriptRoot/build-paf.ps1" -PayloadDir $stageDirectory -Version $version -OutputDir $pafOutput
+        } finally { Remove-Item -LiteralPath $stageDirectory -Recurse -Force -ErrorAction SilentlyContinue }
+        $pafPath = Join-Path $pafOutput $pafName
+        if (!(Test-Path -LiteralPath $pafPath -PathType Leaf)) { throw "Portable package build did not produce $pafName." }
+    }
     $hashes = [ordered]@{
         'Purgeon-Setup-x64.exe' = (Get-FileHash -LiteralPath $setup64 -Algorithm SHA256).Hash
-        'Purgeon-Portable-x64.zip' = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+        $pafName = (Get-FileHash -LiteralPath $pafPath -Algorithm SHA256).Hash
     }
-    $portableHashes = [ordered]@{}
-    foreach ($entry in $entries.GetEnumerator()) {
-        $portableHashes[$entry.Key] = (Get-FileHash -LiteralPath $entry.Value -Algorithm SHA256).Hash
+    $portableHashes = [ordered]@{
+        $pafName = $hashes[$pafName]
+        'purgeon.exe' = (Get-FileHash -LiteralPath $mainBinary -Algorithm SHA256).Hash
     }
     # CI evidence only: the two public release assets stay in the output folder.
     $manifest = "$output-manifest.json"
@@ -108,10 +116,11 @@ try {
     }
     if (!(Test-Path -LiteralPath $output)) { New-Item -ItemType Directory -Path $output | Out-Null }
     Copy-Item -LiteralPath $setup64 -Destination "$output/Purgeon-Setup-x64.exe"
-    Copy-Item -LiteralPath $zipPath -Destination "$output/Purgeon-Portable-x64.zip"
+    Copy-Item -LiteralPath $pafPath -Destination "$output/$pafName"
     if (!$SkipBuild) {
         New-Item -ItemType Directory -Path $evidencePath | Out-Null
         Copy-Item -LiteralPath "$captureDirectory/purgeon.exe" -Destination "$evidencePath/purgeon.exe"
+        Copy-Item -LiteralPath $pafPath -Destination "$evidencePath/PurgeonPortable.paf.exe"
         # Capture only the known generated NSIS directory and installed Tauri cache.
         $nsisEvidence = (New-Item -ItemType Directory -Path (Join-Path $evidencePath 'nsis')).FullName
         $generated = Join-Path $x64 'nsis/x64'
@@ -137,13 +146,13 @@ try {
             ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $nsisEvidence 'inputs.json')
 
         @{ schemaVersion = 2; buildId = $buildId; version = $version; target = 'x86_64-pc-windows-msvc'; signing = $signing; inputs = $inputs; mainBinary = $mainBinary; setupBinary = $setup64;
-            payload = $capture.payload; portable = (Get-PackageFileIdentity $mainBinary); installer = (Get-PackageFileIdentity $setup64); assets = $hashes } |
+            payload = $capture.payload; portable = (Get-PackageFileIdentity $mainBinary); installer = (Get-PackageFileIdentity $setup64); paf = (Get-PackageFileIdentity $pafPath); assets = $hashes } |
             ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$evidencePath/receipt.json" -Encoding utf8
     }
     @{ schemaVersion = 2; version = $version; assets = $hashes; portable = $portableHashes; installed = $installed } |
         ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $manifest -Encoding utf8
     & "$PSScriptRoot/verify-windows-package.ps1" -Directory $output -Manifest $manifest -EvidenceDirectory $evidencePath
 } finally {
-    if (Get-Variable zipPath -ErrorAction SilentlyContinue) { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue }
+    if (Get-Variable pafOutput -ErrorAction SilentlyContinue) { Remove-Item -LiteralPath $pafOutput -Recurse -Force -ErrorAction SilentlyContinue }
     Pop-Location
 }

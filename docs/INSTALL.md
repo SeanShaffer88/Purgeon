@@ -5,8 +5,9 @@ Purgeon is free. Get it from the
 only need one of these two files:
 
 - **Purgeon-Setup-x64.exe** — the normal installer.
-- **Purgeon-Portable-x64.zip** — a portable copy that runs from any
-  folder, with nothing installed.
+- **PurgeonPortable_1.6.4.paf.exe** — the portable package
+  (PortableApps.com format). It places Purgeon in a folder you choose,
+  with nothing installed.
 
 ## Setup
 
@@ -24,12 +25,14 @@ any other program.
 
 ## Portable
 
-1. Unzip `Purgeon-Portable-x64.zip` into any folder you can write to
-   (your Documents folder works well).
-2. Run `Purgeon.exe`.
+1. Run `PurgeonPortable_1.6.4.paf.exe` and choose a folder you can
+   write to (your Documents folder works well).
+2. Run `PurgeonPortable.exe` in that folder.
 
-The portable copy keeps its settings and backups in a `data` folder
-beside the program, so moving the folder moves everything. To remove it,
+The portable copy keeps its settings and backups in the `Data` folder
+inside the package folder, so moving the folder moves everything, and a
+newer package pointed at the same folder replaces the program files
+while keeping `Data`. To remove it,
 delete the folder.
 
 ## What Purgeon needs

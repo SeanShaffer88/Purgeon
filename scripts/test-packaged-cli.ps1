@@ -97,9 +97,15 @@ try {
         $data = Join-Path $env:APPDATA 'com.seanshaffer.sweepuninstall'
     } else {
         $extract = Join-Path $out 'portable with spaces'
-        Expand-Archive -LiteralPath (Join-Path $Directory 'Purgeon-Portable-x64.zip') -DestinationPath $extract
-        $exe = Join-Path $extract 'Purgeon-Portable-x64.exe'
-        $data = Join-Path $extract 'Purgeon Data'
+        # The portable package is a PortableApps.com installer: run it
+        # silently into a folder and run the payload from the package
+        # layout. Its data belongs in the package's Data folder.
+        $paf = Join-Path $Directory "PurgeonPortable_$($manifest.version).paf.exe"
+        $install = Start-Process -FilePath $paf -ArgumentList "/S /D=$extract" -Wait -PassThru -WindowStyle Hidden
+        if ($install.ExitCode -ne 0) { throw "Portable package install failed with exit code $($install.ExitCode)." }
+        $exe = Get-ChildItem -LiteralPath $extract -Filter 'purgeon.exe' -Recurse -File | Select-Object -First 1 -ExpandProperty FullName
+        if (!$exe) { throw 'Portable package did not install a purgeon.exe.' }
+        $data = Join-Path $extract 'Data/Purgeon Data'
     }
     function Get-DataSnapshot {
         if (!(Test-Path -LiteralPath $data)) { return @() }

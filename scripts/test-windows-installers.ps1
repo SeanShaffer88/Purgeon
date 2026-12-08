@@ -166,7 +166,7 @@ try {
         $diagnostics = (New-Item -ItemType Directory -Path (Join-Path $out 'diagnostics') -ErrorAction Stop).FullName
         $inputs = [ordered]@{
             'Purgeon-Setup-x64.exe' = (Join-Path $Directory 'Purgeon-Setup-x64.exe')
-            'Purgeon-Portable-x64.zip' = (Join-Path $Directory 'Purgeon-Portable-x64.zip')
+            "PurgeonPortable-$($package.version).paf.exe" = (Join-Path $Directory "PurgeonPortable_$($package.version).paf.exe")
             'release-manifest.json' = $Manifest
             'installer.nsi' = (Join-Path $PSScriptRoot '../src-tauri/target/x86_64-pc-windows-msvc/release/nsis/x64/installer.nsi')
         }

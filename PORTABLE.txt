@@ -1,22 +1,24 @@
 Purgeon Portable
 
-Extract the entire ZIP to a writable folder before running the executable.
-Run Purgeon-Portable-x64.exe. Purgeon is 64-bit only: it needs 64-bit
-Windows 10 or 11.
-Settings and data live in the adjacent "Purgeon Data" folder. Keep the
-executable's name: "Portable" enables portable storage automatically.
+Purgeon Portable is a PortableApps.com package. Download
+PurgeonPortable_1.6.4.paf.exe from the GitHub release and run it: it
+places Purgeon in a folder you choose (a USB stick works). Run
+PurgeonPortable.exe in that folder to start Purgeon.
 
-Settings, backups, snapshots and WebView2 data stay in that data folder. Carry
-the whole folder with you, and back it up before replacing the executable.
-An existing "SweepUninstall Data" folder remains supported for migration.
+Your settings, install records, snapshots, logs and WebView2 data are
+kept in the Data folder inside the package folder, so they travel with
+the package and are kept when you upgrade: run the newer
+PurgeonPortable installer, point it at the same folder, and it replaces
+the program files while leaving Data alone.
 
-Microsoft Edge WebView2 is required. The portable package does not install
-WebView2. The current application requests administrator rights.
-The executable is unsigned.
+Purgeon needs administrator rights for many uninstall and cleanup
+actions. Approve the Windows prompt when it appears.
 
-Portable means no app installation is required. Uninstalling software, cleaning
-files, changing settings or enabling scheduled tasks still changes the host PC.
-Use Purgeon's preview and backup features before making changes.
+The binary is not code-signed. Windows SmartScreen may show a warning
+the first time you run it.
 
-License: MIT, included as LICENSE.
-Help and source: https://github.com/SeanShaffer88/Purgeon
+Purgeon needs the Microsoft Edge WebView2 Runtime. Most Windows 10 and
+Windows 11 systems already have it. If it is missing, install it from
+Microsoft and start Purgeon again.
+
+Only the 64-bit Windows 10 and Windows 11 build is provided.

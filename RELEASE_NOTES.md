@@ -17,4 +17,4 @@ This release is unsigned. Windows may display a publisher warning. Live vendor r
 
 ## Downloads and rollback
 
-Choose `Purgeon-Setup-x64.exe` to install or `Purgeon-Portable-x64.zip` for the portable edition. The ZIP includes the portable executable, LICENSE, and PORTABLE.txt. Check either file against `SHA256SUMS.txt` before use.
+Choose `Purgeon-Setup-x64.exe` to install or `PurgeonPortable_1.6.4.paf.exe` for the portable package. Run the portable package and it places Purgeon in a folder you choose; your data stays in that folder's `Data` folder and is kept across upgrades. Check either file against `SHA256SUMS.txt` before use.

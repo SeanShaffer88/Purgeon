@@ -66,7 +66,7 @@ const DIGEST = 'a'.repeat(64);
 const release = (over = {}) => ({
   tag: 'v1.3.0', name: 'Purgeon 1.3.0', body: 'notes', url: 'https://example.test/release', published: '2026-11-01',
   assets: [
-    { name: 'Purgeon-Portable-x64.zip', url: 'https://example.test/portable.zip', size: 10, digest: `sha256:${'b'.repeat(64)}` },
+    { name: 'PurgeonPortable_1.6.4.paf.exe', url: 'https://example.test/portable.paf.exe', size: 10, digest: `sha256:${'b'.repeat(64)}` },
     { name: 'Purgeon-Setup-x64.exe', url: 'https://example.test/setup.exe', size: 1234, digest: `sha256:${DIGEST}` },
   ],
   ...over,
@@ -86,7 +86,7 @@ test('pickSetupAsset picks only the exact Setup asset', () => {
   assert.equal(a.url, 'https://example.test/setup.exe');
   assert.equal(a.size, 1234);
   assert.equal(a.sha256, DIGEST);
-  assert.equal(updatecheck.pickSetupAsset([{ name: 'Purgeon-Portable-x64.zip', url: 'x' }]), null);
+  assert.equal(updatecheck.pickSetupAsset([{ name: 'PurgeonPortable_1.6.4.paf.exe', url: 'x' }]), null);
   assert.equal(updatecheck.pickSetupAsset(null), null);
   assert.equal(updatecheck.pickSetupAsset([{ name: 'Purgeon-Setup-x64.exe', url: 'x', digest: 'bogus' }]).sha256, '');
 });
