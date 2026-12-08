@@ -1847,7 +1847,6 @@ async fn snapshot_subtree(path: String, key: String) -> Result<snapshot::Subtree
         .map_err(|e| e.to_string())?
 }
 
-
 /// If the program sits in a PortableApps.com package layout, return the
 /// package's `Data` folder: either the payload executable under
 /// `App\<name>` with a `Data` folder at the package root, or the
@@ -2815,11 +2814,8 @@ mod paf_data_root_tests {
     use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "purgeon-paf-test-{}-{}",
-            name,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("purgeon-paf-test-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
