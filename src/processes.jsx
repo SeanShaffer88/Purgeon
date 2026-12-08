@@ -44,7 +44,9 @@ export function ProcessesView({ filter, onError, onStatus }) {
     gate.request();
     let active = true;
     api.invoke('processes:alertThresholds').then((value) => { if (active) setThresholds(value); }).catch(() => {});
-    const t = setInterval(refresh, 2000);
+    // Sampling pauses while the window is hidden (tray/minimized): the data is
+    // stale-on-arrival either way, and the next visible tick refreshes it.
+    const t = setInterval(() => { if (!document.hidden) refresh(); }, 2000);
     return () => { active = false; alive.current = false; gate.dispose(); if (refreshGate.current === gate) refreshGate.current = null; clearInterval(t); };
   }, []);
 
