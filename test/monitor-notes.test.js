@@ -35,6 +35,17 @@ test('setNotes saves notes on the record and list returns them', async () => {
   assert.equal(listed.find((r) => r.id === '42').notes, rec.notes);
 });
 
+test('setNotes refuses ids that are not plain digits, like remove does', async () => {
+  const fake = fakeSys();
+  setSys(fake);
+  await monitor.setRoot('C:\\PurgeonTest\\monitored');
+  for (const bad of ['../secret', '4/2', '42.json', '', ' 42', '42 ']) {
+    await assert.rejects(() => monitor.setNotes(bad, 'notes'), /Invalid monitor id/);
+    await assert.rejects(async () => monitor.remove(bad), /Invalid monitor id/);
+  }
+  assert.equal(fake.files.size, 0);
+});
+
 test('installerInfo always returns the source path, even with no stamp data', async () => {
   const info = await monitor.installerInfo('');
   assert.deepEqual(info, { path: '', product: '', company: '', version: '' });
