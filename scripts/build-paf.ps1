@@ -227,10 +227,15 @@ New-Item -ItemType Directory -Force $work | Out-Null
 try {
     # ---- CrimsonInstall: the pinned packer, checked -------------------
     $pin = $pins.crimsoninstall
-    $packer = Join-Path $work $pin.asset
+    # The destination variable must NOT be named $packer: PowerShell
+    # variable names are case-insensitive, so it would be the -Packer
+    # parameter itself, and assigning the (not yet downloaded) destination
+    # path to it would make Get-Pinned take its local-copy branch and fail
+    # on Resolve-Path for a file that does not exist yet.
+    $packerPath = Join-Path $work $pin.asset
     Write-Host "--- CrimsonInstall $($pin.version): $($pin.asset)"
-    Get-Pinned $pin.asset $pin.url ([long]$pin.size) $pin.sha256 $packer $Packer
-    $tool = $packer
+    Get-Pinned $pin.asset $pin.url ([long]$pin.size) $pin.sha256 $packerPath $Packer
+    $tool = $packerPath
 
     # ---- 1. the PortableApps.com Installer, out of its package --------
     $pin = $pins.portableapps_installer
