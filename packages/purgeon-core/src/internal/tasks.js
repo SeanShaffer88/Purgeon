@@ -3,7 +3,7 @@
 import { sys } from './sys.js';
 import { record } from './history.js';
 
-const note = (entry) => record(entry).catch(() => {});
+const note = (entry) => record(entry).catch(() => { /* Best effort: history bookkeeping; the reported result stands. */ });
 
 export const isWindowsTask = (taskPath) => /^\\Microsoft\\/i.test(String(taskPath || ''));
 

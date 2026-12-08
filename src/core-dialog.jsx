@@ -100,7 +100,7 @@ export function ConfirmDialog({ message, detail, checkboxLabel, checkboxChecked,
         const disabled = Array.isArray(s.disabledConfirmations) ? [...s.disabledConfirmations] : [];
         if (!disabled.includes(confirmId)) disabled.push(confirmId);
         return api.invoke('settings:set', { disabledConfirmations: disabled });
-      }).catch(() => {});
+      }).catch(() => { /* Best effort: bookkeeping; worst case the question is asked again. */ });
     }
     onAnswer({ ok, checked, dontShow: ok && dontShow });
   };

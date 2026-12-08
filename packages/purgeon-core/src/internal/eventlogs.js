@@ -2,7 +2,7 @@
 // are display data; only fresh native channel/destination grants authorize work.
 import { sys } from './sys.js';
 import { record } from './history.js';
-const note = (entry) => record(entry).catch(() => {});
+const note = (entry) => record(entry).catch(() => { /* Best effort: history bookkeeping; the reported result stands. */ });
 const opaque = (value, length = 32) => typeof value === 'string' && new RegExp(`^[a-f0-9]{${length}}$`, 'i').test(value);
 const text = (value) => typeof value === 'string' && value.length > 0;
 const fail = () => { throw new Error('Windows returned an invalid event-log response. Refresh the log list before retrying.'); };

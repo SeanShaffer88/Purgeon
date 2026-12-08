@@ -19,7 +19,7 @@ export function DiskUsageView({ filter, onError, onStatus }) {
   // immediately instead of after every folder has been measured.
   const scan = async (dir) => {
     const id = ++run.current;
-    api.invoke('disk:measureCancel').catch(() => {});
+    api.invoke('disk:measureCancel').catch(() => { /* Best effort: cancel signal; the scan reports its own outcome. */ });
     setPath(dir);
     setData(null);
     setScanning(true);
@@ -81,7 +81,7 @@ export function DiskUsageView({ filter, onError, onStatus }) {
 
   const cancel = () => {
     run.current++;
-    api.invoke('disk:measureCancel').catch(() => {});
+    api.invoke('disk:measureCancel').catch(() => { /* Best effort: cancel signal; the scan reports its own outcome. */ });
     setScanning(false);
   };
   const up = parentOf(path || '');
@@ -161,7 +161,7 @@ export function DiskUsageView({ filter, onError, onStatus }) {
                 </>
               )}
             </span>
-            <button className="link" onClick={() => api.invoke('disk:open', e).catch(() => {})} title={tx("Open {p0} in Explorer", { p0: (e.dir ? 'this folder' : "this file's folder") })}>{tx("Open")}</button>
+            <button className="link" onClick={() => api.invoke('disk:open', e).catch((error) => onError(error.message))} title={tx("Open {p0} in Explorer", { p0: (e.dir ? 'this folder' : "this file's folder") })}>{tx("Open")}</button>
           </div>
         ))}
       </div>

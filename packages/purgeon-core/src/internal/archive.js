@@ -12,6 +12,8 @@ export const setRoot = async (dir) => {
 let pending = Promise.resolve();
 const serialize = (run) => {
   const result = pending.then(run);
+  // The stored chain swallows a failure so one failed write cannot poison
+  // every later write; the caller still receives the rejection on `result`.
   pending = result.catch(() => {});
   return result;
 };

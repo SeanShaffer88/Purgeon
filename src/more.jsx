@@ -875,8 +875,8 @@ export function SettingsDialog({ initial, onApply, onClose, shellOn, onToggleShe
   const [paneError, setPaneError] = useState('');
 
   useEffect(() => {
-    api.invoke('autostart:enabled').then(setAutostart).catch(() => {});
-    api.invoke('update:settings').then((u) => setUpdateOn(!!u.enabled)).catch(() => {});
+    api.invoke('autostart:enabled').then(setAutostart).catch((e) => setPaneError(e.message));
+    api.invoke('update:settings').then((u) => setUpdateOn(!!u.enabled)).catch((e) => setPaneError(e.message));
   }, []);
 
   // The two manager panes load their lists only when first opened.

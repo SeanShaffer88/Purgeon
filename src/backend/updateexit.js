@@ -6,8 +6,8 @@ import * as log from './log.js';
 export async function checkExitMarker() {
   const shouldExit = await sys.consumeUpdateExitMarker?.().catch(() => false);
   if (shouldExit !== true) return false;
-  await log.flushNow().catch(() => {});
-  await sys.quit().catch(() => {});
+  await log.flushNow().catch(() => { /* Best effort: exit path; a failed flush must not block quitting. */ });
+  await sys.quit().catch(() => { /* Best effort: exit path. */ });
   return true;
 }
 
@@ -19,6 +19,6 @@ export function watchExitMarker() {
   // app must exit inside that window even while it sits in the tray, so
   // neither a longer/backed-off interval nor visibility pausing is safe here.
   // There is no event source for the marker file to wait on instead.
-  timer = setInterval(() => { checkExitMarker().catch(() => {}); }, 2000);
-  checkExitMarker().catch(() => {});
+  timer = setInterval(() => { checkExitMarker().catch(() => { /* Best effort: every step inside handles its own failure. */ }); }, 2000);
+  checkExitMarker().catch(() => { /* Best effort: every step inside handles its own failure. */ });
 }

@@ -492,7 +492,7 @@ function TitleSpace() {
         if (e.button !== 0) return;
         appWindow()
           .then((w) => (e.detail === 2 ? w.toggleMaximize() : w.startDragging()))
-          .catch(() => {});
+          .catch(() => { /* Best effort: window drag/maximize only. */ });
       }}
     >
       <span>{tx("Purgeon")}</span>
@@ -516,10 +516,10 @@ function WindowControls({ pinned, onPin, toTray }) {
         setMax(await w.isMaximized());
         off = await w.onResized(async () => setMax(await w.isMaximized()));
       })
-      .catch(() => {});
+      .catch(() => { /* Best effort: window chrome only. */ });
     return () => off?.();
   }, []);
-  const run = (fn) => () => appWindow().then(fn).catch(() => {});
+  const run = (fn) => () => appWindow().then(fn).catch(() => { /* Best effort: window chrome only. */ });
   return (
     <div className="win-controls">
       <button
@@ -819,21 +819,21 @@ const [reducedMotion, setReducedMotion] = useState(false);
         desktopCache.current = data;
         defer(() => {
           if (!current()) return;
-          api.invoke('programs:measure', data).catch(() => {});
-          api.invoke('programs:insights', data).then((value) => { if (current()) setInsight(value); }).catch(() => {});
+          api.invoke('programs:measure', data).catch(() => { /* Best effort: enrichment only; the loaded list stands. */ });
+          api.invoke('programs:insights', data).then((value) => { if (current()) setInsight(value); }).catch(() => { /* Best effort: enrichment only; the loaded list stands. */ });
         });
         if (!outsideChecked.current) {
           outsideChecked.current = true;
           defer(() => {
             if (!current()) { outsideChecked.current = false; return; }
-            api.invoke('programs:outside', data).then((gone) => current() && gone.length && setModal((m) => m || { type: 'outside', programs: gone })).catch(() => {});
+            api.invoke('programs:outside', data).then((gone) => current() && gone.length && setModal((m) => m || { type: 'outside', programs: gone })).catch(() => { /* Best effort: one-time prompt check; no prompt if it fails. */ });
           });
         }
       }
       if (v === 'store') {
         defer(() => {
           if (!current()) return;
-          api.invoke('programs:measureStore', data).catch(() => {});
+          api.invoke('programs:measureStore', data).catch(() => { /* Best effort: enrichment only; the loaded list stands. */ });
         });
       }
       setRows(data.map((r) => toRow(v, r)));
@@ -856,13 +856,13 @@ const [reducedMotion, setReducedMotion] = useState(false);
     else { loadGeneration.current++; setLoading(false); setCustomStatus(''); }
     // The Startup view names the program each entry belongs to, so it needs the program list.
     let active = true;
-    if (['startup', 'services'].includes(view) && !desktopCache.current.length) api.invoke('programs:list', 'desktop').then((d) => { if (active && mounted.current) desktopCache.current = d; }).catch(() => {});
+    if (['startup', 'services'].includes(view) && !desktopCache.current.length) api.invoke('programs:list', 'desktop').then((d) => { if (active && mounted.current) desktopCache.current = d; }).catch(() => { /* Best effort: program-name cache only. */ });
     return () => { active = false; loadGeneration.current++; };
   }, [view]);
 
   useEffect(() => {
     api.invoke('app:isAdmin').then(setAdmin);
-    api.invoke('app:specs').then(setSpecs).catch(() => {});
+    api.invoke('app:specs').then(setSpecs).catch(() => { /* Best effort: defaults apply if this read fails. */ });
     api.invoke('settings:get').then((s) => {
       setRestoreOn(s.createRestorePoints);
       setSilentOn(!!s.silentUninstall);
@@ -874,7 +874,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
       setHasSeenWelcome(!!s.hasSeenWelcome);
       applyWindow(s);
       setSettingsReady(true);
-      api.invoke('backups:prune').catch(() => {});
+      api.invoke('backups:prune').catch(() => { /* Best effort: housekeeping. */ });
       setZoom(s.zoom || 1);
       applyZoom(s.zoom || 1);
       setTextScale(s.textScale || 1);
@@ -885,20 +885,22 @@ const [reducedMotion, setReducedMotion] = useState(false);
           setUpdateShown(true);
           setModal({ type: 'updateAvailable', version: update.version });
         }
-      }).catch(() => {});
+      }).catch(() => { /* Best effort: the startup update check never nags. */ });
     });
-    api.invoke('schedule:status').then((s) => s && setScheduleOn(!!s.registered)).catch(() => {});
+    api.invoke('schedule:status').then((s) => s && setScheduleOn(!!s.registered)).catch(() => { /* Best effort: defaults apply if this read fails. */ });
     api.invoke('monitor:status').then((s) => s && setModal({ type: 'monitor', resume: s }));
     // A removal cut off by a crash or power cut comes first.
-    api.invoke('backups:interrupted').then((p) => p && setModal({ type: 'interrupted', pending: p })).catch(() => {});
-    api.invoke('groups:get').then(setGroups).catch(() => {}).then(() =>
+    api.invoke('backups:interrupted').then((p) => p && setModal({ type: 'interrupted', pending: p })).catch(() => { /* Best effort: the removal path re-checks before any new cleanup. */ });
+    // Both reads are best effort: on failure the defaults apply and the
+    // damaged-file note is simply not shown.
+    api.invoke('groups:get').then(setGroups).catch(() => { /* Best effort: see the note above. */ }).then(() =>
       // A damaged data file (kept as a ".damaged" copy) is worth one clear note.
       api.invoke('app:dataDamage').then((list) => {
         if (list && list.length) setError(tx("A Purgeon data file was damaged and could not be read ({p0}). A copy of each was kept beside it with \".damaged\" in the name, and Purgeon is continuing with safe defaults.", { p0: (list.map((d) => d.file).join(', ')) }));
-      }).catch(() => {})
+      }).catch(() => { /* Best effort: see the note above. */ })
     );
-    api.invoke('shell:enabled').then(setShellOn).catch(() => {});
-    api.invoke('autostart:enabled').then(setAutostartOn).catch(() => {});
+    api.invoke('shell:enabled').then(setShellOn).catch(() => { /* Best effort: defaults apply if this read fails. */ });
+    api.invoke('autostart:enabled').then(setAutostartOn).catch(() => { /* Best effort: defaults apply if this read fails. */ });
     // Requests from the command line, the Explorer right-click menu and the RunOnce entry.
     const launch = window.__sweepLaunch || [];
     const arg = (name) => {
@@ -907,23 +909,23 @@ const [reducedMotion, setReducedMotion] = useState(false);
     };
     if (launch.some((a) => a.toLowerCase() === '--resume-queue')) setTimeout(() => openQueue(true), 1500);
     else
-      api.invoke('queue:get').then((q) => (q?.intent || q?.restartNeeded) && setModal({ type: 'queue', queue: q })).catch(() => {});
+      api.invoke('queue:get').then((q) => (q?.intent || q?.restartNeeded) && setModal({ type: 'queue', queue: q })).catch(() => { /* Best effort: the queue is re-read when it is opened. */ });
     if (arg('--who-owns')) setModal({ type: 'whoOwns', target: arg('--who-owns') });
     if (arg('--uninstall-target')) setTimeout(() => uninstallTarget(arg('--uninstall-target')), 2500);
     // The page is alive and about to listen for the close question: from here on the
     // native side may intercept a close and ask; before this it must let it through.
-    api.invoke('app:ready').catch(() => {});
+    api.invoke('app:ready').catch(() => { /* Best effort: readiness handshake. */ });
     // Tray menu choices.
     let unlisten = null;
     let unlistenClose = null;
     import('@tauri-apps/api/event')
       .then(({ listen }) => listen('close-requested', () => setCloseAsk(true)))
       .then((u) => (unlistenClose = u))
-      .catch(() => {});
+      .catch(() => { /* Best effort: listener setup; the close flow has a native fallback. */ });
     import('@tauri-apps/api/event')
       .then(({ listen }) => listen('tray', (e) => (e.payload === 'junk' ? setView('junk') : e.payload === 'startup' ? setView('startup') : e.payload === 'updates' ? setModal({ type: 'updates' }) : e.payload === 'monitor' ? setModal((m) => m || { type: 'monitor' }) : null)))
       .then((u) => (unlisten = u))
-      .catch(() => {});
+      .catch(() => { /* Best effort: listener setup; tray actions are a shortcut, not the only path. */ });
     return () => {
       unlisten?.();
       unlistenClose?.();
@@ -961,7 +963,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
 
     // Store the welcome-seen flag so it doesn't show again.
     const markWelcomeSeen = useCallback(async () => {
-      await api.invoke('settings:set', { hasSeenWelcome: true }).catch(() => {});
+      await api.invoke('settings:set', { hasSeenWelcome: true }).catch(() => { /* Best effort: worst case the welcome shows once more. */ });
       setHasSeenWelcome(true);
     }, []);
 
@@ -988,7 +990,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
       .then((found) => {
         if (!cancelled) setIcons((m) => ({ ...m, ...Object.fromEntries(rows.filter((r) => iconSources.current.get(r.key) === source.get(r.key)).map((r) => [r.key, found?.[r.key] || null])) }));
       })
-      .catch(() => {});
+      .catch(() => { /* Best effort: icons are decoration; placeholders stay. */ });
     return () => {
       cancelled = true;
     };
@@ -1127,7 +1129,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
   // Reverses one Change History entry and reports what happened.
   const runUndo = async (historyId, title) => {
     setModal(null);
-    setBusy({ message: tx("Undoing…"), canCancel: true, onCancel: () => api.invoke('backups:restoreCancel').catch(() => {}) });
+    setBusy({ message: tx("Undoing…"), canCancel: true, onCancel: () => api.invoke('backups:restoreCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ }) });
     try {
       const result = await api.invoke('history:undo', historyId);
       if (Array.isArray(result)) setModal({ type: 'results', title: tx("Undo Report"), results: result });
@@ -1136,7 +1138,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
       setError(e.message);
     } finally {
       setBusy('');
-      api.invoke('groups:get').then(setGroups).catch(() => {});
+      api.invoke('groups:get').then(setGroups).catch(() => { /* Best effort: defaults apply if this read fails. */ });
       load();
     }
   };
@@ -1146,7 +1148,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
     const entry = (await api.invoke('history:list')).find((e) => e.undo?.channel === 'backups:restore' && e.undo.arg === backupId && !e.undone);
     if (entry) return runUndo(entry.id, entry.title);
     setModal(null);
-    setBusy({ message: tx("Restoring…"), canCancel: true, onCancel: () => api.invoke('backups:restoreCancel').catch(() => {}) });
+    setBusy({ message: tx("Restoring…"), canCancel: true, onCancel: () => api.invoke('backups:restoreCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ }) });
     try {
       setModal({ type: 'results', title: tx("Undo Report"), results: await api.invoke('backups:restore', backupId) });
     } catch (e) {
@@ -1194,12 +1196,12 @@ const [reducedMotion, setReducedMotion] = useState(false);
         if (ok) await api.invoke('program:killProcesses', procs.map((p) => p.Id));
       }
     }
-    setBusy({ message: tx("Backing up and removing selected items…"), canCancel: true, onCancel: () => api.invoke('items:removeCancel').catch(() => {}) });
+    setBusy({ message: tx("Backing up and removing selected items…"), canCancel: true, onCancel: () => api.invoke('items:removeCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ }) });
     try {
       const { results, backupId, queueRetirementUnconfirmed } = queueRevision === undefined
         ? await api.invoke('items:remove', { title, items, owners })
         : await api.invoke('queue:removeLeftovers', { revision: queueRevision, items });
-      if (backupId && owners.length) api.invoke('archive:attachBackup', { keys: owners, backupId }).catch(() => {});
+      if (backupId && owners.length) api.invoke('archive:attachBackup', { keys: owners, backupId }).catch(() => { /* Best effort: bookkeeping; the reported result stands. */ });
       setModal({
         type: 'results',
         title: tx("Removal Report"),
@@ -1229,7 +1231,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
       onRemove: async (sel) => {
         // A force removal that deletes the uninstall entry removes the program: record it in the archive.
         if (/^Force – /.test(title) && sel.some((i) => i.kind === 'key' && i.path.toLowerCase().endsWith(p.key.split('\\').pop().toLowerCase()))) {
-          await api.invoke('archive:add', { program: p, how: 'forced' }).catch(() => {});
+          await api.invoke('archive:add', { program: p, how: 'forced' }).catch(() => { /* Best effort: bookkeeping; the reported result stands. */ });
         }
         return removeWithBackup(p.name, sel, p.location, [p.key]);
       },
@@ -1385,7 +1387,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
 
   const takeSnapshot = async (name, preset) => {
     setModal(null);
-    setBusy({ message: tx("Taking snapshot \"{p0}\"…\nThis takes about {p1}.", { p0: (name), p1: ({ quick: 'a few seconds', standard: '10–20 seconds', deep: 'a minute or more' }[preset]) }), canCancel: true, onCancel: () => api.invoke('snapshots:cancel').catch(() => {}) });
+    setBusy({ message: tx("Taking snapshot \"{p0}\"…\nThis takes about {p1}.", { p0: (name), p1: ({ quick: 'a few seconds', standard: '10–20 seconds', deep: 'a minute or more' }[preset]) }), canCancel: true, onCancel: () => api.invoke('snapshots:cancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ }) });
     try {
       const meta = await api.invoke('snapshots:take', { name, preset });
       if (meta.cancelled) {
@@ -1406,7 +1408,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
   // Compares `before` with `after`, or with the system now when `after` is null.
   const runCompare = async (before, after) => {
     const [a, b] = after && after.created < before.created ? [after, before] : [before, after];
-    setBusy({ message: b ? tx("Comparing \"{p0}\" with \"{p1}\"…", { p0: (a.name), p1: (b.name) }) : tx("Comparing \"{p0}\" with the system now…\nA fresh snapshot is taken first.", { p0: (a.name) }), canCancel: true, onCancel: () => api.invoke('snapshots:cancel').catch(() => {}) });
+    setBusy({ message: b ? tx("Comparing \"{p0}\" with \"{p1}\"…", { p0: (a.name), p1: (b.name) }) : tx("Comparing \"{p0}\" with the system now…\nA fresh snapshot is taken first.", { p0: (a.name) }), canCancel: true, onCancel: () => api.invoke('snapshots:cancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ }) });
     try {
       const comparison = await api.invoke('snapshots:compare', { before: a.id, after: b ? b.id : 'now' });
       if (comparison.cancelled) {
@@ -1462,7 +1464,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
     });
     if (!go) return;
     setModal(null);
-    setBusy({ message: tx("Running Windows clean-up…\nThis can take several minutes."), canCancel: true, onCancel: () => api.invoke('junk:cleanSystemCancel').catch(() => {}) });
+    setBusy({ message: tx("Running Windows clean-up…\nThis can take several minutes."), canCancel: true, onCancel: () => api.invoke('junk:cleanSystemCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ }) });
     try {
       const results = await api.invoke('junk:cleanSystem', system.map((c) => c.id));
       setModal({
@@ -1481,7 +1483,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
   // ---- tools: who owns, orphans, updates, maintenance ----------------------------
 
   const findOrphans = async () => {
-    setBusy({ message: tx("Looking for leftovers of programs that are no longer installed…\nThis can take a minute."), canCancel: true, onCancel: () => api.invoke('orphans:scanCancel').catch(() => {}) });
+    setBusy({ message: tx("Looking for leftovers of programs that are no longer installed…\nThis can take a minute."), canCancel: true, onCancel: () => api.invoke('orphans:scanCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ }) });
     try {
       const items = await api.invoke('orphans:scan');
       setModal({
@@ -1791,7 +1793,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
   // ---- 5-8. disk map, sheet, registry search ---------------------------------------------------------------
 
   const openDiskMap = async () => {
-    setBusy({ message: tx("Measuring programs and their data folders…\nThis can take a minute."), canCancel: true, onCancel: () => api.invoke('explore:diskMapCancel').catch(() => {}) });
+    setBusy({ message: tx("Measuring programs and their data folders…\nThis can take a minute."), canCancel: true, onCancel: () => api.invoke('explore:diskMapCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ }) });
     try {
       setModal({ type: 'diskmap', data: await api.invoke('explore:diskMap', desktopCache.current) });
     } catch (e) {
@@ -1832,7 +1834,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
       if (!granted && (await n.requestPermission()) !== 'granted') return;
       if (!isCurrent()) return;
       n.sendNotification({ title, body });
-    } catch {}
+    } catch { /* Intentional: notifications are best effort; a failed notification must not break the flow that raised it. */ }
   };
   const checkStartup = async (quietIfNone = true, isCurrent = () => true) => {
     if (!isCurrent()) return;
@@ -1892,7 +1894,11 @@ const [reducedMotion, setReducedMotion] = useState(false);
     try {
       const results = await packagePrograms(list, mode, folder, 'Packaging');
       setBusy(tx("Saving the winget list of all programs…"));
-      const w = (await api.invoke('winget:available')) ? await api.invoke('winget:exportTo', `${folder}\\all-programs.winget.json`).catch(() => null) : null;
+      let w = null;
+      if (await api.invoke('winget:available')) {
+        try { w = await api.invoke('winget:exportTo', `${folder}\\all-programs.winget.json`); }
+        catch (e) { results.push({ kind: 'file', path: 'all-programs.winget.json', ok: false, detail: e.message }); }
+      }
       if (w) results.push({ kind: 'file', path: 'all-programs.winget.json', ok: true, detail: `${w.packages} programs for "winget import"` });
       setModal({ type: 'results', title: tx("Migration Package"), results, note: tx("Saved in {p0}. On the new PC: File › Restore Programs From Folder, then winget import -i all-programs.winget.json for the rest.", { p0: (folder) }) });
     } finally {
@@ -1988,7 +1994,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
     analyzeProgram: async (p) => {
       if (view !== 'desktop') return;
       const cancelFlag = { v: false };
-      setBusy({ message: tx("Analyzing {p0}: measuring its folders and finding what it hooks into Windows…", { p0: (p.name) }), canCancel: true, onCancel: () => { cancelFlag.v = true; api.invoke('explore:diskMapCancel').catch(() => {}); } });
+      setBusy({ message: tx("Analyzing {p0}: measuring its folders and finding what it hooks into Windows…", { p0: (p.name) }), canCancel: true, onCancel: () => { cancelFlag.v = true; api.invoke('explore:diskMapCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ }); } });
       try {
         const data = await api.invoke('program:analyze', p);
         if (cancelFlag.v) return setNotice({ tone: 'warn', text: tx("Analysis of {p0} cancelled.", { p0: (p.name) }) });
@@ -2163,8 +2169,8 @@ const [reducedMotion, setReducedMotion] = useState(false);
           if (r.restored) {
             setNotice({ tone: 'ok', text: tx("{p0} was restored from the copy still on this PC.", { p0: (p.name) }) });
           } else if (p.family) {
-            await api.invoke('open:url', r.storeUrl).catch(() => {});
-            setNotice({ tone: 'warn', text: tx("No copy of {p0} remains on this PC, so its Microsoft Store page was opened instead.", { p0: (p.name) }) });
+            const opened = await api.invoke('open:url', r.storeUrl).then(() => true).catch(() => false);
+            setNotice({ tone: 'warn', text: opened ? tx("No copy of {p0} remains on this PC, so its Microsoft Store page was opened instead.", { p0: (p.name) }) : tx("No copy of {p0} remains on this PC, and its Microsoft Store page could not be opened.", { p0: (p.name) }) });
           } else {
             setNotice({ tone: 'warn', text: tx("No copy of {p0} remains on this PC, and no Store link was recorded for it.", { p0: (p.name) }) });
           }
@@ -2238,8 +2244,8 @@ const [reducedMotion, setReducedMotion] = useState(false);
     setResourceAlerts(s.resourceAlerts === true);
     setRecordSizeHistory(s.recordSizeHistory === true);
     setHidden(s.hiddenPrograms || {});
-    api.invoke('app:setTray', { close, minimize: w.minimizeToTray, visible: w.startInTray }).catch(() => {});
-    api.invoke('app:setOnTop', w.alwaysOnTop).catch(() => {});
+    api.invoke('app:setTray', { close, minimize: w.minimizeToTray, visible: w.startInTray }).catch(() => { /* Best effort: native window sync. */ });
+    api.invoke('app:setOnTop', w.alwaysOnTop).catch(() => { /* Best effort: native window sync. */ });
   }
   const CLOSE_TEXT = {
     ask: 'The close button now asks whether to exit or keep Purgeon running in the tray.',
@@ -2262,7 +2268,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
         await api.invoke('settings:set', patch).then(applyWindow).catch(() => {});
       }
     }
-    await api.invoke('app:closeAnswered').catch(() => {});
+    await api.invoke('app:closeAnswered').catch(() => { /* Best effort: the close answer must not block on this. */ });
     if (choice === 'tray') api.invoke('app:hideToTray');
     else if (choice === 'exit') api.invoke('app:quit');
   };
@@ -2443,7 +2449,7 @@ ${visible.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.version)}</td><td>$
       setGridOn(s.gridLines !== false);
       setTheme(s.theme || 'dark');
       applyWindow(s);
-      api.invoke('backups:prune').catch(() => {});
+      api.invoke('backups:prune').catch(() => { /* Best effort: housekeeping. */ });
       setNotice({ tone: 'ok', text: s.createRestorePoints ? tx("Restore points are on: confirmations offer to create one first.") : tx("Restore points are off: the checkbox starts unticked.") });
     },
 
@@ -2536,7 +2542,7 @@ ${visible.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.version)}</td><td>$
     if (!settingsReady || !detectOn) return undefined;
     let stopped = false;
     let timer = null;
-    api.invoke('installers:check').catch(() => {});
+    api.invoke('installers:check').catch(() => { /* Best effort: the watch timer re-checks. */ });
     const tick = async () => {
       const found = await api.invoke('installers:check').catch(() => []);
       if (!stopped && found.length && !busyRef.current) {
@@ -2547,7 +2553,7 @@ ${visible.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.version)}</td><td>$
           if (!trials.some((t) => Date.now() - new Date(t.started).getTime() < 30 * 60 * 1000)) {
             const inst = found[0];
             notify('Installer started', `${inst.name} is being installed. Purgeon can record what it installs.`, () => !stopped);
-            api.invoke('app:show').catch(() => {});
+            api.invoke('app:show').catch(() => { /* Best effort: the installer modal is set regardless. */ });
             setModal((m) => m || { type: 'installerFound', installer: inst });
           }
         }
@@ -2627,7 +2633,7 @@ ${visible.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.version)}</td><td>$
       // Sizes measured this session go into the size history once the measuring settles.
       clearTimeout(sizeTimer.current);
       if (sizeHistoryEnabled.current) sizeTimer.current = setTimeout(() => {
-        if (sizeHistoryEnabled.current) api.invoke('programs:recordSizes', desktopCache.current).catch(() => {});
+        if (sizeHistoryEnabled.current) api.invoke('programs:recordSizes', desktopCache.current).catch(() => { /* Best effort: bookkeeping; the reported result stands. */ });
       }, 15000);
       const prev = measuredPending.current.get(m.key);
       measuredPending.current.set(m.key, prev ? { ...prev, ...m } : m);
@@ -3312,7 +3318,7 @@ ${visible.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.version)}</td><td>$
           onClose={() => setModal(null)}
           onDownload={() => {
             setModal(null);
-            api.invoke('program:openUrl', 'https://github.com/SeanShaffer88/Purgeon/releases').catch(() => {});
+            api.invoke('program:openUrl', 'https://github.com/SeanShaffer88/Purgeon/releases').catch((e) => setError(e.message));
           }}
         />
       )}
