@@ -23,8 +23,11 @@ const setRoot = async (dir) => {
 
 // ---- AES-GCM encryption ----------------------------------------------------------
 // When settings.encryptionKey is set, backup manifests are encrypted at rest with AES-GCM.
-// The key is derived from the user's password with PBKDF2 (100k iterations, random salt).
-// Backups made without a key stay unencrypted; backups made with a key require the same key
+// The key is derived from the user's password with PBKDF2-HMAC-SHA256 (random salt).
+// New manifests use the current OWASP-recommended iteration count, stored in the
+// encrypted blob's header; legacy manifests (the ENC1 layout, which carries no
+// count) keep their original 100k count and stay readable. Backups made without
+// a key stay unencrypted; backups made with a key require the same key
 // to read or restore. Losing the key means losing the backup.
 
 const recoveryRestoreToken = Symbol('internal interrupted rollback');
@@ -82,19 +85,27 @@ const resolveInterrupted = async (action) => {
   if (!['dismiss', 'keep', 'rollback', 'finish'].includes(action)) throw new Error('Invalid recovery action');
   return action === 'dismiss' ? Promise.resolve({ action, results: [], retained: true }) : withRecoveryLease((token) => resolveInterruptedLocked(token, action));
 };
-const ENC_PREFIX = 'PURGEON-ENC1:';  // marks an encrypted manifest file
+const ENC_PREFIX = 'PURGEON-ENC1:';  // legacy encrypted manifest: salt | iv | ciphertext
+const ENC2_PREFIX = 'PURGEON-ENC2:'; // current encrypted manifest: iterations | salt | iv | ciphertext
+// PBKDF2-HMAC-SHA256 counts: current OWASP guidance for new manifests, and the
+// count every ENC1 manifest was written with (the legacy layout stores none).
+const KDF_ITERATIONS = 600000;
+const LEGACY_KDF_ITERATIONS = 100000;
+// A stored count outside this range is corrupt or tampered with, never a
+// reason to burn unbounded CPU deriving a key.
+const MAX_KDF_ITERATIONS = 10000000;
 
 async function encryptionKey() {
   await readSettings(); // migrate an existing plaintext key before use
   return sys.secretGet ? sys.secretGet() : '';
 }
 
-async function deriveKey(password, salt) {
+async function deriveKey(password, salt, iterations) {
   const keyMaterial = await globalThis.crypto.subtle.importKey(
     'raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']
   );
   return globalThis.crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
     keyMaterial,
     { name: 'AES-GCM', length: 256 },
     false, ['encrypt', 'decrypt']
@@ -104,32 +115,42 @@ async function deriveKey(password, salt) {
 async function encryptText(text, password) {
   const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveKey(password, salt);
+  const key = await deriveKey(password, salt, KDF_ITERATIONS);
   const ct = await globalThis.crypto.subtle.encrypt(
     { name: 'AES-GCM', iv },
     key,
     new TextEncoder().encode(text)
   );
-  const out = new Uint8Array(salt.length + iv.length + ct.byteLength);
-  out.set(salt, 0);
-  out.set(iv, salt.length);
-  out.set(new Uint8Array(ct), salt.length + iv.length);
+  const out = new Uint8Array(4 + salt.length + iv.length + ct.byteLength);
+  new DataView(out.buffer).setUint32(0, KDF_ITERATIONS);
+  out.set(salt, 4);
+  out.set(iv, 4 + salt.length);
+  out.set(new Uint8Array(ct), 4 + salt.length + iv.length);
   // Convert in chunks: spreading a large array into fromCharCode overflows
   // the call stack (RangeError past ~125 KB), which would abort a removal
   // midway once an encrypted manifest grew past that size.
   let bin = '';
   for (let i = 0; i < out.length; i += 0x8000) bin += String.fromCharCode(...out.subarray(i, i + 0x8000));
-  return ENC_PREFIX + btoa(bin);
+  return ENC2_PREFIX + btoa(bin);
 }
 
 async function decryptText(ciphertext, password) {
   const raw = atob(ciphertext.slice(ENC_PREFIX.length));
   const bytes = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-  const salt = bytes.slice(0, 16);
-  const iv = bytes.slice(16, 28);
-  const ct = bytes.slice(28);
-  const key = await deriveKey(password, salt);
+  let iterations = LEGACY_KDF_ITERATIONS;
+  let header = 0;
+  if (ciphertext.startsWith(ENC2_PREFIX)) {
+    iterations = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0);
+    if (!Number.isInteger(iterations) || iterations < 1 || iterations > MAX_KDF_ITERATIONS) {
+      throw new Error('Encrypted backup has an invalid key-derivation count');
+    }
+    header = 4;
+  }
+  const salt = bytes.slice(header, header + 16);
+  const iv = bytes.slice(header + 16, header + 28);
+  const ct = bytes.slice(header + 28);
+  const key = await deriveKey(password, salt, iterations);
   const pt = await globalThis.crypto.subtle.decrypt(
     { name: 'AES-GCM', iv },
     key,
@@ -139,7 +160,7 @@ async function decryptText(ciphertext, password) {
 }
 
 function isEncrypted(text) {
-  return text.startsWith(ENC_PREFIX);
+  return text.startsWith(ENC_PREFIX) || text.startsWith(ENC2_PREFIX);
 }
 
 async function readEncryptedText(p, { readOnly = false } = {}) {
@@ -1243,3 +1264,8 @@ ${rows}
 }
 
 export { setRoot, removeItems, planRemoval, interrupted, resolveInterrupted, prune, list, restore, remove, restoreFromRecycleBin, restoreManyFromRecycleBin, verifyPackage };
+
+// The manifest encryption primitives, exposed for tests the way api.js
+// exposes __handlers: the KDF migration (legacy 100k reads, 600k writes)
+// can only be proven at this level.
+export const __encryption = { encryptText, decryptText, isEncrypted, KDF_ITERATIONS, LEGACY_KDF_ITERATIONS };
