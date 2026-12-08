@@ -137,7 +137,7 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
       # The packaging script builds the x64 app, assembles the setup program and
-      # the portable zip into release/, writes release-manifest.json and
+      # the portable package into release/, writes release-manifest.json and
       # verifies the package itself.
       - name: Build app and release packages
         env:
@@ -241,7 +241,7 @@ jobs:
         shell: pwsh
         run: |
           $manifest = Get-Content -LiteralPath verified/release-manifest.json -Raw | ConvertFrom-Json
-          $lines = foreach ($name in @('Purgeon-Portable-x64.zip', 'Purgeon-Setup-x64.exe')) {
+          $lines = foreach ($name in @("PurgeonPortable_$($manifest.version).paf.exe", 'Purgeon-Setup-x64.exe')) {
             $expected = $manifest.assets.$name
             if (!$expected) { throw "Release manifest has no hash for $name" }
             $actual = (Get-FileHash -LiteralPath "verified/release/$name" -Algorithm SHA256).Hash
@@ -259,5 +259,5 @@ jobs:
           make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
           files: |
             verified/release/Purgeon-Setup-x64.exe
-            verified/release/Purgeon-Portable-x64.zip
+            verified/release/PurgeonPortable_*.paf.exe
             verified/SHA256SUMS.txt            
