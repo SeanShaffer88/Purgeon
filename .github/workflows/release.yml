@@ -233,6 +233,22 @@ jobs:
           path: verified
       - name: Verify publication inputs
         run: ./scripts/verify-windows-package.ps1 -Directory verified/release -Manifest verified/release-manifest.json -EvidenceDirectory verified/release-evidence
+      # The checksum file is generated here, from the verified release manifest,
+      # so the published release carries the standard SHA256SUMS.txt next to the
+      # two assets. It deliberately lives outside verified/release: the package
+      # verifier requires that directory to hold exactly the two assets.
+      - name: Write SHA256SUMS.txt from the verified release manifest
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -LiteralPath verified/release-manifest.json -Raw | ConvertFrom-Json
+          $lines = foreach ($name in @('Purgeon-Portable-x64.zip', 'Purgeon-Setup-x64.exe')) {
+            $expected = $manifest.assets.$name
+            if (!$expected) { throw "Release manifest has no hash for $name" }
+            $actual = (Get-FileHash -LiteralPath "verified/release/$name" -Algorithm SHA256).Hash
+            if ($actual -ne $expected) { throw "Asset hash mismatch: $name" }
+            '{0}  {1}' -f $expected.ToLowerInvariant(), $name
+          }
+          [IO.File]::WriteAllText("$PWD/verified/SHA256SUMS.txt", ($lines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))          
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           # Release notes are written manually in the repo (RELEASE_NOTES.md) and copied here,
@@ -244,3 +260,4 @@ jobs:
           files: |
             verified/release/Purgeon-Setup-x64.exe
             verified/release/Purgeon-Portable-x64.zip
+            verified/SHA256SUMS.txt            
