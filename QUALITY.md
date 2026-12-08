@@ -1,5 +1,33 @@
 # Quality and release gate
 
+## 2026-12-07: post-1.6.3 P1 top-7 batch (unreleased)
+
+Current metadata targets `1.6.3` (released 2026-12-07). This section supersedes
+the 1.6.0 checkpoint head below as the current slice; the sections under it are
+historical and preserved unchanged.
+
+The batch implements the seven ranked items from the P1 discovery audit of
+v1.6.3: SHA256SUMS.txt as a published release asset; long-path awareness
+(manifest plus extended-spelling acceptance in the native path guard, with all
+existing refusals preserved); a native allowlist for the generic exec command
+and a typed native current-user-SID operation replacing one fixed PowerShell
+script; single-instance activation of the running window; the PBKDF2
+iteration raise to 600,000 with legacy 100,000-iteration manifests still
+readable; event-driven window refit and visibility-paused process sampling
+(the update exit-marker watch keeps its 2-second cadence — the native marker
+is only honored for 120 seconds and the app must exit from the tray too, so
+backoff and visibility pausing are unsafe there); and the consistency bundle
+(monitor id validation, system-directory tool resolution, this file and the
+changelog ordering, an explicit task-operation error).
+
+Evidence for this slice: the JavaScript gates (lint, typecheck, the full test
+suite including new encryption round-trip, monitor-id, and path-guard cases)
+were run by the change author; the native Rust gate (fmt, clippy, tests for
+`x86_64-pc-windows-msvc`) runs in Windows CI on the pull request, because the
+authoring environment has no Windows/MSVC toolchain. Windows runtime behavior
+of the new code (wake-event activation, long-path mutations, broker SID) is
+**UNVERIFIED** on a real machine. The release remains unsigned, as before.
+
 ## 2026-11-04: 1.6.0 checkpoint reliability and release preparation
 
 Current metadata targets `1.6.0`. Native checkpoint ownership now spans launch and

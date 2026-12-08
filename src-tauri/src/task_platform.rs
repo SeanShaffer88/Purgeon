@@ -867,8 +867,11 @@ pub fn apply(
             }
             vec![&definition.program]
         }
+        // The path resolution above already refused a missing before-state for
+        // these arms; return that same explicit error here instead of relying
+        // on the invariant with an unwrap (a panic aborts the process).
         _ => expected
-            .unwrap()
+            .ok_or("Task operation has no native before-state")?
             .actions
             .iter()
             .map(|a| &a.program)

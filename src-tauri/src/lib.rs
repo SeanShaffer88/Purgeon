@@ -617,9 +617,85 @@ fn dispatch_exec(
     }
 }
 
+/// The generic `exec` command accepts only the executable basenames the
+/// JavaScript core actually names, derived from the `sys.exec` / `execFile`
+/// call sites in packages/purgeon-core/src/internal: net.exe (api.js),
+/// reg.exe (shell.js, backups.js), dism.exe (health.js, junk.js), sfc.exe
+/// (health.js), cleanmgr.exe (junk.js), powercfg (power.js), vssadmin.exe
+/// (restoremgr.js), winget (winget.js), and sc.exe via execFile (startup.js,
+/// backups.js). Callers pass bare names only — windows_tools::command
+/// resolves the known tools under the OS system directory — so any name
+/// carrying a path, and any other basename, is refused before spawn.
+const EXEC_ALLOWLIST: &[&str] = &[
+    "cleanmgr.exe",
+    "dism.exe",
+    "net.exe",
+    "powercfg",
+    "powercfg.exe",
+    "reg.exe",
+    "sc.exe",
+    "sfc.exe",
+    "vssadmin.exe",
+    "winget",
+    "winget.exe",
+];
+
+fn exec_allowed(file: &str) -> bool {
+    !file.contains(['\\', '/', ':', '\0'])
+        && EXEC_ALLOWLIST
+            .iter()
+            .any(|name| file.eq_ignore_ascii_case(name))
+}
+
+#[cfg(test)]
+mod exec_allowlist_tests {
+    use super::*;
+
+    #[test]
+    fn allows_only_the_basenames_the_core_names() {
+        for name in [
+            "reg.exe",
+            "REG.EXE",
+            "sc.exe",
+            "net.exe",
+            "dism.exe",
+            "Dism.exe",
+            "sfc.exe",
+            "cleanmgr.exe",
+            "vssadmin.exe",
+            "powercfg",
+            "powercfg.exe",
+            "winget",
+        ] {
+            assert!(exec_allowed(name), "{name} should be allowed");
+        }
+        for name in [
+            "powershell.exe",
+            "cmd.exe",
+            "explorer.exe",
+            "msiexec.exe",
+            "C:\\Tools\\reg.exe",
+            "tools\\reg.exe",
+            "./reg.exe",
+            "reg.exe:stream",
+            "",
+        ] {
+            assert!(!exec_allowed(name), "{name} should be refused");
+        }
+    }
+}
+
 #[tauri::command]
 async fn exec(file: String, args: Vec<String>, recovery_token: Option<String>) -> ExecResult {
     tauri::async_runtime::spawn_blocking(move || {
+        if !exec_allowed(&file) {
+            return ExecResult {
+                ok: false,
+                code: -1,
+                stdout: String::new(),
+                stderr: format!("Executable is not on the native allowlist: {file}"),
+            };
+        }
         let mut command = Command::new(windows_tools::command(&file));
         command.args(&args).creation_flags(CREATE_NO_WINDOW);
         match dispatch_exec(
@@ -1917,6 +1993,16 @@ struct SysInfo {
     version: String,
 }
 
+/// The current user's SID as a typed native value. Install monitoring used
+/// to run the fixed PowerShell script
+/// `[Security.Principal.WindowsIdentity]::GetCurrent().User.Value` for this;
+/// the broker already resolves the same identity from the process token, so
+/// the script call is replaced by this operation (no script text crosses IPC).
+#[tauri::command]
+fn current_user_sid() -> Result<String, String> {
+    broker::current_sid()
+}
+
 #[tauri::command]
 fn sys_info(app: tauri::AppHandle) -> SysInfo {
     let portable = portable_dir();
@@ -2343,6 +2429,69 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Single-instance wake-up. The instance that holds the data-directory lock
+/// also waits on a named auto-reset event (named for the data directory, so
+/// an installed and a portable copy with different data roots stay separate
+/// instances). A second instance that finds the lock held signals the event
+/// and exits quietly; the holder's wait thread foregrounds its window,
+/// including restoring it from the tray or a minimized state (show_main).
+/// The signal is only trusted when the event already existed — created by
+/// the running instance. A fresh event means the lock holder predates this
+/// mechanism (or is not Purgeon), and the caller falls back to the message.
+struct InstanceWake {
+    handle: *mut std::ffi::c_void,
+    existed: bool,
+}
+
+fn wake_event_name(data: &Path) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(data.to_string_lossy().to_lowercase().as_bytes());
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!("Local\\Purgeon-Wake-{hex}")
+}
+
+fn create_wake_event(name: &str) -> Option<InstanceWake> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            attributes: *mut std::ffi::c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut std::ffi::c_void;
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let handle = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, wide.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    // ERROR_ALREADY_EXISTS (183) is reported through the last-error value even
+    // though the call succeeded and returned the existing event.
+    let existed = std::io::Error::last_os_error().raw_os_error() == Some(183);
+    Some(InstanceWake { handle, existed })
+}
+
+fn signal_wake_event(handle: *mut std::ffi::c_void) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetEvent(handle: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe { SetEvent(handle) != 0 }
+}
+
+fn wait_for_wake(handle: *mut std::ffi::c_void, app: tauri::AppHandle) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+    }
+    // Auto-reset: each signal wakes exactly one wait, which foregrounds the
+    // window. A failed wait (handle closed/invalid) ends the thread; the
+    // instance keeps running, just without wake-up.
+    while unsafe { WaitForSingleObject(handle, u32::MAX) } == 0 {
+        show_main(&app);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     pe_worker::qualification_entry();
@@ -2384,9 +2533,29 @@ pub fn run() {
             use std::os::windows::fs::OpenOptionsExt;
             let data = portable_dir().or_else(|| app.path().app_data_dir().ok()).ok_or("No application data directory")?;
             fs::create_dir_all(&data)?;
+            let wake = create_wake_event(&wake_event_name(&data));
             let lock = match fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(data.join("instance.lock")) {
-                Ok(lock) => lock,
+                Ok(lock) => {
+                    if let Some(wake) = wake {
+                        let handle = wake.handle as usize;
+                        let app_handle = app.handle().clone();
+                        std::thread::spawn(move || {
+                            wait_for_wake(handle as *mut std::ffi::c_void, app_handle)
+                        });
+                    }
+                    lock
+                }
                 Err(error) => {
+                    // A running Purgeon created the wake event before taking
+                    // the lock: signal it to foreground its window and leave
+                    // quietly. Otherwise (older holder, or not Purgeon) keep
+                    // the explanatory message below.
+                    if !cli
+                        && wake.as_ref().is_some_and(|w| w.existed && signal_wake_event(w.handle))
+                    {
+                        app.handle().exit(0);
+                        return Ok(());
+                    }
                     let message = format!("Purgeon is busy or its data directory is unavailable. Close the other instance and retry. No operation was started. ({error})");
                     if cli { println!("{message}"); } else {
                         #[link(name = "user32")]
@@ -2579,6 +2748,7 @@ pub fn run() {
             cancel_scans,
             snapshot_subtree,
             sys_info,
+            current_user_sid,
             quit,
             cli_print,
             track_start,

@@ -8,6 +8,7 @@ fn development_manifest_runs_without_requesting_elevation() {
     assert!(!manifest.contains("requireAdministrator"));
     assert!(manifest.contains("Microsoft.Windows.Common-Controls"));
     assert!(manifest.contains("PerMonitorV2"));
+    assert!(manifest.contains("longPathAware"));
     assert!(manifest.contains("supportedOS"));
 }
 

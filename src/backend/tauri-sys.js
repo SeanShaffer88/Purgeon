@@ -70,6 +70,7 @@ export async function createTauriSys() {
     prepareDebloatRecovery: (request) => invoke('prepare_debloat_recovery', { request }),
     executeDebloat: (planId) => invoke('execute_debloat_operation', { planId }),
     exec: (file, args, recoveryToken) => invoke('exec', { file, args, recoveryToken: recoveryToken ?? null }),
+    currentUserSid: () => invoke('current_user_sid'),
     runCommandLine: (commandLine) => invoke('run_command_line', { commandLine }),
     launch: (file, args = []) => invoke('launch', { file, args }),
     reserveUpdateDownload: (expected) => invoke('reserve_update_download', { expected }),

@@ -4,7 +4,25 @@ use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path};
 
+/// The plain drive-letter form of `path`, for validation. The extended-length
+/// spelling `\\?\X:\...` names the same plain path and is validated as that
+/// path, so callers holding a canonicalized (extended) spelling are not
+/// refused for the prefix alone. Every other `\\`-prefixed spelling stays
+/// refused: extended UNC (`\\?\UNC\...`), device paths (`\\?\Volume{...}`,
+/// `\\.\...`), and plain UNC paths are not local drive paths.
+fn plain_form(path: &str) -> Result<&str, String> {
+    if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Ok(rest);
+        }
+        return Err("Use an absolute local path without traversal or alternate streams".into());
+    }
+    Ok(path)
+}
+
 pub fn checked_path(path: &str) -> Result<(), String> {
+    let path = plain_form(path)?;
     let p = Path::new(path);
     if !p.is_absolute()
         || path.starts_with("\\\\")
@@ -441,6 +459,57 @@ impl Drop for ProcessJob {
         unsafe {
             CloseHandle(self.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod checked_path_tests {
+    use super::*;
+
+    // A data-directory path well past the legacy 260-character limit, built
+    // from ordinary segments only. The drive is fictional; missing ancestors
+    // are tolerated by checked_path, and no protected tree is named.
+    fn long_data_path() -> String {
+        let mut path = String::from("D:\\PurgeonData");
+        for index in 0..12 {
+            path.push_str(&format!(
+                "\\recordings\\segment-{index:02}-with-a-long-name"
+            ));
+        }
+        path.push_str("\\manifest.json");
+        assert!(path.len() > 260);
+        path
+    }
+
+    #[test]
+    fn long_paths_are_accepted_in_plain_and_extended_spellings() {
+        let plain = long_data_path();
+        checked_path(&plain).unwrap();
+        checked_path(&format!("\\\\?\\{plain}")).unwrap();
+    }
+
+    #[test]
+    fn extended_spelling_does_not_weaken_any_rejection() {
+        // Protected tree, in both spellings.
+        assert!(checked_path("C:\\Windows\\System32\\drivers\\etc\\hosts").is_err());
+        assert!(checked_path("\\\\?\\C:\\Windows\\System32\\drivers\\etc\\hosts").is_err());
+        // Traversal and alternate data streams, in extended spelling.
+        assert!(checked_path("\\\\?\\D:\\PurgeonData\\..\\Windows\\file.txt").is_err());
+        assert!(checked_path("\\\\?\\D:\\PurgeonData\\file.txt:stream").is_err());
+        // DOS device segment, in extended spelling.
+        assert!(checked_path("\\\\?\\D:\\PurgeonData\\con").is_err());
+        // Drive root, in extended spelling.
+        assert!(checked_path("\\\\?\\D:\\").is_err());
+    }
+
+    #[test]
+    fn non_drive_prefixed_spellings_stay_refused() {
+        assert!(checked_path("\\\\server\\share\\file.txt").is_err());
+        assert!(checked_path("\\\\?\\UNC\\server\\share\\file.txt").is_err());
+        assert!(
+            checked_path("\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\file.txt").is_err()
+        );
+        assert!(checked_path("\\\\.\\C:\\PurgeonData\\file.txt").is_err());
     }
 }
 

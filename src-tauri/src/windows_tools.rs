@@ -2,12 +2,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Native-only helpers must not derive privileged executable/DLL locations from
-/// caller environment variables or search the working directory.
-pub fn system_file(name: &str) -> Result<PathBuf, String> {
-    if name.is_empty() || name.contains(['\\', '/', ':', '\0']) {
-        return Err("Expected a Windows system filename".into());
-    }
+/// The Windows system directory as the OS reports it. Locations of privileged
+/// executables are never derived from caller environment variables (a spoofed
+/// `SystemRoot` must not redirect `powershell.exe`/`cmd.exe` resolution) or
+/// from the working directory.
+fn system_directory() -> Result<PathBuf, String> {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
@@ -17,8 +16,18 @@ pub fn system_file(name: &str) -> Result<PathBuf, String> {
     if length == 0 || length >= buffer.len() {
         return Err("Could not resolve Windows system directory".into());
     }
-    let directory =
-        PathBuf::from(String::from_utf16(&buffer[..length]).map_err(|e| e.to_string())?);
+    String::from_utf16(&buffer[..length])
+        .map(PathBuf::from)
+        .map_err(|e| e.to_string())
+}
+
+/// Native-only helpers must not derive privileged executable/DLL locations from
+/// caller environment variables or search the working directory.
+pub fn system_file(name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() || name.contains(['\\', '/', ':', '\0']) {
+        return Err("Expected a Windows system filename".into());
+    }
+    let directory = system_directory()?;
     Ok(if name.eq_ignore_ascii_case("powershell.exe") {
         directory.join(r"WindowsPowerShell\v1.0\powershell.exe")
     } else {
@@ -41,7 +50,13 @@ fn tool_under(root: &Path, file: &str, wow64: bool) -> PathBuf {
 }
 
 pub fn command(file: &str) -> PathBuf {
-    let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from) else {
+    // The Windows root is the parent of the OS-reported system directory
+    // (System32, or SysWOW64 in a 32-bit process) — never the `SystemRoot`
+    // environment variable, which the launching process controls.
+    let Some(root) = system_directory()
+        .ok()
+        .and_then(|dir| dir.parent().map(Path::to_path_buf))
+    else {
         return PathBuf::from(file);
     };
     // Sysnative is visible only to a 32-bit process on a 64-bit Windows OS.

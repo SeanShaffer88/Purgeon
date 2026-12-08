@@ -50,6 +50,7 @@ export interface SystemAdapter {
   releaseRecoveryLease(token: string): Promise<void>;
   runPS(script: string, input?: string, timeoutMs?: number, recoveryToken?: string): Promise<string>;
   exec(file: string, args: string[], recoveryToken?: string): Promise<{ ok: boolean; code: number; stdout: string; stderr: string }>;
+  currentUserSid?(): Promise<string>;
   copyFile(source: string, target: string): Promise<number>;
   observeTransferTarget(target: TransferTarget): Promise<TransferState>;
   acquireTransferUndo(id: string): Promise<string>;
