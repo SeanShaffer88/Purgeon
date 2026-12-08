@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 1.6.5 - 2026-12-08
+
+### Fixed
+- The portable installer now shows the Purgeon banner. Version 1.6.4 showed the default PortableApps.com banner. The build now writes the Purgeon banner into the installer builder before the builder compiles the package. The build then reads the finished package. It stops with an error if the compiled banner is not the Purgeon banner.
+
 ## 1.6.4 - 2026-12-07
 
 - The portable download is now a PortableApps.com package, `PurgeonPortable_1.6.4.paf.exe`, instead of a ZIP. Run it and it places Purgeon in a folder you choose. Settings, backups and WebView2 data live in the package's `Data` folder and are kept when a newer package replaces the program files.

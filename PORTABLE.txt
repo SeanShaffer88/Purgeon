@@ -1,7 +1,7 @@
 Purgeon Portable
 
 Purgeon Portable is a PortableApps.com package. Download
-PurgeonPortable_1.6.4.paf.exe from the GitHub release and run it: it
+PurgeonPortable_1.6.5.paf.exe from the GitHub release and run it: it
 places Purgeon in a folder you choose (a USB stick works). Run
 PurgeonPortable.exe in that folder to start Purgeon.
 

@@ -1,6 +1,6 @@
 {
   "name": "purgeon-core",
-  "version": "1.6.4",
+  "version": "1.6.5",
   "description": "Reusable Purgeon features with an explicitly injected Windows host",
   "type": "module",
   "license": "MIT",

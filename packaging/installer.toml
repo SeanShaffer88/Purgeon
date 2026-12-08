@@ -15,7 +15,7 @@
 program_name = "Purgeon"
 # Kept in step with package.json at release preparation; the build also
 # passes --version from package.json, which wins.
-version = "1.6.4"
+version = "1.6.5"
 tagline = "Windows uninstaller that removes what programs leave behind"
 # What the package launches. At the root of the payload.
 exe_name = "purgeon.exe"
@@ -46,7 +46,7 @@ compression = "deflate"
 # Installer, the release pinned as portableapps_installer in
 # packaging/crimsoninstall.json. package_version is not written here:
 # paf-tree derives it from version by padding to four parts
-# (1.6.4 -> 1.6.4.0). close_exe is not set either: the executable it would
+# (1.6.5 -> 1.6.5.0). close_exe is not set either: the executable it would
 # name is purgeon.exe, which is the Start executable, and the official
 # installer already checks that one itself.
 [paf]
