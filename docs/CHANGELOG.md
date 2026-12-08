@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.6.4 - 2026-12-07
+
 ### Changed
 - Tagged releases now also publish `SHA256SUMS.txt`, holding the SHA-256 of both release assets in the standard checksum-file format, generated in CI from the verified release manifest.
 - Backup manifests are now encrypted with PBKDF2-HMAC-SHA256 at 600,000 iterations (current OWASP guidance), with the iteration count stored in the encrypted manifest header. Manifests written by earlier versions (100,000 iterations) remain readable and are not rewritten.
