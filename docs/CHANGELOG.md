@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Tagged releases now also publish `SHA256SUMS.txt`, holding the SHA-256 of both release assets in the standard checksum-file format, generated in CI from the verified release manifest.
+- Backup manifests are now encrypted with PBKDF2-HMAC-SHA256 at 600,000 iterations (current OWASP guidance), with the iteration count stored in the encrypted manifest header. Manifests written by earlier versions (100,000 iterations) remain readable and are not rewritten.
+- Launching Purgeon while it is already running now brings the running window forward — restoring it from the tray or a minimized state — instead of showing a "busy" message, when the running copy supports it. The message remains for data directories held by something else.
+- The window refit check now runs on resize, focus, and visibility changes instead of a 1-second timer, and the Processes view pauses its sampling while the window is hidden.
+- Local tools can now list saved snapshots without reading their contents or parsing the display text.
+
+### Fixed
+- Paths past the legacy 260-character limit are no longer refused for their length or spelling: the application manifest declares long-path awareness, and the native path guard accepts the extended `\\?\` spelling of an ordinary drive path. Every existing refusal still applies to both spellings — traversal, alternate data streams, reparse points, protected trees, DOS device names, and UNC/device paths.
+- The generic exec command now accepts only the executable names the backend actually uses (reg.exe, sc.exe, net.exe, dism.exe, sfc.exe, cleanmgr.exe, powercfg, vssadmin.exe, winget); any other name, and any name carrying a path, is refused.
+- Install monitoring reads the current user's SID through a typed native operation instead of running a PowerShell script.
+- System tool paths (powershell.exe, cmd.exe, and the other generic-command tools) are resolved from the operating system's system directory instead of the `SystemRoot` environment variable.
+- Monitor record notes now validate the record id the same way record removal does.
+- Scheduled-task operations return an explicit error, instead of relying on an internal unwrap, when the expected before-state is missing.
+
 ## 1.6.3 - 2026-12-07
 
 ### Fixed
@@ -12,10 +29,6 @@
 
 ### Fixed
 - README now documents the test gating and the x64-only release assets (`Purgeon-Setup-x64.exe`, `Purgeon-Portable-x64.zip`).
-
-## Unreleased
-
-- Local tools can now list saved snapshots without reading their contents or parsing the display text.
 
 ## 1.6.1 - 2026-11-05
 
