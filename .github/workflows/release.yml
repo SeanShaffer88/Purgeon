@@ -64,6 +64,32 @@ jobs:
             verification-focused/
           if-no-files-found: error
 
+  # Dependency audit gate (R7): known-vulnerability findings fail the run, and
+  # publish needs this job, so a red audit blocks a release. npm findings carry
+  # severities, so the JS gate trips on high or critical only. RUSTSEC records
+  # carry no severity score, so the Rust gate trips on any known vulnerability;
+  # cargo audit's warning classes (unmaintained, unsound, yanked) are printed
+  # for review but do not fail the job.
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - run: npm ci
+      - name: JavaScript dependency audit (high and critical fail)
+        run: npm audit --audit-level=high
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Rust dependency audit (any known vulnerability fails)
+        working-directory: src-tauri
+        run: cargo audit
+
   packaged-panic:
     name: Packaged PE worker panic
     runs-on: windows-latest
@@ -221,7 +247,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, packaged-panic]
+    needs: [build, packaged-panic, audit]
     runs-on: windows-latest
     permissions:
       contents: write
