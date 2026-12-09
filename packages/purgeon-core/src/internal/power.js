@@ -25,7 +25,7 @@ const USBSELECTIVE = '48e6b7a6-50f5-4782-a5d4-53bb8f07e226';
 const SUB_ENERGYSAVER = 'SUB_ENERGYSAVER';
 const ESBATTTHRESHOLD = 'ESBATTTHRESHOLD';
 
-const note = (entry) => record(entry).catch(() => {});
+const note = (entry) => record(entry).catch(() => { /* Best effort: history bookkeeping; the reported result stands. */ });
 const cfg = async (args) => {
   const r = await sys.exec('powercfg', args);
   if (!r.ok) throw new Error((r.stderr || r.stdout || 'powercfg failed').trim().split('\n')[0]);

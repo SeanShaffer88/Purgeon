@@ -47,7 +47,7 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
 
   const cancelScan = () => {
     cancelRef.current = true;
-    api.invoke('junk:scanCancel').catch(() => {});
+    api.invoke('junk:scanCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ });
     setScanCancelled(true);
     setCats([]);
     setSystem([]);

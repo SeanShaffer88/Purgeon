@@ -841,9 +841,19 @@ mod tests {
                 authorize,
             )
         };
-        let wait = descendant
-            .as_ref()
-            .map(|process| unsafe { WaitForSingleObject(process.0.as_raw_handle(), 0) });
+        // Process teardown is asynchronous at the OS level. Poll for a
+        // bounded grace period before the assertion below. A descendant
+        // that still lives after the grace period is a real failure.
+        let wait = descendant.as_ref().map(|process| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let wait = unsafe { WaitForSingleObject(process.0.as_raw_handle(), 0) };
+                if wait == 0 || Instant::now() >= deadline {
+                    break wait;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
         eprintln!(
             "root-exit executor={:?} elapsed={:?} ready_elapsed={ready_at:?}",
             result.as_ref().map(|output| output.status),

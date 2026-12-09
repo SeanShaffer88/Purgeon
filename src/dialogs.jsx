@@ -333,7 +333,7 @@ export function RecoveryDialog({ onClose }) {
               <button onClick={verify} disabled={!selected || !!busy} title={tx("Check this package and its available recovery evidence")}>
                 {busy === 'Verifying…' ? tx("Verifying…") : tx("Verify Selected")}
               </button>
-              {busy === 'Verifying…' && <button onClick={() => api.invoke('backups:verifyCancel').catch(() => {})}>{tx("Cancel")}</button>}
+              {busy === 'Verifying…' && <button onClick={() => api.invoke('backups:verifyCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ })}>{tx("Cancel")}</button>}
             </div>
             {selected?.verifiedAt && <p className="muted">{tx("Last check")} <time dateTime={selected.verifiedAt}>{new Date(selected.verifiedAt).toLocaleString()}</time></p>}
             {liveVerification && (
@@ -380,7 +380,7 @@ export function RecoveryDialog({ onClose }) {
                     {busy === 'Restoring…' ? tx("Restoring…") : tx("Restore Ticked Items")}
                   </button>
                   <button ref={restoreAllButton} onClick={() => restore(selected.entries.map((_, i) => i))} disabled={!!busy} title={tx("Restore everything in this package")}>{tx("Restore Everything")}</button>
-                  {busy === 'Restoring…' && <button onClick={() => api.invoke('backups:restoreCancel').catch(() => {})}>{tx("Cancel")}</button>}
+                  {busy === 'Restoring…' && <button onClick={() => api.invoke('backups:restoreCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ })}>{tx("Cancel")}</button>}
                 </div>
               </>
             )}
@@ -595,7 +595,7 @@ export function GamesDialog({ onClose }) {
       {error && <div className="error-bar" style={{ marginBottom: 10 }}><span>{error}</span></div>}
       {note && <div className="note" style={{ marginBottom: 10 }}>{tx(note)}</div>}
       {games === null ? (
-        <p className="muted">{tx("Looking for games… ")}<button className="btn small" style={{ marginLeft: 8 }} onClick={() => { api.invoke('games:listCancel').catch(() => {}); setGames([]); setNote('The search was cancelled — sizes shown so far may be incomplete.'); }}>{tx("Cancel")}</button></p>
+        <p className="muted">{tx("Looking for games… ")}<button className="btn small" style={{ marginLeft: 8 }} onClick={() => { api.invoke('games:listCancel').catch(() => { /* Best effort: cancel signal; the note above already tells the user. */ }); setGames([]); setNote('The search was cancelled — sizes shown so far may be incomplete.'); }}>{tx("Cancel")}</button></p>
       ) : games.length === 0 ? (
         <p className="muted">{tx("No games were found. Steam, Epic and GOG libraries are checked.")}</p>
       ) : (
@@ -690,7 +690,7 @@ export function DuplicatesDialog({ onClose }) {
         <button disabled={!roots.length || scanning} onClick={scan} title="Scan the chosen folder and everything under it">
           {scanning ? 'Scanning…' : 'Scan'}
         </button>
-        {scanning && <button onClick={() => api.invoke('duplicates:scanCancel').catch(() => {})}>Cancel</button>}
+        {scanning && <button onClick={() => api.invoke('duplicates:scanCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ })}>Cancel</button>}
       </div>
       {result && !result.error && (
         <p className="muted">
@@ -844,7 +844,7 @@ export function GraphDialog({ onClose }) {
       {note && <div className="note" style={{ marginBottom: 10 }}>{tx(note)}</div>}
       <input className="pkg-search" type="search" placeholder={tx("Search programs…")} value={query} onChange={(e) => setQuery(e.target.value)} />
       {data === null ? (
-        <p className="muted">{tx("Building the graph… ")}<button className="btn small" style={{ marginLeft: 8 }} onClick={() => api.invoke('graph:graphCancel').catch(() => {})}>{tx("Cancel")}</button></p>
+        <p className="muted">{tx("Building the graph… ")}<button className="btn small" style={{ marginLeft: 8 }} onClick={() => api.invoke('graph:graphCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ })}>{tx("Cancel")}</button></p>
       ) : (
         <div className="recovery-cols">
           <div className="pkg-list">
@@ -1174,10 +1174,10 @@ export function SystemInfoDialog({ data, onClose }) {
 
 export function AboutDialog({ onClose }) {
   const [policies, setPolicies] = useState([]);
-  useEffect(() => { api.invoke('policy:get').then((p) => setPolicies(p.restrictions || [])).catch(() => {}); }, []);
+  useEffect(() => { api.invoke('policy:get').then((p) => setPolicies(p.restrictions || [])).catch(() => { /* Best effort: defaults apply if this read fails. */ }); }, []);
   return (
 
-    <Dialog title={tx("About Purgeon")} onClose={onClose} width={560} buttons={<><button className="primary" onClick={onClose}>{tx("OK")}</button><button onClick={() => api.invoke('program:openUrl', 'https://github.com/SeanShaffer88/Purgeon/releases').catch(() => {})}>{tx("View Releases")}</button></>}>
+    <Dialog title={tx("About Purgeon")} onClose={onClose} width={560} buttons={<><button className="primary" onClick={onClose}>{tx("OK")}</button><button onClick={() => api.invoke('program:openUrl', 'https://github.com/SeanShaffer88/Purgeon/releases').catch(() => { /* Best effort: the same page is linked in this dialog. */ })}>{tx("View Releases")}</button></>}>
       <p className="heading">{tx("Purgeon ")}{__APP_VERSION__}</p>
       {window.__sweepPortable && <p className="muted">{tx("Portable mode: settings, backups and snapshots are kept in the \"Purgeon Data\" folder next to the program.")}</p>}
       <p>{tx("Uninstalls programs, then hunts down the leftover files, registry keys, startup entries and services they leave behind.")}</p>
@@ -1268,7 +1268,7 @@ export function BackupSettingsDialog({ settings, onSave, onClose }) {
                   const parsed = JSON.parse(ev.target.result);
                   onSave(parsed);
                 } catch (err) {
-                  api.invoke('dialog:confirm', { message: tx("Invalid settings file."), detail: err.message }).catch(() => {});
+                  api.invoke('dialog:confirm', { message: tx("Invalid settings file."), detail: err.message }).catch(() => { /* Best effort: this call only reports an error itself. */ });
                 }
               };
               reader.readAsText(file);
@@ -1616,7 +1616,7 @@ export function HealthDialog({ onClose }) {
   const [err, setErr] = useState('');
   const [note, setNote] = useState('');
 
-  useEffect(() => { api.invoke('health:weekly').then(setWeekly).catch(() => {}); }, []);
+  useEffect(() => { api.invoke('health:weekly').then(setWeekly).catch(() => { /* Best effort: defaults apply if this read fails. */ }); }, []);
 
   const start = async () => {
     setRunning(true); setErr(''); setNote(''); setResult(null);

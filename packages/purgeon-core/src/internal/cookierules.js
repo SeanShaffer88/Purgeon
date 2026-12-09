@@ -11,7 +11,7 @@
 import { runPS, runPSJson } from './shell.js';
 import { record } from './history.js';
 
-const note = (entry) => record(entry).catch(() => {});
+const note = (entry) => record(entry).catch(() => { /* Best effort: history bookkeeping; the reported result stands. */ });
 const BROWSERS = ['Registry::HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Google\\Chrome', 'Registry::HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Edge'];
 const KINDS = { blocked: 'CookiesBlockedForUrls', allowed: 'CookiesAllowedForUrls' };
 

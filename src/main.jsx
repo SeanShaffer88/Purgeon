@@ -26,7 +26,7 @@ async function start() {
   // A window hidden while minimized can come back at Windows' minimized size (far below the
   // window's smallest size); then it is put back at its remembered size (refit in lib.rs).
   const refit = () => {
-    if (window.innerWidth < 300 && window.innerHeight < 100) import('@tauri-apps/api/core').then(({ invoke }) => invoke('refit_window')).catch(() => {});
+    if (window.innerWidth < 300 && window.innerHeight < 100) import('@tauri-apps/api/core').then(({ invoke }) => invoke('refit_window')).catch(() => { /* Best effort: window chrome only. */ });
   };
   window.addEventListener('focus', refit);
   document.addEventListener('visibilitychange', refit);

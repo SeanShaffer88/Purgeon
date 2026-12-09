@@ -82,12 +82,12 @@ export function StartupView({ mode = 'startup', filter, admin, programs, onError
     if (!entries) return;
     let active = true;
     const files = [...entries.map((e) => exeOf(e.command)), ...(inbound || []).map((r) => r.program.toLowerCase())].filter((f) => /\.exe$/.test(f));
-    api.invoke('files:signatures', [...new Set(files)]).then((value) => { if (active) setSigs(value); }).catch(() => {});
+    api.invoke('files:signatures', [...new Set(files)]).then((value) => { if (active) setSigs(value); }).catch(() => { /* Best effort: enrichment only; the loaded list stands. */ });
     return () => { active = false; };
   }, [entries, inbound]);
   useEffect(() => {
     let active = true;
-    if (entries) api.invoke('startup:trust', entries).then((value) => { if (active) setTrust(value); }).catch(() => {});
+    if (entries) api.invoke('startup:trust', entries).then((value) => { if (active) setTrust(value); }).catch(() => { /* Best effort: enrichment only; the loaded list stands. */ });
     return () => { active = false; };
   }, [entries]);
   const impactOf = (e) => boot?.impact?.[e.type === 'service' ? (e.serviceName || '').toLowerCase() : baseName(exeOf(e.command))] || null;

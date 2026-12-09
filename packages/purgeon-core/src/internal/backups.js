@@ -458,7 +458,7 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
       continue;
     }
     await intent({ kind: 'service', path: item.path, file: path.basename(file) });
-    await runPS(`Stop-Service -Name ${psq(item.path)} -Force -ErrorAction SilentlyContinue`).catch(() => {});
+    await runPS(`Stop-Service -Name ${psq(item.path)} -Force -ErrorAction SilentlyContinue`).catch(() => { /* Best effort: the delete and its result check follow regardless. */ });
     const r = await cmd.deleteService(item.path);
     if (r.ok) await record({ kind: 'service', path: item.path, file: path.basename(file) });
     log(item, r.ok, r.ok ? 'Service deleted' : r.out);
@@ -484,7 +484,7 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
         manifest.inFlight = nativeIntent; manifest.intents[nativeIntent.intentId] = nativeIntent;
         manifest.entries = manifest.entries.filter((entry) => entry.intentId !== nativeIntent.intentId);
         stopped = true;
-        if (!checkpointFailed) await save().catch(() => {});
+        if (!checkpointFailed) await save().catch(() => { /* Best effort: the failure is logged below and the native journal is retained. */ });
       }
       log(item, false, `${error.message}${nativeIntent?.nativeTaskJournalId ? ` Native task journal ${nativeIntent.nativeTaskJournalId} is retained for review.` : ''}`);
     }

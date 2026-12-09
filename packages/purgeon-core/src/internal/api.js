@@ -139,7 +139,7 @@ const handlers = {
   // Data files that were found damaged this run (copies kept beside the originals).
   'app:dataDamage': () => datadamage.list(),
   'app:quit': async () => {
-    await log.flushNow().catch(() => {});
+    await log.flushNow().catch(() => { /* Best effort: exit path; a failed flush must not block quitting. */ });
     return sys.quit();
   },
   'app:elevate': async () => {
@@ -172,7 +172,7 @@ const handlers = {
     const rp = await maybeCreateRestorePoint('uninstall', `Purgeon: before uninstalling ${program.name}`);
     if (program.store) {
       await programs.removeStoreApp(program.key);
-      await (await lazyArchive.get()).add(program, 'store').catch(() => {});
+      await (await lazyArchive.get()).add(program, 'store').catch(() => { /* Best effort: bookkeeping; the uninstall result already stands. */ });
       return { ok: true, restorePoint: rp };
     }
     // With Tools › Silent Uninstall turned on, uninstallers whose silent switches are known run without their windows.
@@ -189,7 +189,7 @@ const handlers = {
       await new Promise((r) => setTimeout(r, 1000));
       if (i > 3 && !(await uninstallerStillRunning())) break;
     }
-    if (!(await registry.queryKey(program.key)).ok) await (await lazyArchive.get()).add(program, 'uninstalled').catch(() => {});
+    if (!(await registry.queryKey(program.key)).ok) await (await lazyArchive.get()).add(program, 'uninstalled').catch(() => { /* Best effort: bookkeeping; the uninstall result already stands. */ });
     return { ...result, restorePoint: rp };
   },
   'program:scan': (program) => leftovers.scan(program),
@@ -348,7 +348,7 @@ const handlers = {
   'snapshots:cancel': () => (sys.cancelSnapshot ? sys.cancelSnapshot() : undefined),
   'snapshots:cleanupItems': ({ before, selected }) => snapshots.cleanupItems(before, selected),
   'junk:scan': async () => {
-    await sys.beginScans().catch(() => {});
+    await sys.beginScans().catch(() => { /* Best effort: scan coordination; the scan reports its own errors. */ });
     return junk.scan();
   },
   'junk:scanCancel': () => sys.cancelScans(),
@@ -874,7 +874,7 @@ for (const [channel, describe] of Object.entries(recorders)) {
   handlers[channel] = async (arg) => {
     const result = await run(arg);
     const entry = describe(arg, result);
-    if (entry) await history.record(entry).catch(() => {});
+    if (entry) await history.record(entry).catch(() => { /* Best effort: bookkeeping; the reported result stands. */ });
     return result;
   };
 }
@@ -932,7 +932,7 @@ export async function initBackend(owner = 'app') {
   ]);
   // Settings sync keeps its folder and on/off in the settings file; reload
   // them so a configured sync survives restarts.
-  await sync.restore().catch(() => {});
+  await sync.restore().catch(() => { /* Best effort: sync state stays visible and fixable in Settings. */ });
   // The installer drops an exit marker next to the program when it needs
   // this copy closed for an upgrade; watch for it from here on.
 
