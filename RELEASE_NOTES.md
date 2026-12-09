@@ -1,15 +1,13 @@
-# Purgeon 1.6.5
+# Purgeon 1.6.6
 
-Windows x64 patch release.
+Windows x64 release.
 
-- The portable installer now shows the Purgeon banner. Version 1.6.4 showed the default PortableApps.com banner.
-- The build writes the Purgeon banner into the installer builder before the builder compiles the package. The build then reads the finished package. It stops with an error if the compiled banner is not the Purgeon banner.
-- Nothing else changes in this release.
+- Registry, service and elevation work now runs through typed native operations. The program no longer starts reg.exe, sc.exe or net.exe.
+- Registry writes save the old state first. The program checks the user again before each write. It reads the result back after the write.
+- Two crash paths in the native layer now return a clean error.
+- Five screens now show an error when an action fails.
+- The release pipeline now checks all dependencies. High and critical flaws stop the release. This release fixes one critical flaw, two high flaws, and five Rust flaws.
 
 ## Qualification limits
 
-This release is unsigned. Windows may show a publisher warning. The Windows runtime behavior of this build is unverified. Live vendor removal, UAC, Safe Mode, and vendor utilities outliving Purgeon remain unverified.
-
-## Downloads and rollback
-
-Choose `Purgeon-Setup-x64.exe` to install or `PurgeonPortable_1.6.5.paf.exe` for the portable package. Run the portable package and it places Purgeon in a folder you choose. Your data stays in that folder's `Data` folder. Upgrades keep that data. Check either file against `SHA256SUMS.txt` before use.
+This release is unsigned. Windows may show a publisher warning. The Windows runtime behavior of this build is unverified. The new native registry, service and elevation operations are unverified on a real machine. Live vendor removal, UAC, Safe Mode, and vendor utilities outliving Purgeon remain unverified.

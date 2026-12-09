@@ -1,9 +1,20 @@
 # Changelog
 
-## Unreleased
+## 1.6.6 - 2026-12-08
+
+### Fixed
+- Two crash paths in the native operation layer now return a clean error. They no longer panic.
+- Five screens now show an error when an action fails. They no longer fail in silence.
+- The JavaScript lockfile now uses cross-spawn 7.1.2. The new version fixes one critical flaw and two high flaws.
+- The Rust lockfile now uses patched versions of three libraries. The patch fixes five known flaws.
+- A timing test for process cleanup now polls for up to 5 seconds before it fails. It no longer races process teardown.
 
 ### Changed
 - Registry, service and elevation work now runs through typed native operations. The core no longer starts reg.exe, sc.exe or net.exe. The generic exec command no longer accepts those three names. Results, error text and file outcomes stay the same.
+- Registry writes use a prepare and execute plan. The plan saves the old state first. It checks the user again before it writes. It reads the result back after the write.
+
+### Added
+- The release pipeline now runs a dependency audit. High and critical findings stop the release.
 
 ## 1.6.5 - 2026-12-08
 
