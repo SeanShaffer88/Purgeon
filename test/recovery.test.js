@@ -12,7 +12,10 @@ import * as backups from '../src/backend/backups.js';
 import * as winpath from '../src/backend/winpath.js';
 
 const commands = [];
-const nodeSys = { ...createNodeSys(), exec: async (file, args) => { commands.push([file, args]); return { ok: true, stdout: '', stderr: '' }; }, runPS: async () => '{}' };
+let importRequest = null;
+const nodeSys = { ...createNodeSys(), exec: async (file, args) => { commands.push([file, args]); return { ok: true, stdout: '', stderr: '' }; }, runPS: async () => '{}',
+  prepareRegistryImport: async (request) => { importRequest = request; return { id: 'recovery-plan', summary: '', prior: null }; },
+  executeRegistryImport: async () => { commands.push(['reg.exe', ['import', importRequest?.file]]); return { ok: true, error: null }; } };
 setSys(nodeSys);
 
 const REG = 'Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Test]\r\n"A"=dword:00000001\r\n';

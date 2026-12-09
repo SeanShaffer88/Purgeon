@@ -1,5 +1,22 @@
 # Development record
 
+## 2026-12-08: Typed registry, service and elevation operations (migration Batch 1)
+
+The core's reg.exe, sc.exe and net.exe call sites now use typed native
+operations in `registry_native.rs`: `registry_query`, `registry_write`,
+`registry_export`, `registry_import`, `service_config` and `admin_check`.
+The core side lives in `packages/purgeon-core/src/internal/registry.js` and
+keeps the old result shapes, so callers keep their error text checks.
+Mutations run through single-use prepare/execute plans. A plan captures the
+prior state. Execute checks the caller SID and the captured state again
+before it writes, then reads the result back. Key deletion also passes a
+native copy of the core's protected-key test. Export and import files must
+stay inside the app data folder. The import target binds every file section
+to the approved key. The generic exec allowlist no longer holds reg.exe,
+sc.exe or net.exe. PowerShell scripts that name those tools stay unchanged;
+they are a later batch. The uninstall command line path stays dynamic by
+design.
+
 ## 2026-11-05: Uninstall queue recovery
 
 The queue writes a per-item launch intent and installer evidence before starting

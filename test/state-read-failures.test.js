@@ -20,6 +20,8 @@ async function fixture(options={}){
     secretSet:async(value)=>{calls.push(['secret',value]);if(control.secretFailure)throw Error('Vault denied');},
     removePath:async(path)=>{calls.push(['remove',path]);files.delete(path);},
     exec:async(file,args)=>{calls.push(['exec',file,args]);return {ok:true,stdout:'',stderr:''};},
+    prepareRegistryWrite:async()=>({id:'state-plan',summary:'',prior:null}),
+    executeRegistryWrite:async()=>{calls.push(['exec','registry',[]]);return {ok:true,error:null};},
     takeSnapshot:async(...args)=>{calls.push(['snapshot',...args]);if(control.snapshotError)throw Error('Capture failed');return control.snapshotCancel?{cancelled:true}:{files:0,values:0};},
     exists:async()=>true,trash:async(path)=>{calls.push(['trash',path]);if(control.trashFailure)throw Error('Snapshot cleanup denied');},
     compareSnapshots:async()=>{calls.push(['compare']);return {};},

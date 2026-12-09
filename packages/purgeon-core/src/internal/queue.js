@@ -3,7 +3,8 @@
 // RunOnce entry that Windows removes after using it) to continue, then shows every leftover at once.
 import { sys } from './sys.js';
 import * as path from './winpath.js';
-import { runPS, reg, psq } from './shell.js';
+import { runPS, psq } from './shell.js';
+import * as registry from './registry.js';
 
 let file = '';
 let resumeAvailable = false;
@@ -250,10 +251,10 @@ export async function restartPending() {
 
 // Starts Purgeon once at the next sign-in to continue the queue.
 export async function arm() {
-  const r = await reg(['add', RUNONCE, '/v', VALUE, '/t', 'REG_SZ', '/d', `"${sys.info.exe}" --resume-queue`, '/f']);
+  const r = await registry.setValue(RUNONCE, VALUE, 'REG_SZ', `"${sys.info.exe}" --resume-queue`);
   if (!r.ok) throw new Error(r.stderr.trim());
 }
-export const disarm = () => reg(['delete', RUNONCE, '/v', VALUE, '/f']).catch(() => {});
+export const disarm = () => registry.deleteValue(RUNONCE, VALUE).catch(() => {});
 
 export async function restartNow() {
   await runPS(`shutdown.exe /r /t 15 /c ${psq('Purgeon: restarting to continue the uninstall queue. Save your work.')}`);

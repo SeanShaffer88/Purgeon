@@ -373,6 +373,90 @@ async fn execute_debloat_operation(plan_id: String) -> Result<debloat_native::Re
         .map_err(|e| e.to_string())?
 }
 
+fn registry_data_root(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    portable_dir()
+        .or_else(|| app.path().app_data_dir().ok())
+        .ok_or_else(|| "Application data folder is unavailable".to_string())
+}
+
+#[tauri::command]
+fn registry_query(
+    request: registry_native::QueryRequest,
+) -> Result<registry_native::QueryResult, String> {
+    registry_native::query(request)
+}
+#[tauri::command]
+fn prepare_registry_write(
+    request: registry_native::WriteRequest,
+) -> Result<registry_native::PlanView, String> {
+    registry_native::prepare_write(request)
+}
+#[tauri::command]
+async fn execute_registry_write(
+    plan_id: String,
+    recovery_token: Option<String>,
+) -> Result<registry_native::OpResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        registry_native::execute_write(&plan_id, recovery_token.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+fn prepare_registry_export(
+    app: tauri::AppHandle,
+    request: registry_native::FileRequest,
+) -> Result<registry_native::PlanView, String> {
+    let root = registry_data_root(&app)?;
+    registry_native::prepare_export(request, &root)
+}
+#[tauri::command]
+async fn execute_registry_export(plan_id: String) -> Result<registry_native::OpResult, String> {
+    tauri::async_runtime::spawn_blocking(move || registry_native::execute_export(&plan_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+fn prepare_registry_import(
+    app: tauri::AppHandle,
+    request: registry_native::FileRequest,
+) -> Result<registry_native::PlanView, String> {
+    let root = registry_data_root(&app)?;
+    registry_native::prepare_import(request, &root)
+}
+#[tauri::command]
+async fn execute_registry_import(
+    plan_id: String,
+    recovery_token: Option<String>,
+) -> Result<registry_native::OpResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        registry_native::execute_import(&plan_id, recovery_token.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+fn prepare_service_config(
+    request: registry_native::ServiceRequest,
+) -> Result<registry_native::PlanView, String> {
+    registry_native::prepare_service(request)
+}
+#[tauri::command]
+async fn execute_service_config(
+    plan_id: String,
+    recovery_token: Option<String>,
+) -> Result<registry_native::OpResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        registry_native::execute_service(&plan_id, recovery_token.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+fn admin_check() -> bool {
+    registry_native::admin_check()
+}
+
 #[tauri::command]
 async fn query_operation(
     request: native_operations::QueryRequest,
@@ -619,21 +703,19 @@ fn dispatch_exec(
 
 /// The generic `exec` command accepts only the executable basenames the
 /// JavaScript core actually names, derived from the `sys.exec` / `execFile`
-/// call sites in packages/purgeon-core/src/internal: net.exe (api.js),
-/// reg.exe (shell.js, backups.js), dism.exe (health.js, junk.js), sfc.exe
-/// (health.js), cleanmgr.exe (junk.js), powercfg (power.js), vssadmin.exe
-/// (restoremgr.js), winget (winget.js), and sc.exe via execFile (startup.js,
-/// backups.js). Callers pass bare names only — windows_tools::command
-/// resolves the known tools under the OS system directory — so any name
-/// carrying a path, and any other basename, is refused before spawn.
+/// call sites in packages/purgeon-core/src/internal: dism.exe (health.js,
+/// junk.js), sfc.exe (health.js), cleanmgr.exe (junk.js), powercfg
+/// (power.js), vssadmin.exe (restoremgr.js), and winget (winget.js).
+/// Registry, service and elevation calls no longer appear here: they run
+/// through the typed native operations in registry_native.rs. Callers pass
+/// bare names only — windows_tools::command resolves the known tools under
+/// the OS system directory — so any name carrying a path, and any other
+/// basename, is refused before spawn.
 const EXEC_ALLOWLIST: &[&str] = &[
     "cleanmgr.exe",
     "dism.exe",
-    "net.exe",
     "powercfg",
     "powercfg.exe",
-    "reg.exe",
-    "sc.exe",
     "sfc.exe",
     "vssadmin.exe",
     "winget",
@@ -654,10 +736,6 @@ mod exec_allowlist_tests {
     #[test]
     fn allows_only_the_basenames_the_core_names() {
         for name in [
-            "reg.exe",
-            "REG.EXE",
-            "sc.exe",
-            "net.exe",
             "dism.exe",
             "Dism.exe",
             "sfc.exe",
@@ -670,6 +748,10 @@ mod exec_allowlist_tests {
             assert!(exec_allowed(name), "{name} should be allowed");
         }
         for name in [
+            "reg.exe",
+            "REG.EXE",
+            "sc.exe",
+            "net.exe",
             "powershell.exe",
             "cmd.exe",
             "explorer.exe",
@@ -2727,6 +2809,16 @@ pub fn run() {
             prepare_debloat_operation,
             prepare_debloat_recovery,
             execute_debloat_operation,
+            registry_query,
+            prepare_registry_write,
+            execute_registry_write,
+            prepare_registry_export,
+            execute_registry_export,
+            prepare_registry_import,
+            execute_registry_import,
+            prepare_service_config,
+            execute_service_config,
+            admin_check,
             secret_get,
             secret_keys,
             secret_set,

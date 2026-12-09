@@ -5,9 +5,10 @@ import { firewallRemovalScript, firewallRestoreScript } from './backup-scripts.j
 import * as nativeTasks from './tasks.js';
 import { sys, env } from './sys.js';
 import * as path from './winpath.js';
-import { reg, runPS, runPSJson, psq } from './shell.js';
+import { runPS, runPSJson, psq } from './shell.js';
 import { isProtected, isProtectedKey } from './paths.js';
-import { regAddArgs } from './snapshots.js';
+import { regSetValueRequest } from './snapshots.js';
+import * as registry from './registry.js';
 import { isJunkPath, installedFamilies } from './junk.js';
 import { readState, guardReason } from './safety.js';
 import { readSettings, settingsFile } from './settings.js';
@@ -41,17 +42,18 @@ const recoveryRestoreToken = Symbol('internal interrupted rollback');
 function recoveryCommands(token) {
   return {
     runPS: (script, { input, timeout = 60000 } = {}) => sys.runPS(script, input, timeout, token),
-    reg: async (args) => {
-      // Query is observational; export writes only the requested backup file.
-      // Add/delete/import mutate registry state and require contained dispatch.
-      const mutation = ['add', 'delete', 'import'].includes(args[0]?.toLowerCase());
-      const r = await sys.exec('reg.exe', args, mutation ? token : undefined);
-      return { ok: r.ok, stdout: r.stdout, stderr: r.stderr || (r.ok ? '' : `reg.exe exited with code ${r.code}`) };
-    },
-    execFile: async (file, args) => {
-      const r = await sys.exec(file, args, token);
-      return { ok: r.ok, out: (r.stdout || '') + (r.ok ? '' : r.stderr || '') };
-    },
+    // Query is observational and export writes only the requested backup
+    // file; both run without the token, as the reg.exe calls did. The
+    // typed mutations carry the token so the native side admits them
+    // under the lease.
+    queryKey: (key) => registry.queryKey(key),
+    exportKey: (key, file) => registry.exportKey(key, file),
+    importKey: (key, file) => registry.importKey(key, file, { token }),
+    setValue: (key, name, valueType, data) => registry.setValue(key, name, valueType, data, { token }),
+    deleteValue: (key, name) => registry.deleteValue(key, name, { token }),
+    deleteKey: (key) => registry.deleteKey(key, { token }),
+    createKey: (key) => registry.createKey(key, { token }),
+    deleteService: (name) => registry.deleteService(name, { token }),
   };
 }
 let pendingRelease;
@@ -191,22 +193,18 @@ const slug = (s) => (s || 'items').replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g
 
 async function readValues(values) {
   if (!values.length) return [];
-  const input = JSON.stringify(values.map((v) => ({ path: v.path, name: v.name })));
-  return runPSJson(
-    `$in = [Console]::In.ReadToEnd() | ConvertFrom-Json
-     $out = foreach ($v in $in) {
-       $k = Get-Item -LiteralPath "Registry::$($v.path)" -ErrorAction SilentlyContinue
-       if (-not $k) { continue }
-       $data = $k.GetValue($v.name, $null, 'DoNotExpandEnvironmentNames')
-       if ($null -eq $data) { continue }
-       $kind = [string]$k.GetValueKind($v.name)
-       if ($data -is [byte[]]) { $data = ($data | ForEach-Object { $_.ToString('x2') }) -join '' }
-       elseif ($data -is [string[]]) { $data = $data -join '\\0' }
-       [pscustomobject]@{ path=$v.path; name=$v.name; valueKind=$kind; data=[string]$data }
-     }
-     @($out) | ConvertTo-Json -Compress`,
-    { input }
-  );
+  const byPath = new Map();
+  for (const v of values) {
+    if (!byPath.has(v.path)) byPath.set(v.path, []);
+    byPath.get(v.path).push(v.name);
+  }
+  const rows = [];
+  for (const [path, names] of byPath) {
+    const found = await registry.queryValues(path, names);
+    if (!found) continue;
+    for (const row of found) rows.push({ path, name: row.name, valueKind: row.valueKind, data: row.data });
+  }
+  return rows;
 }
 
 const REG_TYPE = { String: 'REG_SZ', ExpandString: 'REG_EXPAND_SZ', DWord: 'REG_DWORD', QWord: 'REG_QWORD', Binary: 'REG_BINARY', MultiString: 'REG_MULTI_SZ' };
@@ -340,10 +338,10 @@ async function planRemoval({ items, owners = [], state, includeImpact = false })
   for (const item of items.filter((i) => i.kind === 'key')) {
     if (isProtectedKey(item.path)) log(item, false, 'Protected Windows key, would be skipped');
     else if (blocked(item)) log(item, false, `${blocked(item)}, would be skipped`);
-    else log(item, true, (await reg(['query', item.path])).ok ? 'Would export and delete the key' : 'Already gone');
+    else log(item, true, (await registry.queryKey(item.path)).ok ? 'Would export and delete the key' : 'Already gone');
   }
-  for (const item of items.filter((i) => i.kind === 'createkey')) log(item, true, (await reg(['query', item.path])).ok ? 'Already exists' : 'Would recreate the key');
-  for (const item of items.filter((i) => i.kind === 'setvalue')) log(item, !!regAddArgs(item.path, item.name, item.valueType, item.data), regAddArgs(item.path, item.name, item.valueType, item.data) ? 'Would put back the earlier value' : 'This value type cannot be written back');
+  for (const item of items.filter((i) => i.kind === 'createkey')) log(item, true, (await registry.queryKey(item.path)).ok ? 'Already exists' : 'Would recreate the key');
+  for (const item of items.filter((i) => i.kind === 'setvalue')) { const request = regSetValueRequest(item.path, item.name, item.valueType, item.data); log(item, !!request, request ? 'Would put back the earlier value' : 'This value type cannot be written back'); }
   for (const item of items.filter((i) => i.kind === 'dir' || i.kind === 'file')) {
     if (isLegacyMsiDirectory(item)) log(item, false, legacyMsiDirectoryDetail);
     else if (isProtected(item.path)) log(item, false, 'Protected location, would be skipped');
@@ -362,7 +360,8 @@ async function planRemoval({ items, owners = [], state, includeImpact = false })
 // `owners`: uninstall keys of the programs being removed (see safety.js). `state` replaces the
 // live system state in tests.
 async function removeItemsLocked(leaseToken, { title, items, owners = [], state, trashItem = (p) => sys.trash(p), shouldStop }) {
-  const { reg, runPS, execFile } = recoveryCommands(leaseToken);
+  const cmd = recoveryCommands(leaseToken);
+  const runPS = cmd.runPS;
   const pending = await readPending();
   if (pending?.corrupt) throw new Error(pending.detail);
   if (pending) throw recoveryError('the interrupted removal requires review or resolution before another cleanup');
@@ -453,14 +452,14 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
       continue;
     }
     const file = path.join(dir, `service-${++s}.reg`);
-    const ex = await reg(['export', `HKLM\\SYSTEM\\CurrentControlSet\\Services\\${item.path}`, file, '/y']);
+    const ex = await cmd.exportKey(`HKLM\\SYSTEM\\CurrentControlSet\\Services\\${item.path}`, file);
     if (!ex.ok) {
       log(item, /unable to find/i.test(ex.stderr), /unable to find/i.test(ex.stderr) ? 'Already gone' : `Backup failed, not deleted: ${ex.stderr}`);
       continue;
     }
     await intent({ kind: 'service', path: item.path, file: path.basename(file) });
     await runPS(`Stop-Service -Name ${psq(item.path)} -Force -ErrorAction SilentlyContinue`).catch(() => { /* Best effort: the delete and its result check follow regardless. */ });
-    const r = await execFile('sc.exe', ['delete', item.path]);
+    const r = await cmd.deleteService(item.path);
     if (r.ok) await record({ kind: 'service', path: item.path, file: path.basename(file) });
     log(item, r.ok, r.ok ? 'Service deleted' : r.out);
   }
@@ -516,7 +515,7 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
     }
     if (isProtectedKey(item.path)) { log(item, false, 'Protected Windows value, skipped'); continue; }
     await intent({ kind: 'value', ...v });
-    const r = await reg(['delete', item.path, '/v', item.name, '/f']);
+    const r = await cmd.deleteValue(item.path, item.name);
     if (r.ok) await record({ kind: 'value', ...v });
     log(item, r.ok, r.ok ? 'Value deleted' : r.stderr);
   }
@@ -534,13 +533,13 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
       continue;
     }
     const file = path.join(dir, `key-${++n}.reg`);
-    const ex = await reg(['export', item.path, file, '/y']);
+    const ex = await cmd.exportKey(item.path, file);
     if (!ex.ok) {
       log(item, /unable to find/i.test(ex.stderr), /unable to find/i.test(ex.stderr) ? 'Already gone' : `Backup failed, not deleted: ${ex.stderr}`);
       continue;
     }
     await intent({ kind: 'key', path: item.path, file: path.basename(file) });
-    const r = await reg(['delete', item.path, '/f']);
+    const r = await cmd.deleteKey(item.path);
     if (r.ok) await record({ kind: 'key', path: item.path, file: path.basename(file) });
     // Keep the export even on an ambiguous failure for manual recovery.
     log(item, r.ok, r.ok ? 'Key deleted' : r.stderr);
@@ -549,13 +548,13 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
   // Recreated keys (from a snapshot cleanup): only created when missing, so undo removes only ours.
   for (const item of items.filter((i) => i.kind === 'createkey')) {
     if (stopNow()) break;
-    if ((await reg(['query', item.path])).ok) {
+    if ((await cmd.queryKey(item.path)).ok) {
       log(item, true, 'Already exists');
       continue;
     }
     if (isProtectedKey(item.path)) { log(item, false, 'Protected Windows key, skipped'); continue; }
     await intent({ kind: 'newkey', path: item.path });
-    const r = await reg(['add', item.path, '/f']);
+    const r = await cmd.createKey(item.path);
     if (r.ok) await record({ kind: 'newkey', path: item.path });
     log(item, r.ok, r.ok ? 'Key recreated' : r.stderr);
   }
@@ -565,15 +564,15 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
   const current = await readValues(toSet);
   for (const item of toSet) {
     if (stopNow()) break;
-    const args = regAddArgs(item.path, item.name, item.valueType, item.data);
-    if (!args) {
+    const request = regSetValueRequest(item.path, item.name, item.valueType, item.data);
+    if (!request) {
       log(item, false, 'This value type cannot be written back');
       continue;
     }
     const was = current.find((c) => c.path === item.path && c.name === item.name);
     if (isProtectedKey(item.path)) { log(item, false, 'Protected Windows value, skipped'); continue; }
     await intent(was ? { kind: 'value', ...was } : { kind: 'newvalue', path: item.path, name: item.name });
-    const r = await reg(args);
+    const r = await cmd.setValue(request.key, request.name, request.valueType, request.data);
     if (r.ok) await record(was ? { kind: 'value', ...was } : { kind: 'newvalue', path: item.path, name: item.name });
     log(item, r.ok, r.ok ? (was ? 'Earlier value put back' : 'Value recreated') : r.stderr);
   }
@@ -1107,7 +1106,8 @@ const restoreFromRecycleBin = async (original) => (await restoreManyFromRecycleB
 // Restores a backup. With `onlyIndexes` (an array of entry positions), only
 // those entries are restored — the Recovery Packages tool's selective restore.
 async function restoreLocked(leaseToken, id, onlyIndexes, shouldStop, internalToken, { includeReadback = false } = {}) {
-  const { reg, runPS } = recoveryCommands(leaseToken);
+  const cmd = recoveryCommands(leaseToken);
+  const runPS = cmd.runPS;
   const dir = backupDir(id);
   if (!(await sys.exists(path.join(dir, 'manifest.json')))) throw new Error('This backup no longer exists. It may have been removed by the backup limits in Tools › Backup Settings.');
   const { manifest } = await readRecoveryManifest({ id }, true);
@@ -1130,22 +1130,22 @@ async function restoreLocked(leaseToken, id, onlyIndexes, shouldStop, internalTo
       continue;
     }
     if (e.kind === 'key') {
-      const r = await reg(['import', path.join(dir, e.file)]);
+      const r = await cmd.importKey(e.path, path.join(dir, e.file));
       results.push({ ...e, ok: r.ok, detail: r.ok ? 'Key restored' : r.stderr });
     } else if (e.kind === 'newvalue') {
-      let r = await reg(['delete', e.path, ...(e.name ? ['/v', e.name] : ['/ve']), '/f']);
+      let r = await cmd.deleteValue(e.path, e.name);
       if (!r.ok && /unable to find/i.test(r.stderr)) r = { ok: true };
       results.push({ ...e, kind: 'value', ok: r.ok, detail: r.ok ? 'Recreated value removed again' : r.stderr });
     } else if (e.kind === 'newkey') {
       // Only keys Purgeon itself created are removed again, and never a protected one.
-      let r = isProtectedKey(e.path) ? { ok: false, stderr: 'Protected Windows key, left in place' } : await reg(['delete', e.path, '/f']);
+      let r = isProtectedKey(e.path) ? { ok: false, stderr: 'Protected Windows key, left in place' } : await cmd.deleteKey(e.path);
       if (!r.ok && /unable to find/i.test(r.stderr)) r = { ok: true };
       results.push({ ...e, kind: 'key', ok: r.ok, detail: r.ok ? 'Recreated key removed again' : r.stderr });
     } else if (e.kind === 'value') {
-      const r = await reg(['add', e.path, '/v', e.name, '/t', REG_TYPE[e.valueKind] || 'REG_SZ', '/d', e.data, '/f']);
+      const r = await cmd.setValue(e.path, e.name, REG_TYPE[e.valueKind] || 'REG_SZ', e.data);
       results.push({ ...e, ok: r.ok, detail: r.ok ? 'Value restored' : r.stderr });
     } else if (e.kind === 'service' && e.file) {
-      const r = await reg(['import', path.join(dir, e.file)]);
+      const r = await cmd.importKey(`HKLM\\SYSTEM\\CurrentControlSet\\Services\\${e.path}`, path.join(dir, e.file));
       results.push({ ...e, ok: r.ok, detail: r.ok ? 'Service restored; restart Windows to start it' : r.stderr });
     } else if (e.kind === 'task') {
       if (!/^[a-f0-9]{32}$/i.test(e.nativeTaskJournalId || '')) { results.push({ ...e, ok: false, detail: 'Legacy task XML requires manual review; it is not elevated recovery authority.' }); continue; }

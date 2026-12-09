@@ -12,6 +12,11 @@ import { assertAppAccess } from './ownership.js';
 // acquireRecoveryLease() -> opaque token; releaseRecoveryLease(token).
 // runPS(script, input, timeoutMs, recoveryToken) / exec(file, args, recoveryToken)
 // explicitly scope recovery subprocesses; omit the token for ordinary reads.
+// Registry, service and elevation work uses the typed operations
+// (registryQuery, prepareRegistryWrite/executeRegistryWrite,
+// prepareRegistryExport/executeRegistryExport, prepareRegistryImport/
+// executeRegistryImport, prepareServiceConfig/executeServiceConfig,
+// adminCheck); see registry.js for the shapes the core calls.
 // Native derives the configured data root. Busy rejects before admission; no expiry.
 export const sys = {};
 

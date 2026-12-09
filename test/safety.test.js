@@ -249,16 +249,16 @@ test('merge never offers protected keys or folders', () => {
   assert.deepEqual(out.map((i) => i.path), ['HKEY_CURRENT_USER\\Software\\OBS Studio']);
 });
 
-import { regAddArgs, revertible } from '../src/backend/snapshots.js';
+import { regSetValueRequest, revertible } from '../src/backend/snapshots.js';
 
-test('snapshot data converts to exact reg.exe arguments', () => {
-  assert.deepEqual(regAddArgs('HKCU\\Software\\Foo', 'Path', 1, 'C:\\\\Apps\\\\Foo'), ['add', 'HKCU\\Software\\Foo', '/v', 'Path', '/t', 'REG_SZ', '/d', 'C:\\Apps\\Foo', '/f']);
-  assert.deepEqual(regAddArgs('HKCU\\Software\\Foo', '', 1, 'x'), ['add', 'HKCU\\Software\\Foo', '/ve', '/t', 'REG_SZ', '/d', 'x', '/f'], 'default value');
-  assert.deepEqual(regAddArgs('K', 'N', 4, '42').slice(4), ['/t', 'REG_DWORD', '/d', '42', '/f']);
-  assert.deepEqual(regAddArgs('K', 'N', 7, 'a\\0b').slice(4), ['/t', 'REG_MULTI_SZ', '/d', 'a\\0b', '/f'], 'multi-string keeps the \\0 separator');
-  assert.deepEqual(regAddArgs('K', 'N', 3, '00ff10').slice(4), ['/t', 'REG_BINARY', '/d', '00ff10', '/f']);
-  assert.equal(regAddArgs('K', 'N', 3, '#0123456789abcdef'), null, 'hashed (too large) data is never written');
-  assert.equal(regAddArgs('K', 'N', 9, 'ab'), null, 'unusual value types are never written');
+test('snapshot data converts to an exact typed write request', () => {
+  assert.deepEqual(regSetValueRequest('HKCU\\Software\\Foo', 'Path', 1, 'C:\\\\Apps\\\\Foo'), { key: 'HKCU\\Software\\Foo', name: 'Path', valueType: 'REG_SZ', data: 'C:\\Apps\\Foo' });
+  assert.deepEqual(regSetValueRequest('HKCU\\Software\\Foo', '', 1, 'x'), { key: 'HKCU\\Software\\Foo', name: null, valueType: 'REG_SZ', data: 'x' }, 'default value');
+  assert.deepEqual(regSetValueRequest('K', 'N', 4, '42'), { key: 'K', name: 'N', valueType: 'REG_DWORD', data: '42' });
+  assert.deepEqual(regSetValueRequest('K', 'N', 7, 'a\\0b'), { key: 'K', name: 'N', valueType: 'REG_MULTI_SZ', data: 'a\\0b' }, 'multi-string keeps the \\0 separator');
+  assert.deepEqual(regSetValueRequest('K', 'N', 3, '00ff10'), { key: 'K', name: 'N', valueType: 'REG_BINARY', data: '00ff10' });
+  assert.equal(regSetValueRequest('K', 'N', 3, '#0123456789abcdef'), null, 'hashed (too large) data is never written');
+  assert.equal(regSetValueRequest('K', 'N', 9, 'ab'), null, 'unusual value types are never written');
   assert.ok(revertible(11, '18446744073709551615'));
   assert.ok(!revertible(1, null));
 });
@@ -523,7 +523,7 @@ let regq;
 function mockRegistry(t) {
   const fixture = registryFixture();
   regq = fixture.query;
-  setSys({ ...nodeSys, exec: fixture.exec });
+  setSys({ ...nodeSys, exec: fixture.exec, ...fixture.sys });
   t.after(() => setSys(nodeSys));
   return fixture;
 }

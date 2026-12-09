@@ -15,6 +15,7 @@ const manifest = () => ({ id, title: 'Fixture', created, complete: false, entrie
 async function fixture({ p = pending(), m = manifest(), readError = '', failRestore = false, failClear = false, failWrite, committed = false } = {}) {
   const files = new Map([[pendingPath, typeof p === 'string' ? p : JSON.stringify(p)], [manifestPath, typeof m === 'string' ? m : JSON.stringify(m)]]);
   const calls = [];
+  const plans = {};
   let writes = 0;
   const lease = recoveryLeaseFixture();
   setSys({
@@ -29,6 +30,12 @@ async function fixture({ p = pending(), m = manifest(), readError = '', failRest
     sha256Files: async (paths) => paths.map(() => 'a'.repeat(64)),
     secretGet: async () => '', secretKeys: async () => [],
     exec: async (file, args, token) => { lease.assertRecoveryToken(token); calls.push(['exec', file, args]); return { ok: !failRestore, stderr: failRestore ? 'Denied' : '' }; },
+    // Typed registry restores dispatch at execute time, as the reg.exe
+    // call did; the calls log keeps one 'exec' entry per dispatch.
+    prepareRegistryImport: async (request) => { plans.import = request; return { id: 'import-plan', summary: '', prior: null }; },
+    executeRegistryImport: async (_planId, token) => { lease.assertRecoveryToken(token); calls.push(['exec', 'reg.exe', ['import', plans.import?.file]]); return { ok: !failRestore, error: failRestore ? 'Denied' : null }; },
+    prepareRegistryWrite: async (request) => { plans.write = request; return { id: 'write-plan', summary: '', prior: null }; },
+    executeRegistryWrite: async (_planId, token) => { lease.assertRecoveryToken(token); calls.push(['exec', 'reg.exe', ['write', plans.write?.action]]); return { ok: !failRestore, error: failRestore ? 'Denied' : null }; },
     runPS: async () => { throw new Error('Unexpected PowerShell'); },
   });
   await backups.setRoot(root);

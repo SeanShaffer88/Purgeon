@@ -3,7 +3,8 @@
 // keys named SweepUninstall* (the name before the rename, kept so entries made by older versions
 // are still recognised), and turning them off deletes exactly those keys again.
 import { sys } from './sys.js';
-import { reg, runPS, psq } from './shell.js';
+import { runPS, psq } from './shell.js';
+import * as registry from './registry.js';
 
 const CLASSES = 'HKCU\\Software\\Classes';
 const ENTRIES = [
@@ -14,17 +15,17 @@ const ENTRIES = [
 ];
 
 export async function enabled() {
-  return (await reg(['query', ENTRIES[0].key])).ok;
+  return (await registry.queryKey(ENTRIES[0].key)).ok;
 }
 
 export async function enable() {
   for (const e of ENTRIES) {
-    for (const args of [
-      ['add', e.key, '/v', 'MUIVerb', '/t', 'REG_SZ', '/d', e.label, '/f'],
-      ['add', e.key, '/v', 'Icon', '/t', 'REG_SZ', '/d', `"${sys.info.exe}",0`, '/f'],
-      ['add', `${e.key}\\command`, '/ve', '/t', 'REG_SZ', '/d', `"${sys.info.exe}" ${e.arg} "%1"`, '/f'],
+    for (const [key, name, data] of [
+      [e.key, 'MUIVerb', e.label],
+      [e.key, 'Icon', `"${sys.info.exe}",0`],
+      [`${e.key}\\command`, null, `"${sys.info.exe}" ${e.arg} "%1"`],
     ]) {
-      const r = await reg(args);
+      const r = await registry.setValue(key, name, 'REG_SZ', data);
       if (!r.ok) throw new Error(r.stderr.trim());
     }
   }
@@ -33,7 +34,7 @@ export async function enable() {
 
 export async function disable() {
   for (const e of ENTRIES) {
-    const r = await reg(['delete', e.key, '/f']);
+    const r = await registry.deleteKey(e.key);
     if (!r.ok && !/unable to find/i.test(r.stderr)) throw new Error(r.stderr.trim());
   }
   return false;

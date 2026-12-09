@@ -5,7 +5,8 @@ import * as path from './winpath.js';
 // - Run keys and Startup folders use Windows' own StartupApproved switches (as Task Manager does)
 // - Scheduled tasks use the native caller-owned task boundary
 // - Services that start automatically are set to Manual; their original start mode is remembered
-import { runPS, runPSJson, reg, psq, execFile } from './shell.js';
+import { runPS, runPSJson, psq } from './shell.js';
+import * as registry from './registry.js';
 import * as scheduledTasks from './tasks.js';
 
 const APPROVED = 'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved';
@@ -176,7 +177,7 @@ async function setEnabled(entry, enable) {
   const denied = (msg) => (/access is denied|0x80070005|PermissionDenied/i.test(msg || '') ? `"${entry.name}" needs administrator rights. Use File › Restart as Administrator.` : msg);
   if (entry.type === 'run' || entry.type === 'folder') {
     const src = [...RUN_KEYS, ...STARTUP_FOLDERS].find((s) => s.id === entry.source);
-    const r = await reg(['add', src.approved, '/v', entry.name, '/t', 'REG_BINARY', '/d', enable ? hexEnabled : hexDisabled, '/f']);
+    const r = await registry.setValue(src.approved, entry.name, 'REG_BINARY', enable ? hexEnabled : hexDisabled);
     if (!r.ok) throw new Error(denied(r.stderr.trim()));
     return;
   }
@@ -195,7 +196,7 @@ async function setEnabled(entry, enable) {
       state.services[entry.serviceName] = delayed ? 'Automatic (delayed)' : 'Automatic';
       mode = 'demand';
     }
-    const r = await execFile('sc.exe', ['config', entry.serviceName, 'start=', mode]);
+    const r = await registry.setServiceStartMode(entry.serviceName, mode);
     if (!r.ok) throw new Error(denied(r.out.trim()));
     if (enable) delete state.services[entry.serviceName];
     await writeState(state);

@@ -2,7 +2,8 @@ import { claim } from './ownership.js';
 // Canonical channel dispatcher used by the application and guarded feature facades.
 import { sys } from './sys.js';
 import * as path from './winpath.js';
-import { runCommandLine, reg, runPS, psq } from './shell.js';
+import { runCommandLine, runPS, psq } from './shell.js';
+import * as registry from './registry.js';
 import * as programs from './programs.js';
 import * as leftovers from './leftovers.js';
 import * as backups from './backups.js';
@@ -88,7 +89,7 @@ import * as profiler from './profiler.js';
 import { collectSysInfo } from './sysinfo.js';
 import { canRememberConfirmation } from './confirmation-policy.js';
 
-const isAdmin = async () => (await sys.exec('net.exe', ['session'])).ok;
+const isAdmin = () => registry.adminCheck();
 
 // Explorer opens folders, documents, programs and web links with the user's defaults.
 const open = (target) => sys.launch('explorer.exe', [target]);
@@ -183,12 +184,12 @@ const handlers = {
     // Many uninstallers relaunch themselves from %TEMP% and exit at once; wait for the
     // registry entry to disappear for a while before scanning.
     for (let i = 0; i < 120; i++) {
-      const q = await reg(['query', program.key]);
+      const q = await registry.queryKey(program.key);
       if (!q.ok) break;
       await new Promise((r) => setTimeout(r, 1000));
       if (i > 3 && !(await uninstallerStillRunning())) break;
     }
-    if (!(await reg(['query', program.key])).ok) await (await lazyArchive.get()).add(program, 'uninstalled').catch(() => { /* Best effort: bookkeeping; the uninstall result already stands. */ });
+    if (!(await registry.queryKey(program.key)).ok) await (await lazyArchive.get()).add(program, 'uninstalled').catch(() => { /* Best effort: bookkeeping; the uninstall result already stands. */ });
     return { ...result, restorePoint: rp };
   },
   'program:scan': (program) => leftovers.scan(program),
@@ -216,7 +217,7 @@ const handlers = {
   'program:openFolder': async (location) => (location && (await sys.exists(location)) ? (await open(location), '') : 'Folder not found'),
   'program:openRegistry': async (key) => {
     const full = key.replace(/^HKLM\\/i, 'HKEY_LOCAL_MACHINE\\').replace(/^HKCU\\/i, 'HKEY_CURRENT_USER\\');
-    await reg(['add', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Applets\\Regedit', '/v', 'LastKey', '/t', 'REG_SZ', '/d', `Computer\\${full}`, '/f']);
+    await registry.setValue('HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Applets\\Regedit', 'LastKey', 'REG_SZ', `Computer\\${full}`);
     await sys.launch('regedit.exe', ['/m']);
   },
   'program:search': (name) => open(`https://www.google.com/search?q=${encodeURIComponent(name)}`),

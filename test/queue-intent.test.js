@@ -20,7 +20,10 @@ async function fixture(initial = null, launch = []) {
       if (control.failWrite === 'after') throw Error('inert save response lost');
     },
     removePath: async () => { calls.push('remove'); record = null; },
-    exec: async (_tool, args) => { calls.push(args); return { ok: !control.armFail, stdout: '', stderr: 'inert arm refused' }; },
+    // One entry per executed write: an arm or disarm dispatches exactly
+    // once at execute time, as the reg.exe call did before.
+    prepareRegistryWrite: async () => ({ id: 'queue-plan', summary: '', prior: null }),
+    executeRegistryWrite: async () => { calls.push('registry-write'); return { ok: !control.armFail, error: control.armFail ? 'inert arm refused' : null }; },
     runPS: async (script) => { calls.push(script); return control.restartPending ? 'True' : 'False'; },
   });
   await queue.setRoot('C:\\QueueIntentFixture\\state');
