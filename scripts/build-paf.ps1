@@ -89,7 +89,7 @@
 # read back.
 #
 # Example (release pipeline, from scripts/package-windows.ps1):
-#   scripts/build-paf.ps1 -PayloadDir stage -Version 1.6.5 `
+#   scripts/build-paf.ps1 -PayloadDir stage -Version 1.6.6 `
 #     -OutputDir release
 
 [CmdletBinding()]

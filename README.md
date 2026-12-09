@@ -530,7 +530,7 @@ original files. Purgeon is 64-bit only: it needs 64-bit Windows 10 or 11.
   users, with a Start Menu shortcut. Its last page offers to start Purgeon with
   Windows (unticked). Silent installation uses `/S`; an optional
   `/D=C:\Your Folder` must be last and unquoted.
-- **`PurgeonPortable_1.6.5.paf.exe`** is the portable package
+- **`PurgeonPortable_1.6.6.paf.exe`** is the portable package
   (PortableApps.com format). Run it and it places Purgeon in a folder you
   choose; start it with `PurgeonPortable.exe` there. Settings, backups and
   WebView2 data live in the package's `Data` folder, travel with the folder,
