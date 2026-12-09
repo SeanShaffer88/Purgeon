@@ -6,6 +6,8 @@ import * as history from '../src/backend/history.js';
 import { recoveryLeaseFixture } from './recovery-lease-fixture.js';
 
 let sequence = 0;
+const checkpointPlans = new Map();
+let checkpointSeq = 0;
 const noState = { programs: [], shared: [] };
 const item = (name, kind = 'file') => ({ kind, path: `C:\\CheckpointTemp\\${name}` });
 async function fixture({ failAt, persistent = false, committed = false, pendingFailure = false, pendingReadDenied = false, firewall = 'GONE' } = {}) {
@@ -35,6 +37,13 @@ async function fixture({ failAt, persistent = false, committed = false, pendingF
     exists: async () => true, readDir: async () => [], sha256Files: async () => [],
     runPS: async (script) => { calls.push(['ps', script]); return firewall; },
     exec: async (path, args) => { calls.push(['exec', path, args]); return { ok: true, stdout: '', stderr: '' }; },
+    // Typed registry operations dispatch at execute time; the calls log
+    // keeps one 'exec' entry per dispatch in the old reg.exe verb shape.
+    prepareRegistryWrite: async (request) => { checkpointPlans.set(`w${++checkpointSeq}`, request); return { id: `w${checkpointSeq}`, summary: '', prior: null }; },
+    executeRegistryWrite: async (planId) => { const request = checkpointPlans.get(planId); calls.push(['exec', 'reg.exe', [request?.action === 'setValue' || request?.action === 'createKey' ? 'add' : 'delete', request?.key]]); return { ok: true, error: null }; },
+    prepareRegistryExport: async (request) => { checkpointPlans.set(`e${++checkpointSeq}`, request); return { id: `e${checkpointSeq}`, summary: '', prior: null }; },
+    executeRegistryExport: async (planId) => { const request = checkpointPlans.get(planId); calls.push(['exec', 'reg.exe', ['export', request?.key]]); return { ok: true, error: null }; },
+    registryQuery: async () => ({ exists: true, values: [] }),
     prepareTask: async () => { calls.push(['prepareTask']); return { id: 'b'.repeat(32), summary: 'Fixture', requiresElevation: false }; },
     executeTask: async () => { calls.push(['executeTask']); return { ok: true, journalId: 'b'.repeat(32), changed: true, settled: true, recoverable: true }; },
   });

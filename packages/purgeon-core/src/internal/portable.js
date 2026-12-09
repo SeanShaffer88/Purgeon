@@ -3,7 +3,8 @@
 // an icon, a group, leftover scans and a clean removal like any installed program.
 import { sys, env, homeDir } from './sys.js';
 import * as path from './winpath.js';
-import { reg, runPSJson } from './shell.js';
+import { runPSJson } from './shell.js';
+import * as registry from './registry.js';
 import { listDesktop } from './programs.js';
 import { isProtected } from './paths.js';
 import * as winget from './winget.js';
@@ -76,7 +77,7 @@ export async function register(app) {
   if (!/^[a-z]:\\./i.test(app.folder) || isProtected(app.folder)) throw new Error('This folder cannot be registered.');
   const key = `${UNINSTALL}\\${PREFIX}${app.folder.replace(/[^a-z0-9]+/gi, '_').slice(-60)}`;
   const set = async (name, type, data) => {
-    const r = await reg(['add', key, '/v', name, '/t', type, '/d', String(data), '/f']);
+    const r = await registry.setValue(key, name, type, String(data));
     if (!r.ok) throw new Error(r.stderr.trim());
   };
   const size = await sys.folderSize(app.folder, 300000, 4000).catch(() => ({ bytes: 0 }));
@@ -97,7 +98,7 @@ export async function register(app) {
 // Removes only entries Purgeon itself made.
 export async function unregister(key) {
   if (!new RegExp(`\\\\Uninstall\\\\${PREFIX}[^\\\\]+$`, 'i').test(key)) throw new Error('Not a portable-app entry made by Purgeon.');
-  const r = await reg(['delete', key.replace(/^HKEY_CURRENT_USER/, 'HKCU'), '/f']);
+  const r = await registry.deleteKey(key.replace(/^HKEY_CURRENT_USER/, 'HKCU'));
   if (!r.ok && !/unable to find/i.test(r.stderr)) throw new Error(r.stderr.trim());
 }
 

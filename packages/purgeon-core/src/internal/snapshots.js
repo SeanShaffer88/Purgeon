@@ -128,12 +128,13 @@ function unescape(text, keepNul) {
   return String(text).replace(/\\(.)/g, (_, c) => (c === 't' ? '\t' : c === 'n' ? '\n' : c === 'r' ? '\r' : c === '0' ? (keepNul ? '\\0' : '') : c));
 }
 
-// reg.exe arguments that write a value from snapshot data.
-export function regAddArgs(key, name, valueType, data) {
+// The typed write request that writes a value back from snapshot data, or
+// null when the stored data cannot be written back.
+export function regSetValueRequest(key, name, valueType, data) {
   const type = REG_TYPES[valueType];
   if (!type || !revertible(valueType, data)) return null;
   const d = valueType === 1 || valueType === 2 ? unescape(data, false) : valueType === 7 ? unescape(data, true) : String(data);
-  return ['add', key, ...(name ? ['/v', name] : ['/ve']), '/t', type, '/d', d, '/f'];
+  return { key, name: name || null, valueType: type, data: d };
 }
 
 // Turns selected differences into reversible cleanup items for backups.removeItems.

@@ -1,4 +1,4 @@
-// PowerShell, reg.exe and uninstall command lines, through the system layer.
+// PowerShell and uninstall command lines, through the system layer.
 import { sys } from './sys.js';
 
 export async function runPS(script, { input, timeout = 60000 } = {}) {
@@ -14,11 +14,6 @@ export async function runPSJson(script, opts) {
   if (!out) return [];
   const parsed = JSON.parse(out);
   return Array.isArray(parsed) ? parsed : [parsed];
-}
-
-export async function reg(args) {
-  const r = await sys.exec('reg.exe', args);
-  return { ok: r.ok, stdout: r.stdout, stderr: r.stderr || (r.ok ? '' : `reg.exe exited with code ${r.code}`) };
 }
 
 // Runs a program directly; resolves to { ok, out } with stdout or the error text.

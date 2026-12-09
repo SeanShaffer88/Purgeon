@@ -13,7 +13,7 @@ const originalReceipt = (path = first) => ({ version: 1, target: path, sid: 'S-1
 const journal = (extra = {}) => addPlan({ id, complete: true, pending: [], dirs: [], files: [first, second], keys: [], values: [], replaced: [], ...extra }, text);
 const equal = (a,b) => JSON.stringify(a) === JSON.stringify(b);
 async function fixture(saved = journal(), options = {}) {
-  let disk = JSON.stringify(saved), leased = false, writes = 0;
+  let disk = JSON.stringify(saved), leased = false, writes = 0, resumePlan = null;
   const pins = new Map();
   const calls = [], current = new Map(saved.undoPlan?.items.map((i) => [identityKey(i), structuredClone(i.expected)]) || []), staged = new Map();
   const exports = new Map((saved.keys || []).filter(k => k.before).map(k => [`${root}\\${id}\\${k.before}`, text(k.path)]));
@@ -50,6 +50,15 @@ async function fixture(saved = journal(), options = {}) {
       if (options.regPartial?.(args)) { current.set(identityKey(item), state(item.kind,99)); return { ok: false, stderr: 'partial import' }; }
       if (options.regAfter?.(args)) throw Error('registry response lost');
       return { ok: true, stdout: '', stderr: '' };
+    },
+    // Typed writes run through the same simulated effects as the reg.exe
+    // calls they replace, translated back to the argument form.
+    prepareRegistryWrite: async (request) => { resumePlan = request; return { id: 'resume-plan', summary: '', prior: null }; },
+    executeRegistryWrite: async () => {
+      const r = resumePlan;
+      const args = r.action === 'deleteKey' ? ['delete', r.key, '/f'] : r.action === 'deleteValue' ? ['delete', r.key, ...(r.name ? ['/v', r.name] : ['/ve']), '/f'] : ['add', r.key, ...(r.name ? ['/v', r.name] : ['/ve']), '/t', r.valueType, '/d', r.data, '/f'];
+      const result = await sys.exec('reg.exe', args);
+      return { ok: result.ok, error: result.ok ? null : result.stderr || 'Registry operation failed' };
     },
     trash: async () => { throw Error('Blind path deletion forbidden'); }, removePath: async () => { throw Error('Recovery data must remain'); },
   };

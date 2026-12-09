@@ -4,7 +4,8 @@
 // (through backups.removeItems), so a cleanup can be undone. The registry is never touched.
 import { sys, env } from './sys.js';
 import * as path from './winpath.js';
-import { runPS, runPSJson, reg } from './shell.js';
+import { runPS, runPSJson } from './shell.js';
+import * as registry from './registry.js';
 
 const DAY = 24 * 3600 * 1000;
 
@@ -125,14 +126,14 @@ const freeBytes = async () => Number((await runPS(`(Get-PSDrive -Name ${drive().
 // that set, then removes the flag again so no setting is left behind.
 async function diskCleanup(handler) {
   const key = `HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VolumeCaches\\${handler}`;
-  if (!(await reg(['query', key])).ok) return { ok: false, detail: 'This Disk Cleanup option is not available on this PC' };
-  const set = await reg(['add', key, '/v', 'StateFlags0177', '/t', 'REG_DWORD', '/d', '2', '/f']);
+  if (!(await registry.queryKey(key)).ok) return { ok: false, detail: 'This Disk Cleanup option is not available on this PC' };
+  const set = await registry.setValue(key, 'StateFlags0177', 'REG_DWORD', '2');
   if (!set.ok) return { ok: false, detail: set.stderr.trim() || 'Needs administrator rights' };
   try {
     const r = await sys.exec('cleanmgr.exe', ['/sagerun:177']);
     return { ok: r.ok, detail: r.ok ? 'Done by Windows Disk Cleanup' : `Disk Cleanup exited with code ${r.code}` };
   } finally {
-    await reg(['delete', key, '/v', 'StateFlags0177', '/f']);
+    await registry.deleteValue(key, 'StateFlags0177');
   }
 }
 

@@ -247,3 +247,2071 @@ pub fn write(key: &RegKey, name: &str, raw: Option<&RawValue>) -> Result<(), Str
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Typed registry, service and elevation operations for the core (Batch 1 of
+// the typed-operations migration, audit item A7). These replace the core's
+// reg.exe, sc.exe and net.exe call sites. Requests are closed and typed, key
+// paths are validated natively, and mutations run through single-use
+// prepare/execute plans whose captured state is rechecked at execution, in
+// the Debloat pattern. Operations run with the app's own token, exactly as
+// the tools they replace did: nothing self-elevates, and failures surface
+// the operating system's error text.
+use crate::broker;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const MAX_QUERY_VALUE_BYTES: usize = 1024 * 1024;
+const MAX_TREE_KEYS: usize = 8192;
+const MAX_TREE_VALUES: usize = 65536;
+const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IMPORT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IMPORT_SECTIONS: usize = 8192;
+const NOT_FOUND_TEXT: &str =
+    "ERROR: The system was unable to find the specified registry key or value.";
+const DELETE_ACCESS: u32 = 0x0001_0000;
+
+fn typed_hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Splits a core key path into (short hive, rest). Only the two hives the
+/// core's registry call sites use are accepted, in short or long form.
+fn split_key(path: &str) -> Result<(String, String), String> {
+    let trimmed = path.trim_end_matches('\\');
+    let (hive_raw, rest) = trimmed
+        .split_once('\\')
+        .ok_or_else(|| "Invalid registry key path".to_string())?;
+    let hive = match hive_raw.to_ascii_uppercase().as_str() {
+        "HKLM" | "HKEY_LOCAL_MACHINE" => "HKLM",
+        "HKCU" | "HKEY_CURRENT_USER" => "HKCU",
+        _ => return Err(format!("Unsupported registry hive: {hive_raw}")),
+    };
+    if rest.is_empty()
+        || rest.split('\\').any(|part| {
+            part.is_empty() || part == "." || part == ".." || part.contains(['\0', '/'])
+        })
+    {
+        return Err("Invalid registry key path".into());
+    }
+    Ok((hive.to_string(), rest.to_string()))
+}
+
+fn short_key(path: &str) -> Result<String, String> {
+    let (hive, rest) = split_key(path)?;
+    Ok(format!("{hive}\\{rest}"))
+}
+
+/// The hive root handle for a short hive name, opened with the given extra
+/// access on top of KEY_READ. HKCU resolves through HKEY_USERS\<sid>, the
+/// same route compiled operations take, with link refusal.
+fn hive_root(hive: &str, caller_sid: &str, access: u32) -> Result<RegKey, String> {
+    match hive {
+        "HKLM" => Ok(RegKey::predef(HKEY_LOCAL_MACHINE)),
+        "HKCU" => {
+            if !caller_sid.starts_with("S-")
+                || !caller_sid[2..]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'-')
+            {
+                return Err("Invalid caller SID".into());
+            }
+            let user = RegKey::predef(HKEY_USERS)
+                .open_subkey_with_options_flags(
+                    caller_sid,
+                    REG_OPTION_OPEN_LINK,
+                    KEY_READ | KEY_WOW64_64KEY | access,
+                )
+                .map_err(|e| e.to_string())?;
+            no_link(&user)?;
+            Ok(user)
+        }
+        _ => Err("Unsupported registry hive".into()),
+    }
+}
+
+/// Reads one raw value with the query cap (the compiled-operation reader in
+/// this module caps at 32 KiB; inventory values can be larger).
+fn read_raw(key: &RegKey, name: &str) -> Result<Option<RawValue>, String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegQueryValueExW(
+            key: *mut c_void,
+            name: *const u16,
+            reserved: *mut u32,
+            kind: *mut u32,
+            data: *mut u8,
+            size: *mut u32,
+        ) -> i32;
+    }
+    let name = wide(name);
+    let mut kind = 0;
+    let mut size = 0;
+    let code = unsafe {
+        RegQueryValueExW(
+            key.raw_handle(),
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if code == 2 {
+        return Ok(None);
+    }
+    if code != 0 {
+        return Err(std::io::Error::from_raw_os_error(code).to_string());
+    }
+    if size as usize > MAX_QUERY_VALUE_BYTES {
+        return Err("Registry value is too large to read".into());
+    }
+    let mut bytes = vec![0; size as usize];
+    let code = unsafe {
+        RegQueryValueExW(
+            key.raw_handle(),
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            bytes.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    if code != 0 || size as usize > bytes.len() {
+        return Err("Registry value changed while being read; try again".into());
+    }
+    bytes.truncate(size as usize);
+    Ok(Some(RawValue { kind, bytes }))
+}
+
+fn enum_subkey_names(key: &RegKey) -> Result<Vec<String>, String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegEnumKeyExW(
+            key: *mut c_void,
+            index: u32,
+            name: *mut u16,
+            name_len: *mut u32,
+            reserved: *mut u32,
+            class: *mut u16,
+            class_len: *mut u32,
+            written: *mut u64,
+        ) -> i32;
+    }
+    let mut names = Vec::new();
+    for index in 0..MAX_TREE_KEYS as u32 {
+        let mut buffer = vec![0u16; 1024];
+        let mut len = buffer.len() as u32;
+        let code = unsafe {
+            RegEnumKeyExW(
+                key.raw_handle(),
+                index,
+                buffer.as_mut_ptr(),
+                &mut len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if code == 259 {
+            break;
+        }
+        if code != 0 {
+            return Err(std::io::Error::from_raw_os_error(code).to_string());
+        }
+        buffer.truncate(len as usize);
+        names.push(String::from_utf16_lossy(&buffer));
+        if names.len() >= MAX_TREE_KEYS {
+            return Err("Registry key tree is too large".into());
+        }
+    }
+    Ok(names)
+}
+
+fn enum_raw_values(key: &RegKey) -> Result<Vec<(String, RawValue)>, String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegEnumValueW(
+            key: *mut c_void,
+            index: u32,
+            name: *mut u16,
+            name_len: *mut u32,
+            reserved: *mut u32,
+            kind: *mut u32,
+            data: *mut u8,
+            size: *mut u32,
+        ) -> i32;
+    }
+    let mut values = Vec::new();
+    for index in 0..MAX_TREE_VALUES as u32 {
+        let mut name_buffer = vec![0u16; 32768];
+        let mut name_len = name_buffer.len() as u32;
+        let mut kind = 0;
+        let mut size = 0;
+        let code = unsafe {
+            RegEnumValueW(
+                key.raw_handle(),
+                index,
+                name_buffer.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if code == 259 {
+            break;
+        }
+        if code != 0 {
+            return Err(std::io::Error::from_raw_os_error(code).to_string());
+        }
+        if size as usize > MAX_QUERY_VALUE_BYTES {
+            return Err("Registry value is too large to read".into());
+        }
+        let mut bytes = vec![0; size as usize];
+        let mut data_len = size;
+        let mut kind_again = 0;
+        let code = unsafe {
+            RegEnumValueW(
+                key.raw_handle(),
+                index,
+                name_buffer.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                &mut kind_again,
+                bytes.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+        if code == 259 {
+            break;
+        }
+        if code != 0 {
+            return Err(std::io::Error::from_raw_os_error(code).to_string());
+        }
+        bytes.truncate(data_len as usize);
+        name_buffer.truncate(name_len as usize);
+        values.push((
+            String::from_utf16_lossy(&name_buffer),
+            RawValue {
+                kind: kind_again,
+                bytes,
+            },
+        ));
+        if values.len() >= MAX_TREE_VALUES {
+            return Err("Registry key holds too many values".into());
+        }
+    }
+    Ok(values)
+}
+
+fn decode_utf16z(bytes: &[u8]) -> String {
+    let words: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16_lossy(&words)
+        .trim_end_matches('\0')
+        .to_string()
+}
+
+fn utf16z(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The .NET kind names and text forms the core records today (the forms its
+/// PowerShell reader produced): DWORD/QWORD as signed decimal, binary as
+/// lowercase hex, multi-string joined with the two characters \0.
+fn render_value(raw: &RawValue) -> (String, String) {
+    let kind = match raw.kind {
+        0 => "None",
+        1 => "String",
+        2 => "ExpandString",
+        3 => "Binary",
+        4 => "DWord",
+        7 => "MultiString",
+        11 => "QWord",
+        _ => "Unknown",
+    };
+    let data = match raw.kind {
+        1 | 2 => decode_utf16z(&raw.bytes),
+        4 if raw.bytes.len() == 4 => {
+            i32::from_le_bytes(raw.bytes.as_slice().try_into().expect("length checked")).to_string()
+        }
+        11 if raw.bytes.len() == 8 => {
+            i64::from_le_bytes(raw.bytes.as_slice().try_into().expect("length checked")).to_string()
+        }
+        7 => {
+            // A multi-string is a sequence of NUL-terminated strings closed
+            // by an empty one: drop only the trailing empties (the closure),
+            // never an empty element in the middle.
+            let text = String::from_utf16_lossy(
+                &raw.bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .collect::<Vec<_>>(),
+            );
+            let mut parts: Vec<&str> = text.split('\0').collect();
+            while parts.last().is_some_and(|part| part.is_empty()) {
+                parts.pop();
+            }
+            parts.join("\\0")
+        }
+        _ => hex_bytes(&raw.bytes),
+    };
+    (kind.to_string(), data)
+}
+
+fn parse_hex_text(text: &str) -> Result<Vec<u8>, String> {
+    let text = text.trim();
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid binary registry data".into());
+    }
+    let bytes: Result<Vec<u8>, String> = (0..text.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&text[i..i + 2], 16)
+                .map_err(|_| "Invalid binary registry data".into())
+        })
+        .collect();
+    let bytes = bytes?;
+    if bytes.len() > MAX_QUERY_VALUE_BYTES {
+        return Err("Registry value is too large to write".into());
+    }
+    Ok(bytes)
+}
+
+fn parse_dword_text(text: &str) -> Result<u32, String> {
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16).map_err(|_| "Invalid DWORD registry data".into());
+    }
+    let value: i128 = text
+        .parse()
+        .map_err(|_| "Invalid DWORD registry data".to_string())?;
+    if !(-(1i128 << 31)..=(u32::MAX as i128)).contains(&value) {
+        return Err("DWORD registry data is out of range".into());
+    }
+    Ok(value as u32)
+}
+
+fn parse_qword_text(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).map_err(|_| "Invalid QWORD registry data".into());
+    }
+    let value: i128 = text
+        .parse()
+        .map_err(|_| "Invalid QWORD registry data".to_string())?;
+    if !(-(1i128 << 63)..=(u64::MAX as i128)).contains(&value) {
+        return Err("QWORD registry data is out of range".into());
+    }
+    Ok(value as u64)
+}
+
+/// Parses the text data form the core passes (the reg.exe /d form) into a
+/// raw value of the named closed type.
+fn parse_typed_value(value_type: &str, data: &str) -> Result<RawValue, String> {
+    match value_type {
+        "REG_SZ" | "REG_EXPAND_SZ" => {
+            if data.contains('\0') {
+                return Err("Registry string data cannot contain a NUL character".into());
+            }
+            Ok(RawValue {
+                kind: if value_type == "REG_SZ" { 1 } else { 2 },
+                bytes: utf16z(data),
+            })
+        }
+        "REG_BINARY" => Ok(RawValue {
+            kind: 3,
+            bytes: parse_hex_text(data)?,
+        }),
+        "REG_DWORD" => Ok(RawValue {
+            kind: 4,
+            bytes: parse_dword_text(data)?.to_le_bytes().to_vec(),
+        }),
+        "REG_QWORD" => Ok(RawValue {
+            kind: 11,
+            bytes: parse_qword_text(data)?.to_le_bytes().to_vec(),
+        }),
+        "REG_MULTI_SZ" => {
+            let mut bytes = Vec::new();
+            if !data.is_empty() {
+                for part in data.split("\\0") {
+                    if part.contains('\0') {
+                        return Err("Registry string data cannot contain a NUL character".into());
+                    }
+                    bytes.extend_from_slice(&utf16z(part));
+                }
+            }
+            bytes.extend_from_slice(&[0, 0]);
+            if bytes.len() > MAX_QUERY_VALUE_BYTES {
+                return Err("Registry value is too large to write".into());
+            }
+            Ok(RawValue { kind: 7, bytes })
+        }
+        _ => Err(format!("Unsupported registry value type: {value_type}")),
+    }
+}
+
+fn set_raw(key: &RegKey, name: &str, raw: &RawValue) -> Result<(), String> {
+    let kind = match raw.kind {
+        0 => REG_NONE,
+        1 => REG_SZ,
+        2 => REG_EXPAND_SZ,
+        3 => REG_BINARY,
+        4 => REG_DWORD,
+        5 => REG_DWORD_BIG_ENDIAN,
+        6 => return Err("Registry link values cannot be written by this operation".into()),
+        7 => REG_MULTI_SZ,
+        8 => REG_RESOURCE_LIST,
+        9 => REG_FULL_RESOURCE_DESCRIPTOR,
+        10 => REG_RESOURCE_REQUIREMENTS_LIST,
+        11 => REG_QWORD,
+        _ => return Err("Unsupported registry type".into()),
+    };
+    if raw.bytes.len() > MAX_QUERY_VALUE_BYTES {
+        return Err("Registry value is too large to write".into());
+    }
+    key.set_raw_value(
+        name,
+        &RegValue {
+            bytes: raw.bytes.clone().into(),
+            vtype: kind,
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+// --- The protected-key test, ported from paths.js ---------------------------
+// The core keeps its own copy as a first screen; this native copy is the
+// authority for key deletion, the destructive tree operation.
+const PROTECTED_WINDOWS_KEYS: &[&str] = &[
+    "windows",
+    "windows nt",
+    "windows defender",
+    "windows search",
+    "windowsupdate",
+    "cryptography",
+    "policies",
+    "wbem",
+    ".netframework",
+    "net framework setup",
+    "ole",
+    "rpc",
+    "security center",
+    "active setup",
+    "internet explorer",
+    "ctf",
+    "input",
+    "appmodel",
+    "wcmsvc",
+    "servicing",
+    "sqmclient",
+    "tracing",
+    "userdata",
+    "msi",
+    "installer",
+    "shell",
+    "deviceaccess",
+    "dfs",
+    "ime",
+    "ncd",
+    "non-driver signing",
+];
+const PROTECTED_SHARED_CLASSES: &[&str] = &[
+    "*",
+    "clsid",
+    "directory",
+    "folder",
+    "drive",
+    "allfilesystemobjects",
+    "applications",
+    "interface",
+    "typelib",
+    "appid",
+    "systemfileassociations",
+    "mime",
+    "lnkfile",
+    "exefile",
+    "local settings",
+];
+
+fn is_program_entry(below: &[String]) -> bool {
+    below.len() == 4
+        && below[0] == "windows"
+        && below[1] == "currentversion"
+        && (below[2] == "uninstall" || below[2] == "app paths")
+}
+
+fn is_protected_key(key: &str) -> bool {
+    let stripped = key
+        .to_lowercase()
+        .strip_prefix("registry::")
+        .map(str::to_string)
+        .unwrap_or_else(|| key.to_lowercase());
+    let parts: Vec<String> = stripped
+        .split('\\')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
+    if parts.is_empty() {
+        return true;
+    }
+    let hive = match parts[0].as_str() {
+        "hkey_local_machine" => "hklm",
+        "hkey_current_user" => "hkcu",
+        "hkey_classes_root" => "hkcr",
+        "hkey_users" => "hku",
+        "hkey_current_config" => "hkcc",
+        other => other,
+    };
+    if !["hklm", "hkcu", "hkcr", "hku", "hkcc"].contains(&hive) {
+        return true;
+    }
+    let mut rest: Vec<String> = parts[1..].to_vec();
+    if hive == "hku" {
+        rest = rest.into_iter().skip(1).collect();
+    }
+    if hive == "hkcc" || (hive == "hklm" && rest.first().map(String::as_str) != Some("software")) {
+        return true;
+    }
+    if hive == "hkcr" {
+        let mut mapped = vec!["software".to_string(), "classes".to_string()];
+        mapped.extend(rest);
+        rest = mapped;
+    }
+    if rest.len() < 2 {
+        return true;
+    }
+    if rest[1] == "wow6432node" {
+        let mut kept = vec![rest[0].clone()];
+        kept.extend(rest[2..].iter().cloned());
+        rest = kept;
+        if rest.len() < 2 {
+            return true;
+        }
+    }
+    let top = rest[1].as_str();
+    let below: Vec<String> = rest[2..].to_vec();
+    if top == "classes" {
+        if below.is_empty() || below[0].starts_with('.') {
+            return true;
+        }
+        let min_depth = if ["clsid", "appid", "interface", "typelib"].contains(&below[0].as_str()) {
+            2
+        } else {
+            3
+        };
+        return PROTECTED_SHARED_CLASSES.contains(&below[0].as_str()) && below.len() < min_depth;
+    }
+    if top == "policies" && below.len() < 2 {
+        return true;
+    }
+    if top == "microsoft"
+        && (below.is_empty()
+            || (PROTECTED_WINDOWS_KEYS.contains(&below[0].as_str()) && !is_program_entry(&below)))
+    {
+        return true;
+    }
+    false
+}
+
+// --- Plans -------------------------------------------------------------------
+
+enum Before {
+    Value {
+        key_existed: bool,
+        raw: Option<RawValue>,
+    },
+    Key {
+        existed: bool,
+        tree_hash: Option<String>,
+    },
+    Create {
+        existed: bool,
+    },
+}
+
+enum PendingKind {
+    Write {
+        request: WriteRequest,
+        short: String,
+        target: Option<RawValue>,
+        before: Before,
+    },
+    Export {
+        file: String,
+        bytes: Vec<u8>,
+    },
+    Import {
+        file: String,
+        file_hash: String,
+        sections: Vec<RegSection>,
+    },
+    Service {
+        name: String,
+        action: ServiceAction,
+        before_mode: Option<String>,
+        existed: bool,
+    },
+}
+
+struct Pending {
+    kind: PendingKind,
+    caller_sid: String,
+    prepared: Instant,
+}
+
+static TYPED_PLANS: OnceLock<Mutex<HashMap<String, Pending>>> = OnceLock::new();
+
+fn typed_plans() -> &'static Mutex<HashMap<String, Pending>> {
+    TYPED_PLANS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn store_plan(pending: Pending) -> Result<String, String> {
+    let id = broker::reserve_plan()?;
+    let mut plans = typed_plans().lock().map_err(|e| e.to_string())?;
+    plans.retain(|_, item| item.prepared.elapsed() < Duration::from_secs(120));
+    if plans.len() >= 64 {
+        return Err("Too many prepared registry plans".into());
+    }
+    plans.insert(id.clone(), pending);
+    Ok(id)
+}
+
+fn take_plan(id: &str) -> Result<Pending, String> {
+    broker::consume_plan(id)?;
+    let pending = typed_plans()
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(id)
+        .ok_or("Registry plan is missing or used")?;
+    if pending.prepared.elapsed() >= Duration::from_secs(120) {
+        return Err("Registry plan expired".into());
+    }
+    if pending.caller_sid != broker::current_sid()? {
+        return Err("Registry caller identity changed".into());
+    }
+    Ok(pending)
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanView {
+    pub id: String,
+    pub summary: String,
+    pub prior: Option<PriorView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriorView {
+    pub key_existed: bool,
+    pub value_existed: Option<bool>,
+    pub value_kind: Option<String>,
+    pub data: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpResult {
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+fn op_error(error: String) -> OpResult {
+    OpResult {
+        ok: false,
+        error: Some(error),
+    }
+}
+
+// --- registry_query -----------------------------------------------------------
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QueryRequest {
+    pub key: String,
+    /// None: existence only. Some(empty): every value. Some(list): those
+    /// values, in the order requested, skipping any that are absent.
+    pub names: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValueView {
+    pub name: String,
+    pub value_kind: String,
+    pub data: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryResult {
+    pub exists: bool,
+    pub values: Vec<ValueView>,
+}
+
+pub fn query(request: QueryRequest) -> Result<QueryResult, String> {
+    let sid = broker::current_sid()?;
+    let short = short_key(&request.key)?;
+    let Some(key) = open(&short, &sid, KEY_READ)? else {
+        return Ok(QueryResult {
+            exists: false,
+            values: Vec::new(),
+        });
+    };
+    let mut values = Vec::new();
+    match &request.names {
+        None => {}
+        Some(names) if names.is_empty() => {
+            for (name, raw) in enum_raw_values(&key)? {
+                let (value_kind, data) = render_value(&raw);
+                values.push(ValueView {
+                    name,
+                    value_kind,
+                    data,
+                });
+            }
+        }
+        Some(names) => {
+            if names.len() > 1024 {
+                return Err("Too many registry values requested".into());
+            }
+            for name in names {
+                match read_raw(&key, name)? {
+                    // The PowerShell reader this replaces returned nothing
+                    // for a REG_NONE value, so the core treats it as absent.
+                    Some(raw) if raw.kind != 0 => {
+                        let (value_kind, data) = render_value(&raw);
+                        values.push(ValueView {
+                            name: name.clone(),
+                            value_kind,
+                            data,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(QueryResult {
+        exists: true,
+        values,
+    })
+}
+
+// --- registry_write -----------------------------------------------------------
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum WriteRequest {
+    SetValue {
+        key: String,
+        name: Option<String>,
+        value_type: String,
+        data: String,
+    },
+    DeleteValue {
+        key: String,
+        name: Option<String>,
+    },
+    DeleteKey {
+        key: String,
+    },
+    CreateKey {
+        key: String,
+    },
+}
+
+impl WriteRequest {
+    fn key(&self) -> &str {
+        match self {
+            WriteRequest::SetValue { key, .. }
+            | WriteRequest::DeleteValue { key, .. }
+            | WriteRequest::DeleteKey { key }
+            | WriteRequest::CreateKey { key } => key,
+        }
+    }
+    fn summary(&self) -> String {
+        match self {
+            WriteRequest::SetValue { key, name, .. } => format!(
+                "Set value {} under {key}",
+                name.as_deref().unwrap_or("(Default)")
+            ),
+            WriteRequest::DeleteValue { key, name } => format!(
+                "Delete value {} under {key}",
+                name.as_deref().unwrap_or("(Default)")
+            ),
+            WriteRequest::DeleteKey { key } => format!("Delete key {key} and its contents"),
+            WriteRequest::CreateKey { key } => format!("Create key {key}"),
+        }
+    }
+}
+
+fn capture_tree_hash(short: &str, sid: &str) -> Result<Option<String>, String> {
+    match open(short, sid, KEY_READ)? {
+        None => Ok(None),
+        Some(_) => {
+            let (text, _, _) = export_tree(short, sid)?;
+            Ok(Some(typed_hash(text.as_bytes())))
+        }
+    }
+}
+
+pub fn prepare_write(request: WriteRequest) -> Result<PlanView, String> {
+    let sid = broker::current_sid()?;
+    let short = short_key(request.key())?;
+    if matches!(request, WriteRequest::DeleteKey { .. }) && is_protected_key(request.key()) {
+        return Err("Protected Windows key, left in place".into());
+    }
+    let mut target = None;
+    let (before, prior) = match &request {
+        WriteRequest::SetValue {
+            name,
+            value_type,
+            data,
+            ..
+        } => {
+            target = Some(parse_typed_value(value_type, data)?);
+            let (key_existed, raw) = match open(&short, &sid, KEY_READ)? {
+                Some(key) => (true, read_raw(&key, name.as_deref().unwrap_or(""))?),
+                None => (false, None),
+            };
+            let prior = PriorView {
+                key_existed,
+                value_existed: Some(raw.is_some()),
+                value_kind: raw.as_ref().map(|raw| render_value(raw).0),
+                data: raw.as_ref().map(|raw| render_value(raw).1),
+            };
+            (Before::Value { key_existed, raw }, Some(prior))
+        }
+        WriteRequest::DeleteValue { name, .. } => {
+            let (key_existed, raw) = match open(&short, &sid, KEY_READ)? {
+                Some(key) => (true, read_raw(&key, name.as_deref().unwrap_or(""))?),
+                None => (false, None),
+            };
+            let prior = PriorView {
+                key_existed,
+                value_existed: Some(raw.is_some()),
+                value_kind: raw.as_ref().map(|raw| render_value(raw).0),
+                data: raw.as_ref().map(|raw| render_value(raw).1),
+            };
+            (Before::Value { key_existed, raw }, Some(prior))
+        }
+        WriteRequest::DeleteKey { .. } => {
+            let tree_hash = capture_tree_hash(&short, &sid)?;
+            let existed = tree_hash.is_some();
+            (
+                Before::Key { existed, tree_hash },
+                Some(PriorView {
+                    key_existed: existed,
+                    value_existed: None,
+                    value_kind: None,
+                    data: None,
+                }),
+            )
+        }
+        WriteRequest::CreateKey { .. } => {
+            let existed = open(&short, &sid, KEY_READ)?.is_some();
+            (
+                Before::Create { existed },
+                Some(PriorView {
+                    key_existed: existed,
+                    value_existed: None,
+                    value_kind: None,
+                    data: None,
+                }),
+            )
+        }
+    };
+    let summary = request.summary();
+    let id = store_plan(Pending {
+        kind: PendingKind::Write {
+            request,
+            short,
+            target,
+            before,
+        },
+        caller_sid: sid,
+        prepared: Instant::now(),
+    })?;
+    Ok(PlanView { id, summary, prior })
+}
+
+fn delete_tree(short: &str, sid: &str) -> Result<(), String> {
+    let (hive, rest) = split_key(short)?;
+    let parts: Vec<&str> = rest.split('\\').collect();
+    let (last, parents) = parts.split_last().ok_or("Invalid registry key path")?;
+    let parent = if parents.is_empty() {
+        hive_root(&hive, sid, DELETE_ACCESS | KEY_SET_VALUE)?
+    } else {
+        let parent_short = format!("{hive}\\{}", parents.join("\\"));
+        open(&parent_short, sid, DELETE_ACCESS | KEY_SET_VALUE)?
+            .ok_or_else(|| NOT_FOUND_TEXT.to_string())?
+    };
+    parent.delete_subkey_all(last).map_err(|e| e.to_string())
+}
+
+pub fn execute_write(id: &str, recovery_token: Option<&str>) -> Result<OpResult, String> {
+    let pending = take_plan(id)?;
+    let PendingKind::Write {
+        request,
+        short,
+        target,
+        before,
+    } = pending.kind
+    else {
+        return Err("Registry plan kind does not match".into());
+    };
+    if let Some(token) = recovery_token {
+        crate::recovery_lease::validate(token)?;
+    }
+    let sid = pending.caller_sid.clone();
+    // Recheck the prepared state before touching anything.
+    match (&request, &before) {
+        (
+            WriteRequest::SetValue { name, .. } | WriteRequest::DeleteValue { name, .. },
+            Before::Value { key_existed, raw },
+        ) => {
+            let (now_existed, now_raw) = match open(&short, &sid, KEY_READ)? {
+                Some(key) => (true, read_raw(&key, name.as_deref().unwrap_or(""))?),
+                None => (false, None),
+            };
+            if now_existed != *key_existed || now_raw != *raw {
+                return Err("Registry state changed after preparation; review again".into());
+            }
+        }
+        (WriteRequest::DeleteKey { .. }, Before::Key { tree_hash, .. }) => {
+            if capture_tree_hash(&short, &sid)? != *tree_hash {
+                return Err("Registry state changed after preparation; review again".into());
+            }
+        }
+        (WriteRequest::CreateKey { .. }, Before::Create { existed }) => {
+            if open(&short, &sid, KEY_READ)?.is_some() != *existed {
+                return Err("Registry state changed after preparation; review again".into());
+            }
+        }
+        _ => return Err("Registry plan state does not match".into()),
+    }
+    match &request {
+        WriteRequest::SetValue { name, .. } => {
+            let target = target.ok_or("Registry plan is missing its value")?;
+            let name = name.as_deref().unwrap_or("");
+            let key = match open(&short, &sid, KEY_SET_VALUE)? {
+                Some(key) => key,
+                None => create(&short, &sid)?,
+            };
+            if let Err(error) = set_raw(&key, name, &target) {
+                return Ok(op_error(error));
+            }
+            match read_raw(&key, name) {
+                Ok(actual) if actual.as_ref() == Some(&target) => Ok(OpResult {
+                    ok: true,
+                    error: None,
+                }),
+                _ => Ok(op_error(
+                    "Registry write could not be verified after writing".into(),
+                )),
+            }
+        }
+        WriteRequest::DeleteValue { name, .. } => {
+            let Before::Value { raw, .. } = &before else {
+                return Err("Registry plan state does not match".into());
+            };
+            if raw.is_none() {
+                return Ok(op_error(NOT_FOUND_TEXT.into()));
+            }
+            let name = name.as_deref().unwrap_or("");
+            let Some(key) = open(&short, &sid, KEY_SET_VALUE)? else {
+                return Ok(op_error(NOT_FOUND_TEXT.into()));
+            };
+            match key.delete_value(name) {
+                Ok(()) => match read_raw(&key, name) {
+                    Ok(None) => Ok(OpResult {
+                        ok: true,
+                        error: None,
+                    }),
+                    _ => Ok(op_error(
+                        "Registry value is still present after deletion".into(),
+                    )),
+                },
+                Err(error) if error.raw_os_error() == Some(2) => {
+                    Ok(op_error(NOT_FOUND_TEXT.into()))
+                }
+                Err(error) => Ok(op_error(error.to_string())),
+            }
+        }
+        WriteRequest::DeleteKey { .. } => {
+            let Before::Key { existed, .. } = &before else {
+                return Err("Registry plan state does not match".into());
+            };
+            if !existed {
+                return Ok(op_error(NOT_FOUND_TEXT.into()));
+            }
+            if let Err(error) = delete_tree(&short, &sid) {
+                return Ok(op_error(error));
+            }
+            match open(&short, &sid, KEY_READ) {
+                Ok(None) => Ok(OpResult {
+                    ok: true,
+                    error: None,
+                }),
+                _ => Ok(op_error(
+                    "Registry key is still present after deletion".into(),
+                )),
+            }
+        }
+        WriteRequest::CreateKey { .. } => {
+            if let Err(error) = create(&short, &sid) {
+                return Ok(op_error(error));
+            }
+            match open(&short, &sid, KEY_READ) {
+                Ok(Some(_)) => Ok(OpResult {
+                    ok: true,
+                    error: None,
+                }),
+                _ => Ok(op_error(
+                    "Registry key could not be verified after creation".into(),
+                )),
+            }
+        }
+    }
+}
+
+// --- .reg file form ------------------------------------------------------------
+// The serializer writes the Windows Registry Editor 5.00 form reg.exe
+// writes: UTF-16LE with BOM, CRLF lines, hex byte lists wrapped with the
+// ",\" continuation. The parser accepts that same grammar.
+
+fn escape_reg_string(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn hex_list(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for (index, chunk) in bytes.chunks(25).enumerate() {
+        if index > 0 {
+            out.push_str(",\\\r\n  ");
+        }
+        out.push_str(
+            &chunk
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    out
+}
+
+fn reg_value_rhs(raw: &RawValue) -> String {
+    match raw.kind {
+        1 => format!("\"{}\"", escape_reg_string(&decode_utf16z(&raw.bytes))),
+        4 if raw.bytes.len() == 4 => format!(
+            "dword:{:08x}",
+            u32::from_le_bytes(raw.bytes.as_slice().try_into().expect("length checked"))
+        ),
+        2 => format!("hex(2):{}", hex_list(&raw.bytes)),
+        3 => format!("hex:{}", hex_list(&raw.bytes)),
+        7 => format!("hex(7):{}", hex_list(&raw.bytes)),
+        11 => format!("hex(b):{}", hex_list(&raw.bytes)),
+        0 => format!("hex(0):{}", hex_list(&raw.bytes)),
+        kind => format!("hex({kind:x}):{}", hex_list(&raw.bytes)),
+    }
+}
+
+/// Serializes one key tree to .reg text. Returns (text, key count, value
+/// count). The root must exist.
+fn export_tree(short: &str, sid: &str) -> Result<(String, usize, usize), String> {
+    fn walk(
+        short: &str,
+        display: &str,
+        sid: &str,
+        lines: &mut Vec<String>,
+        counts: &mut (usize, usize),
+    ) -> Result<(), String> {
+        let Some(key) = open(short, sid, KEY_READ)? else {
+            return Ok(());
+        };
+        counts.0 += 1;
+        if counts.0 > MAX_TREE_KEYS {
+            return Err("Registry key tree is too large to export".into());
+        }
+        lines.push(format!("[{display}]"));
+        let mut values = enum_raw_values(&key)?;
+        values.sort_by(|a, b| {
+            let rank = |name: &str| if name.is_empty() { 0 } else { 1 };
+            rank(&a.0)
+                .cmp(&rank(&b.0))
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+        });
+        for (name, raw) in &values {
+            counts.1 += 1;
+            if counts.1 > MAX_TREE_VALUES {
+                return Err("Registry key tree holds too many values to export".into());
+            }
+            let lhs = if name.is_empty() {
+                "@".to_string()
+            } else {
+                format!("\"{}\"", escape_reg_string(name))
+            };
+            lines.push(format!("{lhs}={}", reg_value_rhs(raw)));
+        }
+        lines.push(String::new());
+        let mut subkeys = enum_subkey_names(&key)?;
+        subkeys.sort_by_key(|a| a.to_lowercase());
+        for name in subkeys {
+            walk(
+                &format!("{short}\\{name}"),
+                &format!("{display}\\{name}"),
+                sid,
+                lines,
+                counts,
+            )?;
+        }
+        Ok(())
+    }
+    let (hive, rest) = split_key(short)?;
+    let display_root = format!(
+        "{}\\{rest}",
+        if hive == "HKLM" {
+            "HKEY_LOCAL_MACHINE"
+        } else {
+            "HKEY_CURRENT_USER"
+        }
+    );
+    let mut lines = vec![
+        "Windows Registry Editor Version 5.00".to_string(),
+        String::new(),
+    ];
+    let mut counts = (0usize, 0usize);
+    walk(short, &display_root, sid, &mut lines, &mut counts)?;
+    if counts.0 == 0 {
+        return Err(NOT_FOUND_TEXT.into());
+    }
+    let text = lines.join("\r\n") + "\r\n";
+    if text.len() > MAX_EXPORT_BYTES {
+        return Err("Registry export is too large".into());
+    }
+    Ok((text, counts.0, counts.1))
+}
+
+struct RegSection {
+    path: String,
+    delete: bool,
+    values: Vec<(String, Option<RawValue>)>,
+}
+
+fn unescape_reg_string(text: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => return Err("Trailing backslash in registry string".into()),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_reg_data(text: &str) -> Result<Option<RawValue>, String> {
+    let text = text.trim();
+    if text == "-" {
+        return Ok(None);
+    }
+    if text.starts_with('"') {
+        if text.len() < 2 || !text.ends_with('"') {
+            return Err("Unsupported registry value syntax".into());
+        }
+        let inner = unescape_reg_string(&text[1..text.len() - 1])?;
+        return Ok(Some(RawValue {
+            kind: 1,
+            bytes: utf16z(&inner),
+        }));
+    }
+    if let Some(hex) = text.to_lowercase().strip_prefix("dword:") {
+        let value =
+            u32::from_str_radix(hex.trim(), 16).map_err(|_| "Unsupported registry value syntax")?;
+        return Ok(Some(RawValue {
+            kind: 4,
+            bytes: value.to_le_bytes().to_vec(),
+        }));
+    }
+    if let Some(rest) = text.to_lowercase().strip_prefix("hex") {
+        let (kind, list) = match rest.strip_prefix('(') {
+            Some(inner) => {
+                let (kind_text, list) = inner
+                    .split_once(')')
+                    .ok_or("Unsupported registry value syntax")?;
+                let kind = u32::from_str_radix(kind_text, 16)
+                    .map_err(|_| "Unsupported registry value syntax")?;
+                let list = list
+                    .strip_prefix(':')
+                    .ok_or("Unsupported registry value syntax")?;
+                (kind, list)
+            }
+            None => {
+                let list = rest
+                    .strip_prefix(':')
+                    .ok_or("Unsupported registry value syntax")?;
+                (3, list)
+            }
+        };
+        let mut bytes = Vec::new();
+        for part in list.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            bytes.push(
+                u8::from_str_radix(part, 16).map_err(|_| "Unsupported registry value syntax")?,
+            );
+            if bytes.len() > MAX_QUERY_VALUE_BYTES {
+                return Err("Registry value is too large to import".into());
+            }
+        }
+        return Ok(Some(RawValue { kind, bytes }));
+    }
+    Err("Unsupported registry value syntax".into())
+}
+
+fn parse_reg_text(text: &str) -> Result<Vec<RegSection>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // Join hex continuations: a line whose last character is a backslash
+    // continues on the next line. Quoted strings end with a quote, never a
+    // backslash, so this cannot join a string line.
+    let mut logical: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end();
+        if let Some(previous) = logical.last_mut() {
+            if previous.ends_with('\\') {
+                previous.pop();
+                previous.push_str(line.trim_start());
+                continue;
+            }
+        }
+        logical.push(line.to_string());
+    }
+    let mut sections: Vec<RegSection> = Vec::new();
+    let mut header_seen = false;
+    for line in &logical {
+        let line = line.trim();
+        if !header_seen {
+            if line.is_empty() {
+                continue;
+            }
+            if line != "Windows Registry Editor Version 5.00" {
+                return Err("Unsupported registry export".into());
+            }
+            header_seen = true;
+            continue;
+        }
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            if !line.ends_with(']') || line.len() < 3 {
+                return Err("Malformed registry key header".into());
+            }
+            let inner = &line[1..line.len() - 1];
+            let (delete, path) = match inner.strip_prefix('-') {
+                Some(path) => (true, path.to_string()),
+                None => (false, inner.to_string()),
+            };
+            short_key(&path)?;
+            sections.push(RegSection {
+                path,
+                delete,
+                values: Vec::new(),
+            });
+            if sections.len() > MAX_IMPORT_SECTIONS {
+                return Err("Registry file holds too many keys".into());
+            }
+            continue;
+        }
+        let Some(section) = sections.last_mut() else {
+            return Err("Registry value before any key".into());
+        };
+        // Split at the first '=' outside the quoted name.
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut split_at = None;
+        for (index, c) in line.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match c {
+                '\\' if in_quotes => escaped = true,
+                '"' => in_quotes = !in_quotes,
+                '=' if !in_quotes => {
+                    split_at = Some(index);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(split_at) = split_at else {
+            return Err("Unsupported registry value syntax".into());
+        };
+        let (lhs, rhs) = (&line[..split_at], &line[split_at + 1..]);
+        let name = if lhs == "@" {
+            String::new()
+        } else if lhs.starts_with('"') && lhs.ends_with('"') && lhs.len() >= 2 {
+            unescape_reg_string(&lhs[1..lhs.len() - 1])?
+        } else {
+            return Err("Unsupported registry value syntax".into());
+        };
+        let value = parse_reg_data(rhs)?;
+        section.values.push((name, value));
+        if sections.iter().map(|s| s.values.len()).sum::<usize>() > MAX_TREE_VALUES {
+            return Err("Registry file holds too many values".into());
+        }
+    }
+    if !header_seen || sections.is_empty() {
+        return Err("Incomplete registry export".into());
+    }
+    Ok(sections)
+}
+
+fn decode_reg_bytes(bytes: &[u8]) -> Result<String, String> {
+    let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        if !bytes.len().is_multiple_of(2) {
+            return Err("Invalid UTF-16 registry export".into());
+        }
+        let little = bytes[0] == 0xff;
+        let words: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                if little {
+                    u16::from_le_bytes([pair[0], pair[1]])
+                } else {
+                    u16::from_be_bytes([pair[0], pair[1]])
+                }
+            })
+            .collect();
+        String::from_utf16(&words).map_err(|_| "Invalid UTF-16 registry export")?
+    } else {
+        String::from_utf8(
+            bytes
+                .strip_prefix(&[0xef, 0xbb, 0xbf])
+                .unwrap_or(bytes)
+                .to_vec(),
+        )
+        .map_err(|_| "Invalid UTF-8 registry export")?
+    };
+    if text.contains('\0') {
+        return Err("Ambiguous registry export encoding".into());
+    }
+    Ok(text)
+}
+
+/// Segment-wise "at or under" test with the CurrentControlSet alias treated
+/// as equal to any ControlSetNNN segment, as Windows itself treats it.
+fn key_within(section: &str, target: &str) -> Result<bool, String> {
+    let segments = |path: &str| -> Result<Vec<String>, String> {
+        let (hive, rest) = split_key(path)?;
+        let mut out = vec![hive];
+        out.extend(rest.split('\\').map(|part| part.to_lowercase()));
+        Ok(out)
+    };
+    let section_parts = segments(section)?;
+    let target_parts = segments(target)?;
+    if section_parts.len() < target_parts.len() {
+        return Ok(false);
+    }
+    let segment_matches = |a: &str, b: &str| {
+        a == b
+            || (a == "currentcontrolset" && is_control_set(b))
+            || (b == "currentcontrolset" && is_control_set(a))
+    };
+    fn is_control_set(segment: &str) -> bool {
+        segment.len() == 13
+            && segment.starts_with("controlset")
+            && segment[10..].bytes().all(|b| b.is_ascii_digit())
+    }
+    Ok(section_parts
+        .iter()
+        .zip(&target_parts)
+        .all(|(a, b)| segment_matches(a, b)))
+}
+
+// --- registry_export / registry_import -----------------------------------------
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FileRequest {
+    pub key: String,
+    pub file: String,
+}
+
+/// Export and import files are evidence inside the app's own data folder:
+/// the checked-path guard plus a data-root containment test, never a free
+/// path anywhere on disk.
+fn validate_reg_file(file: &str, data_root: &Path) -> Result<PathBuf, String> {
+    crate::security::checked_path(file)?;
+    if !file.to_ascii_lowercase().ends_with(".reg") {
+        return Err("Registry files must use the .reg extension".into());
+    }
+    let path = PathBuf::from(file);
+    let parent = path.parent().ok_or("Invalid registry file path")?;
+    let canonical_parent = parent
+        .canonicalize()
+        .map_err(|e| format!("Registry file folder is unavailable: {e}"))?;
+    let canonical_root = data_root
+        .canonicalize()
+        .map_err(|e| format!("Application data folder is unavailable: {e}"))?;
+    let parent_text = canonical_parent.to_string_lossy().to_lowercase();
+    let root_text = canonical_root.to_string_lossy().to_lowercase();
+    if parent_text != root_text && !parent_text.starts_with(&(root_text + "\\")) {
+        return Err("Registry files must stay inside the Purgeon data folder".into());
+    }
+    Ok(path)
+}
+
+pub fn prepare_export(request: FileRequest, data_root: &Path) -> Result<PlanView, String> {
+    let sid = broker::current_sid()?;
+    let file = validate_reg_file(&request.file, data_root)?;
+    let short = short_key(&request.key)?;
+    if open(&short, &sid, KEY_READ)?.is_none() {
+        return Err(NOT_FOUND_TEXT.into());
+    }
+    let (text, keys, values) = export_tree(&short, &sid)?;
+    let mut bytes = vec![0xff, 0xfe];
+    for word in text.encode_utf16() {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    let summary = format!(
+        "Export {keys} key(s) and {values} value(s) from {}",
+        request.key
+    );
+    let id = store_plan(Pending {
+        kind: PendingKind::Export {
+            file: file.to_string_lossy().into_owned(),
+            bytes,
+        },
+        caller_sid: sid,
+        prepared: Instant::now(),
+    })?;
+    Ok(PlanView {
+        id,
+        summary,
+        prior: None,
+    })
+}
+
+pub fn execute_export(id: &str) -> Result<OpResult, String> {
+    let pending = take_plan(id)?;
+    let PendingKind::Export { file, bytes } = pending.kind else {
+        return Err("Registry plan kind does not match".into());
+    };
+    match std::fs::write(&file, &bytes) {
+        Ok(()) => Ok(OpResult {
+            ok: true,
+            error: None,
+        }),
+        Err(error) => Ok(op_error(error.to_string())),
+    }
+}
+
+pub fn prepare_import(request: FileRequest, data_root: &Path) -> Result<PlanView, String> {
+    let sid = broker::current_sid()?;
+    let file = validate_reg_file(&request.file, data_root)?;
+    // Validate the target path form; sections carry their own paths.
+    short_key(&request.key)?;
+    let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err("Registry file is too large to import".into());
+    }
+    let text = decode_reg_bytes(&bytes)?;
+    let sections = parse_reg_text(&text)?;
+    for section in &sections {
+        if !key_within(&section.path, &request.key)? {
+            return Err("Registry file contents differ from the approved target key".into());
+        }
+    }
+    let summary = format!(
+        "Import {} key section(s) into {}",
+        sections.len(),
+        request.key
+    );
+    let id = store_plan(Pending {
+        kind: PendingKind::Import {
+            file: file.to_string_lossy().into_owned(),
+            file_hash: typed_hash(&bytes),
+            sections,
+        },
+        caller_sid: sid,
+        prepared: Instant::now(),
+    })?;
+    Ok(PlanView {
+        id,
+        summary,
+        prior: None,
+    })
+}
+
+pub fn execute_import(id: &str, recovery_token: Option<&str>) -> Result<OpResult, String> {
+    let pending = take_plan(id)?;
+    let PendingKind::Import {
+        file,
+        file_hash,
+        sections,
+        ..
+    } = pending.kind
+    else {
+        return Err("Registry plan kind does not match".into());
+    };
+    if let Some(token) = recovery_token {
+        crate::recovery_lease::validate(token)?;
+    }
+    let sid = pending.caller_sid.clone();
+    let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+    if typed_hash(&bytes) != file_hash {
+        return Err("Registry file changed after preparation; review again".into());
+    }
+    for section in &sections {
+        let short = short_key(&section.path)?;
+        if section.delete {
+            if is_protected_key(&section.path) {
+                return Ok(op_error("Protected Windows key, left in place".into()));
+            }
+            if open(&short, &sid, KEY_READ)?.is_some() {
+                if let Err(error) = delete_tree(&short, &sid) {
+                    return Ok(op_error(error));
+                }
+            }
+            continue;
+        }
+        let key = match create(&short, &sid) {
+            Ok(key) => key,
+            Err(error) => return Ok(op_error(error)),
+        };
+        for (name, value) in &section.values {
+            let outcome = match value {
+                Some(raw) => set_raw(&key, name, raw),
+                None => match key.delete_value(name) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.raw_os_error() == Some(2) => Ok(()),
+                    Err(error) => Err(error.to_string()),
+                },
+            };
+            if let Err(error) = outcome {
+                return Ok(op_error(error));
+            }
+        }
+    }
+    Ok(OpResult {
+        ok: true,
+        error: None,
+    })
+}
+
+// --- service_config -------------------------------------------------------------
+// The Service Control Manager operations sc.exe performed for the core:
+// start-mode changes (with the delayed-auto flag) and service deletion.
+// The mode set is closed; the caller cannot name an arbitrary start type.
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ServiceRequest {
+    SetStartMode { name: String, mode: String },
+    Delete { name: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceAction {
+    SetStartMode { start_type: u32, delayed: bool },
+    Delete,
+}
+
+const SC_MANAGER_CONNECT: u32 = 0x0001;
+const SERVICE_QUERY_CONFIG: u32 = 0x0001;
+const SERVICE_CHANGE_CONFIG: u32 = 0x0002;
+const SERVICE_DELETE: u32 = 0x0001_0000;
+const SERVICE_NO_CHANGE: u32 = 0xffff_ffff;
+
+#[repr(C)]
+struct QueryServiceConfigW {
+    service_type: u32,
+    start_type: u32,
+    error_control: u32,
+    binary_path_name: *mut u16,
+    load_order_group: *mut u16,
+    tag_id: u32,
+    dependencies: *mut u16,
+    service_start_name: *mut u16,
+    display_name: *mut u16,
+}
+
+#[repr(C)]
+struct ServiceDelayedAutoStartInfo {
+    delayed_auto_start: i32,
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> *mut c_void;
+    fn OpenServiceW(manager: *mut c_void, name: *const u16, access: u32) -> *mut c_void;
+    fn CloseServiceHandle(handle: *mut c_void) -> i32;
+    fn QueryServiceConfigW(
+        service: *mut c_void,
+        config: *mut QueryServiceConfigW,
+        size: u32,
+        needed: *mut u32,
+    ) -> i32;
+    fn QueryServiceConfig2W(
+        service: *mut c_void,
+        level: u32,
+        buffer: *mut u8,
+        size: u32,
+        needed: *mut u32,
+    ) -> i32;
+    fn ChangeServiceConfigW(
+        service: *mut c_void,
+        service_type: u32,
+        start_type: u32,
+        error_control: u32,
+        binary_path: *const u16,
+        load_order_group: *const u16,
+        tag_id: *mut u32,
+        dependencies: *const u16,
+        start_name: *const u16,
+        password: *const u16,
+        display_name: *const u16,
+    ) -> i32;
+    fn ChangeServiceConfig2W(service: *mut c_void, level: u32, info: *mut c_void) -> i32;
+    fn DeleteService(service: *mut c_void) -> i32;
+}
+
+fn last_os_error() -> String {
+    std::io::Error::last_os_error().to_string()
+}
+
+struct ScHandle(*mut c_void);
+
+impl Drop for ScHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+}
+
+fn open_manager(access: u32) -> Result<ScHandle, String> {
+    let handle = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), access) };
+    if handle.is_null() {
+        return Err(last_os_error());
+    }
+    Ok(ScHandle(handle))
+}
+
+fn open_service(manager: &ScHandle, name: &str, access: u32) -> Result<ScHandle, String> {
+    if name.is_empty() || name.len() > 256 || name.contains(['\0', '\\', '/']) {
+        return Err("Invalid service name".into());
+    }
+    let wide_name = wide(name);
+    let handle = unsafe { OpenServiceW(manager.0, wide_name.as_ptr(), access) };
+    if handle.is_null() {
+        return Err(last_os_error());
+    }
+    Ok(ScHandle(handle))
+}
+
+fn query_start_mode(service: &ScHandle) -> Result<String, String> {
+    let mut needed = 0;
+    unsafe { QueryServiceConfigW(service.0, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 || needed > 1024 * 1024 {
+        return Err(last_os_error());
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    let ok = unsafe {
+        QueryServiceConfigW(
+            service.0,
+            buffer.as_mut_ptr() as *mut QueryServiceConfigW,
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(last_os_error());
+    }
+    let config = unsafe { &*(buffer.as_ptr() as *const QueryServiceConfigW) };
+    let start_type = config.start_type;
+    if start_type != 2 {
+        return Ok(match start_type {
+            0 => "boot",
+            1 => "system",
+            3 => "demand",
+            4 => "disabled",
+            _ => "unknown",
+        }
+        .to_string());
+    }
+    let mut info = ServiceDelayedAutoStartInfo {
+        delayed_auto_start: 0,
+    };
+    let mut needed2 = 0;
+    let ok = unsafe {
+        QueryServiceConfig2W(
+            service.0,
+            3,
+            &mut info as *mut ServiceDelayedAutoStartInfo as *mut u8,
+            std::mem::size_of::<ServiceDelayedAutoStartInfo>() as u32,
+            &mut needed2,
+        )
+    };
+    if ok != 0 && info.delayed_auto_start != 0 {
+        return Ok("delayed-auto".to_string());
+    }
+    Ok("auto".to_string())
+}
+
+fn parse_service_action(request: &ServiceRequest) -> Result<(String, ServiceAction), String> {
+    match request {
+        ServiceRequest::SetStartMode { name, mode } => {
+            let action = match mode.as_str() {
+                "boot" => ServiceAction::SetStartMode {
+                    start_type: 0,
+                    delayed: false,
+                },
+                "system" => ServiceAction::SetStartMode {
+                    start_type: 1,
+                    delayed: false,
+                },
+                "auto" => ServiceAction::SetStartMode {
+                    start_type: 2,
+                    delayed: false,
+                },
+                "delayed-auto" => ServiceAction::SetStartMode {
+                    start_type: 2,
+                    delayed: true,
+                },
+                "demand" => ServiceAction::SetStartMode {
+                    start_type: 3,
+                    delayed: false,
+                },
+                "disabled" => ServiceAction::SetStartMode {
+                    start_type: 4,
+                    delayed: false,
+                },
+                _ => return Err(format!("Unsupported service start mode: {mode}")),
+            };
+            Ok((name.clone(), action))
+        }
+        ServiceRequest::Delete { name } => Ok((name.clone(), ServiceAction::Delete)),
+    }
+}
+
+pub fn prepare_service(request: ServiceRequest) -> Result<PlanView, String> {
+    let sid = broker::current_sid()?;
+    let (name, action) = parse_service_action(&request)?;
+    let manager = open_manager(SC_MANAGER_CONNECT)?;
+    let (existed, before_mode) = match open_service(&manager, &name, SERVICE_QUERY_CONFIG) {
+        Ok(service) => (true, Some(query_start_mode(&service)?)),
+        Err(error) => {
+            if error.contains("1060") {
+                (false, None)
+            } else {
+                return Err(error);
+            }
+        }
+    };
+    let summary = match &action {
+        ServiceAction::SetStartMode { .. } => {
+            format!("Set the start mode of service {name}")
+        }
+        ServiceAction::Delete => format!("Delete service {name}"),
+    };
+    let id = store_plan(Pending {
+        kind: PendingKind::Service {
+            name,
+            action,
+            before_mode: before_mode.clone(),
+            existed,
+        },
+        caller_sid: sid,
+        prepared: Instant::now(),
+    })?;
+    Ok(PlanView {
+        id,
+        summary,
+        prior: Some(PriorView {
+            key_existed: existed,
+            value_existed: None,
+            value_kind: before_mode.as_ref().map(|_| "ServiceStartMode".to_string()),
+            data: before_mode,
+        }),
+    })
+}
+
+pub fn execute_service(id: &str, recovery_token: Option<&str>) -> Result<OpResult, String> {
+    let pending = take_plan(id)?;
+    let PendingKind::Service {
+        name,
+        action,
+        before_mode,
+        existed,
+    } = pending.kind
+    else {
+        return Err("Registry plan kind does not match".into());
+    };
+    if let Some(token) = recovery_token {
+        crate::recovery_lease::validate(token)?;
+    }
+    let manager = open_manager(SC_MANAGER_CONNECT)?;
+    // Recheck the prepared state before changing anything.
+    let (now_existed, now_mode) = match open_service(&manager, &name, SERVICE_QUERY_CONFIG) {
+        Ok(service) => (true, Some(query_start_mode(&service)?)),
+        Err(error) => {
+            if error.contains("1060") {
+                (false, None)
+            } else {
+                return Err(error);
+            }
+        }
+    };
+    if now_existed != existed || now_mode != before_mode {
+        return Err("Service state changed after preparation; review again".into());
+    }
+    if !existed {
+        return Ok(op_error(
+            "The specified service does not exist as an installed service. (os error 1060)".into(),
+        ));
+    }
+    match action {
+        ServiceAction::SetStartMode {
+            start_type,
+            delayed,
+        } => {
+            let service = match open_service(
+                &manager,
+                &name,
+                SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG,
+            ) {
+                Ok(service) => service,
+                Err(error) => return Ok(op_error(error)),
+            };
+            let ok = unsafe {
+                ChangeServiceConfigW(
+                    service.0,
+                    SERVICE_NO_CHANGE,
+                    start_type,
+                    SERVICE_NO_CHANGE,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            if ok == 0 {
+                return Ok(op_error(last_os_error()));
+            }
+            let mut info = ServiceDelayedAutoStartInfo {
+                delayed_auto_start: if delayed { 1 } else { 0 },
+            };
+            let ok = unsafe {
+                ChangeServiceConfig2W(
+                    service.0,
+                    3,
+                    &mut info as *mut ServiceDelayedAutoStartInfo as *mut c_void,
+                )
+            };
+            if ok == 0 {
+                return Ok(op_error(last_os_error()));
+            }
+            match query_start_mode(&service) {
+                Ok(mode) if mode == service_mode_name(start_type, delayed) => Ok(OpResult {
+                    ok: true,
+                    error: None,
+                }),
+                _ => Ok(op_error(
+                    "Service start mode could not be verified after the change".into(),
+                )),
+            }
+        }
+        ServiceAction::Delete => {
+            let service = match open_service(&manager, &name, SERVICE_DELETE) {
+                Ok(service) => service,
+                Err(error) => return Ok(op_error(error)),
+            };
+            let ok = unsafe { DeleteService(service.0) };
+            if ok == 0 {
+                let error = last_os_error();
+                // ERROR_SERVICE_MARKED_FOR_DELETE (1072): the service is
+                // already on its way out, which is the requested end state.
+                if error.contains("1072") {
+                    return Ok(OpResult {
+                        ok: true,
+                        error: None,
+                    });
+                }
+                return Ok(op_error(error));
+            }
+            Ok(OpResult {
+                ok: true,
+                error: None,
+            })
+        }
+    }
+}
+
+fn service_mode_name(start_type: u32, delayed: bool) -> String {
+    match start_type {
+        0 => "boot",
+        1 => "system",
+        2 => {
+            if delayed {
+                "delayed-auto"
+            } else {
+                "auto"
+            }
+        }
+        3 => "demand",
+        4 => "disabled",
+        _ => "unknown",
+    }
+    .to_string()
+}
+
+// --- admin_check ------------------------------------------------------------------
+
+/// True when the app runs with an elevated token: the same fact
+/// `net session` reported to the core.
+pub fn admin_check() -> bool {
+    broker::is_elevated().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod typed_tests {
+    use super::*;
+
+    #[test]
+    fn protected_key_port_matches_core_cases() {
+        assert!(is_protected_key(r"HKLM\SOFTWARE\Microsoft\Windows"));
+        assert!(is_protected_key(
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+        ));
+        assert!(!is_protected_key(
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SomeApp"
+        ));
+        assert!(!is_protected_key(
+            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"
+        ));
+        assert!(is_protected_key(r"HKLM\SOFTWARE\Classes\CLSID"));
+        assert!(!is_protected_key(
+            r"HKLM\SOFTWARE\Classes\CLSID\{11111111-2222-3333-4444-555555555555}"
+        ));
+        assert!(is_protected_key(r"HKLM\SOFTWARE\Policies\Microsoft"));
+        assert!(!is_protected_key(r"HKCU\Software\Purgeon"));
+        assert!(is_protected_key(r"HKLM\HARDWARE\DEVICEMAP"));
+    }
+
+    #[test]
+    fn typed_value_text_forms_round_trip() {
+        let dword = parse_typed_value("REG_DWORD", "-1").expect("dword");
+        assert_eq!(
+            render_value(&dword),
+            ("DWord".to_string(), "-1".to_string())
+        );
+        let qword = parse_typed_value("REG_QWORD", "18446744073709551615").expect("qword");
+        assert_eq!(qword.bytes, u64::MAX.to_le_bytes().to_vec());
+        let multi = parse_typed_value("REG_MULTI_SZ", "one\\0two").expect("multi");
+        assert_eq!(
+            render_value(&multi),
+            ("MultiString".to_string(), "one\\0two".to_string())
+        );
+        let binary = parse_typed_value("REG_BINARY", "0200").expect("binary");
+        assert_eq!(
+            render_value(&binary),
+            ("Binary".to_string(), "0200".to_string())
+        );
+        assert!(parse_typed_value("REG_DWORD", "4294967296").is_err());
+        assert!(parse_typed_value("REG_BINARY", "abc").is_err());
+        assert!(parse_typed_value("REG_LINK", "x").is_err());
+    }
+
+    #[test]
+    fn reg_text_round_trips_through_the_parser() {
+        let text = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Purgeon]\r\n\"Name\"=\"va\\\\l\\\"ue\"\r\n\"Count\"=dword:0000002a\r\n\"Blob\"=hex:01,02,\\\r\n  03\r\n@=\"default\"\r\n";
+        let sections = parse_reg_text(text).expect("parse");
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].values.len(), 4);
+        let count = sections[0].values[1].1.as_ref().expect("count value");
+        assert_eq!(render_value(count), ("DWord".to_string(), "42".to_string()));
+        let blob = sections[0].values[2].1.as_ref().expect("blob value");
+        assert_eq!(blob.bytes, vec![1, 2, 3]);
+        assert!(key_within(
+            r"HKLM\SYSTEM\CurrentControlSet\Services\X",
+            r"HKLM\SYSTEM\CurrentControlSet\Services\X"
+        )
+        .expect("within"));
+        assert!(key_within(
+            r"HKLM\SYSTEM\ControlSet001\Services\X",
+            r"HKLM\SYSTEM\CurrentControlSet\Services\X"
+        )
+        .expect("within alias"));
+        assert!(!key_within(
+            r"HKLM\SYSTEM\CurrentControlSet\Services\Y",
+            r"HKLM\SYSTEM\CurrentControlSet\Services\X"
+        )
+        .expect("outside"));
+    }
+
+    #[test]
+    fn key_paths_are_validated() {
+        assert_eq!(
+            short_key(r"HKEY_LOCAL_MACHINE\SOFTWARE\X").expect("long hive"),
+            r"HKLM\SOFTWARE\X"
+        );
+        assert!(short_key(r"HKU\.DEFAULT\X").is_err());
+        assert!(short_key(r"HKLM\SOFTWARE\..\X").is_err());
+        assert!(short_key("HKLM\\SOFTWARE\\X/Y").is_err());
+    }
+}

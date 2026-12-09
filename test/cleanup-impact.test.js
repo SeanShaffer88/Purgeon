@@ -31,12 +31,12 @@ function host({ ownership = { programs: [], shared: [] }, entries = [], tasks = 
       }
       if (script.includes('qprotection') && !script.includes('managedServices')) return 'OK';
       if (script.includes('Get-NetFirewallRule')) return '[true]';
-      if (script.includes('GetValueKind')) return JSON.stringify([{ path: 'HKCU\\Software\\Fixture', name: 'Setting' }]);
       assert.match(script, /managedServices/);
       reads.integrations++;
       if (integrationFailure) throw new Error('integration inventory denied');
       return JSON.stringify(entries);
     },
+    registryQuery: async ({ names }) => ({ exists: true, values: (names || []).map((name) => ({ name, valueKind: 'String', data: 'x' })) }),
     taskInventory: async () => {
       reads.tasks++;
       if (taskFailure) throw new Error('native task inventory denied');

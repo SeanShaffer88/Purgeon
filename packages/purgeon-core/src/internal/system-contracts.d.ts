@@ -50,6 +50,16 @@ export interface SystemAdapter {
   releaseRecoveryLease(token: string): Promise<void>;
   runPS(script: string, input?: string, timeoutMs?: number, recoveryToken?: string): Promise<string>;
   exec(file: string, args: string[], recoveryToken?: string): Promise<{ ok: boolean; code: number; stdout: string; stderr: string }>;
+  registryQuery(request: { key: string; names?: string[] | null }): Promise<{ exists: boolean; values: { name: string; valueKind: string; data: string }[] }>;
+  prepareRegistryWrite(request: { action: 'setValue'; key: string; name: string | null; valueType: string; data: string } | { action: 'deleteValue'; key: string; name: string | null } | { action: 'deleteKey'; key: string } | { action: 'createKey'; key: string }): Promise<{ id: string; summary: string; prior: unknown }>;
+  executeRegistryWrite(planId: string, recoveryToken?: string): Promise<{ ok: boolean; error: string | null }>;
+  prepareRegistryExport(request: { key: string; file: string }): Promise<{ id: string; summary: string; prior: unknown }>;
+  executeRegistryExport(planId: string): Promise<{ ok: boolean; error: string | null }>;
+  prepareRegistryImport(request: { key: string; file: string }): Promise<{ id: string; summary: string; prior: unknown }>;
+  executeRegistryImport(planId: string, recoveryToken?: string): Promise<{ ok: boolean; error: string | null }>;
+  prepareServiceConfig(request: { action: 'setStartMode'; name: string; mode: string } | { action: 'delete'; name: string }): Promise<{ id: string; summary: string; prior: unknown }>;
+  executeServiceConfig(planId: string, recoveryToken?: string): Promise<{ ok: boolean; error: string | null }>;
+  adminCheck(): Promise<boolean>;
   currentUserSid?(): Promise<string>;
   copyFile(source: string, target: string): Promise<number>;
   observeTransferTarget(target: TransferTarget): Promise<TransferState>;

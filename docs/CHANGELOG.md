@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Changed
+- Registry, service and elevation work now runs through typed native operations. The core no longer starts reg.exe, sc.exe or net.exe. The generic exec command no longer accepts those three names. Results, error text and file outcomes stay the same.
+
 ## 1.6.5 - 2026-12-08
 
 ### Fixed

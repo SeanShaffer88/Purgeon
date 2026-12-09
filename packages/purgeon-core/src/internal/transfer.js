@@ -10,7 +10,8 @@
 // Services, scheduled tasks and drivers are not included; reinstall a program that needs them.
 import { sys, homeDir, env } from './sys.js';
 import * as path from './winpath.js';
-import { runPS, runPSJson, reg, psq } from './shell.js';
+import { runPS, runPSJson, psq } from './shell.js';
+import * as registry from './registry.js';
 import { isProtected, isProtectedKey } from './paths.js';
 import { detect } from './installers.js';
 import { validateTarget, validateRegistryText } from './import-policy.js';
@@ -356,10 +357,10 @@ export async function restore(file, numbers, { replace = false } = {}) {
     // An existing key is exported first, so undo can put it back exactly.
     const before = path.join(dir, `before-${++k}.reg`);
     const original = await observe({ kind: 'key', path: i.target });
-    const queried = await reg(['query', i.target]);
+    const queried = await registry.queryKey(i.target);
     const existed = queried.ok;
     if (!existed && !/unable to find|cannot find|not found/i.test(queried.stderr)) throw new Error(`Cannot determine whether ${i.target} exists; restore stopped before mutation`);
-    if (existed && !(await reg(['export', i.target, before, '/y'])).ok) throw new Error(`Could not back up ${i.target}; restore stopped before mutation`);
+    if (existed && !(await registry.exportKey(i.target, before)).ok) throw new Error(`Could not back up ${i.target}; restore stopped before mutation`);
     const evidence = existed ? await evidenceHash(await readUndoExport(before, i.target)) : null;
     if (existed !== original.exists || !sameState(await observe({ kind: 'key', path: i.target }), original)) throw new Error('Registry key changed while its original undo evidence was captured');
     const regFile = path.join(dir, `restore-${k}.reg`);
@@ -368,7 +369,7 @@ export async function restore(file, numbers, { replace = false } = {}) {
     await checkpoint();
     // reg.exe imports UTF-16 files only.
     await runPS(`[IO.File]::WriteAllText(${psq(regFile)}, [Console]::In.ReadToEnd(), [Text.Encoding]::Unicode)`, { input: approvedText });
-    const r = await reg(['import', regFile]);
+    const r = await registry.importKey(i.target, regFile);
     if (!r.ok) throw new Error(`Registry import did not complete. Its recovery journal is retained: ${r.stderr}`);
     const expected = await observe({ kind: 'key', path: i.target });
     if (!expected.exists) throw new Error('Restored registry key could not be verified');
@@ -396,7 +397,7 @@ export async function restore(file, numbers, { replace = false } = {}) {
     validateTarget(i.target, 'value');
     record.inFlight = { kind: 'value', path: i.target, name: i.name, old: old[0] || null };
     await checkpoint();
-    const r = await reg(['add', i.target, ...(i.name ? ['/v', i.name] : ['/ve']), '/t', REG_TYPE[i.valueKind] || 'REG_SZ', '/d', data, '/f']);
+    const r = await registry.setValue(i.target, i.name, REG_TYPE[i.valueKind] || 'REG_SZ', data);
     if (!r.ok) throw new Error(`Registry write did not complete. Its recovery journal is retained: ${r.stderr}`);
     const expected = await observe({ kind: 'value', path: i.target, name: i.name });
     if (!expected.exists) throw new Error('Restored registry value could not be verified');
@@ -668,15 +669,15 @@ export async function undo(id) {
               // This guard narrows external-writer races; registry commands are not a CAS.
               if (!sameState(await observe(target), before)) throw new Error('Undo conflict: registry changed before mutation');
               let result;
-              if (item.phase === 'clear') result = await reg(['delete', item.path, '/f']);
+              if (item.phase === 'clear') result = await registry.deleteKey(item.path);
               else if (item.phase === 'import') {
                 const key = record.keys.find((key) => key.path.toLowerCase() === item.path.toLowerCase());
                 result = await sys.importTransferRegistryExport(lease, exports.get(key.before).id);
               } else {
                 const value = record.values.find((value) => value.path.toLowerCase() === item.path.toLowerCase() && value.name === item.name);
                 result = value.old
-                  ? await reg(['add', item.path, ...(item.name ? ['/v', item.name] : ['/ve']), '/t', REG_TYPE[value.old.kind], '/d', value.old.data, '/f'])
-                  : await reg(['delete', item.path, ...(item.name ? ['/v', item.name] : ['/ve']), '/f']);
+                  ? await registry.setValue(item.path, item.name, REG_TYPE[value.old.kind], value.old.data)
+                  : await registry.deleteValue(item.path, item.name);
               }
               if (!result.ok) throw new Error(result.stderr || 'Registry undo did not complete');
               if (!sameState(await observe(target), goal)) throw new Error('Registry undo outcome differs from the recorded goal; manual review is required');

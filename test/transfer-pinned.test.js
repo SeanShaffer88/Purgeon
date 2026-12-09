@@ -8,14 +8,16 @@ const original=`Windows Registry Editor Version 5.00\r\n\r\n[${key}]\r\n"Name"="
 const changed=original.replace('original','replaced');
 function fixture(options={}) {
   const record=options.record??addPlan({id,complete:true,pending:[],dirs:[],files:[],keys:[{path:key,before:'before-1.reg'}],values:[],replaced:[]},()=>original);
-  let disk=JSON.stringify(record), bytes=original, imported, writes=0, nextPin=0;
+  let disk=JSON.stringify(record), bytes=original, imported, writes=0, nextPin=0, pinnedRequest=null;
   const current=new Map(record.undoPlan.items.map(item=>[identityKey(item),structuredClone(item.expected)]));
   const calls=[], pins=new Map();
   setSys({info:{dataDir:root,home:'C:\\Users\\PinnedTester',env:{}},makeDir:async()=>{},acquireTransferUndo:async()=> 'lease',releaseTransferUndo:async()=>{calls.push('release');pins.clear();},readText:async()=>disk,writeTextAtomic:async(_p,text)=>{writes++;if(options.failWrite?.(JSON.parse(text),writes))throw Error('checkpoint denied');disk=text;},observeTransferTarget:async(target)=>structuredClone(current.get(identityKey(target))??absent()),
     runPS:async()=>JSON.stringify({text:bytes}),
     pinTransferRegistryExport:async(_lease,name)=>{calls.push('pin');if(options.pinFailure)throw Error('Pin denied');const target=record.keys.find(item=>item.before===name)?.path;const pin={id:(++nextPin).toString(16).padStart(32,'0'),text:options.invalidText??(target===key?bytes:original.replace(key,target)),target};pins.set(pin.id,pin);return options.response===undefined?{id:pin.id,text:pin.text}:options.response;},
     importTransferRegistryExport:async(_lease,pin)=>{const held=pins.get(pin);if(!held)throw Error('Unknown pin');pins.delete(pin);calls.push('native-import');if(options.importFailure)throw Error('Native importer failed');if(options.replaceAtImport)bytes=changed;imported=held.text;const item=record.undoPlan.items.find(item=>item.path===held.target);current.set(identityKey(item),structuredClone(item.goal));if(options.importAfter)throw Error('Native response lost');return {ok:options.unconfirmed?false:true};},
-    exec:async(_exe,args)=>{calls.push(args[0]);if(args[0]==='delete'){const item=record.undoPlan.items.find(item=>item.path===args[1]);current.set(identityKey(item),absent());}if(args[0]==='import'){bytes=changed;imported=bytes;current.set(identityKey(record.undoPlan.items[0]),structuredClone(record.undoPlan.items[0].goal));}return {ok:true,stderr:'',stdout:''};}
+    exec:async(_exe,args)=>{calls.push(args[0]);if(args[0]==='delete'){const item=record.undoPlan.items.find(item=>item.path===args[1]);current.set(identityKey(item),absent());}if(args[0]==='import'){bytes=changed;imported=bytes;current.set(identityKey(record.undoPlan.items[0]),structuredClone(record.undoPlan.items[0].goal));}return {ok:true,stderr:'',stdout:''};},
+    prepareRegistryWrite:async(request)=>{pinnedRequest=request;return {id:'pinned-plan',summary:'',prior:null};},
+    executeRegistryWrite:async()=>{calls.push('delete');const item=record.undoPlan.items.find(item=>item.path===pinnedRequest?.key);current.set(identityKey(item),absent());return {ok:true,error:null};}
   });
   return {calls,run:async()=>{await transfer.setRoot(root);return transfer.undo(id);},imported:()=>imported,disk:()=>JSON.parse(disk),options,pins};
 }

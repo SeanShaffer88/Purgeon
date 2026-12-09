@@ -4,7 +4,8 @@
 // - shell extensions (…\shellex\ContextMenuHandlers) are switched off by listing them in Windows'
 //   "Shell Extensions\Blocked" list (administrator only).
 // Windows' own entries (programs in the Windows folder) are not listed.
-import { runPSJson, reg } from './shell.js';
+import { runPSJson } from './shell.js';
+import * as registry from './registry.js';
 
 const PLACES = [
   ['*', 'Files'],
@@ -72,11 +73,11 @@ export async function list() {
 export async function set(entry, enable) {
   if (entry.type === 'verb') {
     if (!/\\shell\\[^\\]+$/i.test(entry.key) || !/^HKEY_(CURRENT_USER\\Software|LOCAL_MACHINE\\SOFTWARE)\\Classes\\/i.test(entry.key)) throw new Error('Not a context menu entry.');
-    const r = enable ? await reg(['delete', entry.key, '/v', 'LegacyDisable', '/f']) : await reg(['add', entry.key, '/v', 'LegacyDisable', '/t', 'REG_SZ', '/d', '', '/f']);
+    const r = enable ? await registry.deleteValue(entry.key, 'LegacyDisable') : await registry.setValue(entry.key, 'LegacyDisable', 'REG_SZ', '');
     if (!r.ok && !(enable && /unable to find/i.test(r.stderr))) throw new Error(/access is denied/i.test(r.stderr) ? `"${entry.name}" is set for all users and needs administrator rights.` : r.stderr.trim());
   } else {
     if (!/^\{[0-9a-f-]{36}\}$/i.test(entry.clsid || '')) throw new Error('Not a shell extension.');
-    const r = enable ? await reg(['delete', BLOCKED, '/v', entry.clsid, '/f']) : await reg(['add', BLOCKED, '/v', entry.clsid, '/t', 'REG_SZ', '/d', `${entry.name} (turned off by Purgeon)`, '/f']);
+    const r = enable ? await registry.deleteValue(BLOCKED, entry.clsid) : await registry.setValue(BLOCKED, entry.clsid, 'REG_SZ', `${entry.name} (turned off by Purgeon)`);
     if (!r.ok && !(enable && /unable to find/i.test(r.stderr))) throw new Error(/access is denied/i.test(r.stderr) ? 'Shell extensions are turned off for all users and need administrator rights.' : r.stderr.trim());
   }
   return { ...entry, enabled: enable };
