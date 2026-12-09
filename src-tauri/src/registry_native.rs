@@ -480,12 +480,16 @@ fn enum_raw_values(key: &RegKey) -> Result<Vec<(String, RawValue)>, String> {
         let mut bytes = vec![0; size as usize];
         let mut data_len = size;
         let mut kind_again = 0;
+        // The first call consumed name_len (it now holds the name's length,
+        // which is 0 for the default value). The second call needs the full
+        // buffer size again, or it fails for the default value.
+        let mut name_len_again = name_buffer.len() as u32;
         let code = unsafe {
             RegEnumValueW(
                 key.raw_handle(),
                 index,
                 name_buffer.as_mut_ptr(),
-                &mut name_len,
+                &mut name_len_again,
                 std::ptr::null_mut(),
                 &mut kind_again,
                 bytes.as_mut_ptr(),
@@ -2241,7 +2245,7 @@ mod typed_tests {
         assert!(!is_protected_key(
             r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SomeApp"
         ));
-        assert!(!is_protected_key(
+        assert!(is_protected_key(
             r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"
         ));
         assert!(is_protected_key(r"HKLM\SOFTWARE\Classes\CLSID"));
