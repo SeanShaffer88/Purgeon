@@ -1375,6 +1375,103 @@ fn persist_uncertain(
         Err(record_error) => format!("{error}. Recovery-result write also failed ({record_error}); the previously persisted intent/capture remains unresolved"),
     }
 }
+fn confirmation_text(envelope: &Envelope) -> Result<String, String> {
+    Ok(match &envelope.operation {
+        ResolvedOperation::Clear => format!("Clear event channel {}?\n\nWindows will save and clear it in one operation. A protected EVTX capture is retained. Cleared events cannot be put back into the active channel. No automatic retry or rollback is performed.", envelope.before.name),
+        ResolvedOperation::SetEnabled { enabled } => format!("{} event channel {}?\n\nCurrent enabled state: {}\nRequested state: {}\nThe before-state and any uncertain outcome are retained. Review errors before attempting another operation.", if *enabled { "Enable" } else { "Disable" }, envelope.before.name, envelope.before.enabled()?, enabled),
+        ResolvedOperation::Export => format!("Export event channel {}?\n\nA protected EVTX capture will be made and then copied to the destination selected in Purgeon's native save dialog. Existing destination files are never overwritten. Failed delivery retains the capture.", envelope.before.name),
+        // Acknowledgements are completed by the recovery review path at the
+        // top of perform(); one reaching this match is a routing error, not a
+        // confirmation prompt. Return an error instead of panicking: the
+        // release profile aborts on panic, which would kill the process
+        // mid-operation.
+        ResolvedOperation::AcknowledgeObserved { .. } => {
+            return Err(
+                "Acknowledge operation does not start an event action; it is completed by recovery review"
+                    .into(),
+            )
+        }
+    })
+}
+fn execute_operation(
+    envelope: &Envelope,
+    executor: &mut impl EventExecutor,
+    journal: &mut Journal,
+    key: &str,
+    deliver: &mut impl FnMut(&ArtifactInfo) -> Result<(), String>,
+) -> Result<OperationResult, String> {
+    Ok(match &envelope.operation {
+        ResolvedOperation::Clear | ResolvedOperation::Export => {
+            let artifact = match executor.capture(envelope) {
+                Ok(artifact) => artifact,
+                Err(error) => return Err(persist_uncertain(executor, journal, &error, false)),
+            };
+            journal.artifact = Some(artifact.clone());
+            if executor.config(&envelope.before.name).as_ref() != Ok(&envelope.before) {
+                return Err(persist_uncertain(
+                    executor,
+                    journal,
+                    "Event channel configuration changed or became unreadable after capture",
+                    false,
+                ));
+            }
+            if matches!(envelope.operation, ResolvedOperation::Export) {
+                journal.state = JournalState::DeliveryPending;
+                executor.persist(journal)?;
+                if let Err(error) = deliver(&artifact) {
+                    return Err(persist_uncertain(
+                        executor,
+                        journal,
+                        &format!(
+                            "Capture succeeded but delivery failed: {error}. EVTX retained at {}",
+                            artifact.path
+                        ),
+                        true,
+                    ));
+                }
+                OperationResult::Export {
+                    ok: true,
+                    path: String::new(),
+                    journal_id: key.into(),
+                }
+            } else {
+                OperationResult::Clear {
+                    ok: true,
+                    backup: artifact.path,
+                    journal_id: key.into(),
+                }
+            }
+        }
+        ResolvedOperation::SetEnabled { enabled } => {
+            if let Err(error) = executor.set_enabled(&envelope.before.name, *enabled) {
+                return Err(persist_uncertain(executor, journal, &error, false));
+            }
+            let mut expected = envelope.before.clone();
+            expected.properties[0] = logs::Property::Boolean(*enabled);
+            if executor.config(&envelope.before.name).as_ref() != Ok(&expected) {
+                return Err(persist_uncertain(
+                    executor,
+                    journal,
+                    "Windows channel configuration does not match the requested enabled state",
+                    false,
+                ));
+            }
+            OperationResult::SetEnabled {
+                ok: true,
+                previous_enabled: envelope.before.enabled()?,
+                journal_id: key.into(),
+            }
+        }
+        // See confirmation_text: a misrouted acknowledgement is an error,
+        // never a panic.
+        ResolvedOperation::AcknowledgeObserved { .. } => {
+            return Err(
+                "Acknowledge operation does not execute an event action; it is completed by recovery review"
+                    .into(),
+            )
+        }
+    })
+}
 fn perform(
     envelope: &Envelope,
     executor: &mut impl EventExecutor,
@@ -1425,12 +1522,7 @@ fn perform(
     if executor.config(&envelope.before.name)? != envelope.before {
         return Err("Event channel configuration changed since preparation".into());
     }
-    let explanation = match &envelope.operation {
-        ResolvedOperation::Clear => format!("Clear event channel {}?\n\nWindows will save and clear it in one operation. A protected EVTX capture is retained. Cleared events cannot be put back into the active channel. No automatic retry or rollback is performed.", envelope.before.name),
-        ResolvedOperation::SetEnabled { enabled } => format!("{} event channel {}?\n\nCurrent enabled state: {}\nRequested state: {}\nThe before-state and any uncertain outcome are retained. Review errors before attempting another operation.", if *enabled { "Enable" } else { "Disable" }, envelope.before.name, envelope.before.enabled()?, enabled),
-        ResolvedOperation::Export => format!("Export event channel {}?\n\nA protected EVTX capture will be made and then copied to the destination selected in Purgeon's native save dialog. Existing destination files are never overwritten. Failed delivery retains the capture.", envelope.before.name),
-        ResolvedOperation::AcknowledgeObserved { .. } => unreachable!(),
-    };
+    let explanation = confirmation_text(envelope)?;
     executor.confirm(&explanation)?;
     check_authorization(envelope)?;
     if executor.config(&envelope.before.name)? != envelope.before {
@@ -1455,70 +1547,7 @@ fn perform(
         previous_archive_id: None,
     };
     executor.persist(&journal)?;
-    let result = match &envelope.operation {
-        ResolvedOperation::Clear | ResolvedOperation::Export => {
-            let artifact = match executor.capture(envelope) {
-                Ok(artifact) => artifact,
-                Err(error) => return Err(persist_uncertain(executor, &mut journal, &error, false)),
-            };
-            journal.artifact = Some(artifact.clone());
-            if executor.config(&envelope.before.name).as_ref() != Ok(&envelope.before) {
-                return Err(persist_uncertain(
-                    executor,
-                    &mut journal,
-                    "Event channel configuration changed or became unreadable after capture",
-                    false,
-                ));
-            }
-            if matches!(envelope.operation, ResolvedOperation::Export) {
-                journal.state = JournalState::DeliveryPending;
-                executor.persist(&journal)?;
-                if let Err(error) = deliver(&artifact) {
-                    return Err(persist_uncertain(
-                        executor,
-                        &mut journal,
-                        &format!(
-                            "Capture succeeded but delivery failed: {error}. EVTX retained at {}",
-                            artifact.path
-                        ),
-                        true,
-                    ));
-                }
-                OperationResult::Export {
-                    ok: true,
-                    path: String::new(),
-                    journal_id: key,
-                }
-            } else {
-                OperationResult::Clear {
-                    ok: true,
-                    backup: artifact.path,
-                    journal_id: key,
-                }
-            }
-        }
-        ResolvedOperation::SetEnabled { enabled } => {
-            if let Err(error) = executor.set_enabled(&envelope.before.name, *enabled) {
-                return Err(persist_uncertain(executor, &mut journal, &error, false));
-            }
-            let mut expected = envelope.before.clone();
-            expected.properties[0] = logs::Property::Boolean(*enabled);
-            if executor.config(&envelope.before.name).as_ref() != Ok(&expected) {
-                return Err(persist_uncertain(
-                    executor,
-                    &mut journal,
-                    "Windows channel configuration does not match the requested enabled state",
-                    false,
-                ));
-            }
-            OperationResult::SetEnabled {
-                ok: true,
-                previous_enabled: envelope.before.enabled()?,
-                journal_id: key,
-            }
-        }
-        ResolvedOperation::AcknowledgeObserved { .. } => unreachable!(),
-    };
+    let result = execute_operation(envelope, executor, &mut journal, &key, &mut deliver)?;
     journal.state = JournalState::Verified;
     journal.finished_utc = Some(now_ms()?);
     executor.persist(&journal).map_err(|error| format!("Native completion journal could not be saved: {error}. The prior intent/capture remains unresolved; inspect it before retrying"))?;
@@ -2295,6 +2324,34 @@ mod tests {
         assert!(matches!(fake.records[0].state, JournalState::Acknowledged));
         assert_eq!(fake.records[0].error, original.error);
         assert_eq!(fake.records[0].artifact, original.artifact);
+    }
+    #[test]
+    fn acknowledge_variant_in_execution_paths_is_an_error_not_a_panic() {
+        let original = journal(JournalState::Uncertain);
+        let request = envelope(ResolvedOperation::AcknowledgeObserved {
+            journal_id: channel_key(&config().name),
+            expected_transaction: original.transaction_id.clone(),
+        });
+        // The confirmation-text path refuses the variant with a clean error.
+        assert!(confirmation_text(&request)
+            .unwrap_err()
+            .contains("Acknowledge operation"));
+        // The execution path refuses it too, without touching the executor,
+        // the journal, or delivery. Before this fix both paths panicked via
+        // unreachable!(), which aborts the process in the release profile.
+        let mut fake = FakeExecutor::default();
+        let mut record = journal(JournalState::Intent);
+        let key = channel_key(&config().name);
+        assert!(
+            execute_operation(&request, &mut fake, &mut record, &key, &mut |_| panic!(
+                "acknowledgement never delivers"
+            ))
+            .unwrap_err()
+            .contains("Acknowledge operation")
+        );
+        assert!(fake.calls.is_empty());
+        assert!(fake.records.is_empty());
+        assert!(matches!(record.state, JournalState::Intent));
     }
     #[test]
     fn completion_persistence_failure_never_reports_success() {

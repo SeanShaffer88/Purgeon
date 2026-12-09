@@ -13,7 +13,7 @@ import { runPS, runPSJson } from './shell.js';
 import { record } from './history.js';
 import * as restorepoint from './restorepoint.js';
 
-const note = (entry) => record(entry).catch(() => {});
+const note = (entry) => record(entry).catch(() => { /* Best effort: history bookkeeping; the reported result stands. */ });
 const vss = async (args) => {
   const r = await sys.exec('vssadmin.exe', args);
   if (!r.ok) throw new Error(((r.stderr || r.stdout || 'vssadmin failed').trim().split('\n').find((l) => l.trim()) || 'vssadmin failed').trim());

@@ -140,7 +140,7 @@ export function createSecuritySoftwareController({ invoke, confirm, confirmRevie
     },
     dispose() {
       alive = false; loadId++; handoffId++; unschedule(timer);
-      if (plan && (!launched || ['prepared', 'downloading', 'verifying'].includes(state.phase))) cancelPlan(plan.id).catch(() => {});
+      if (plan && (!launched || ['prepared', 'downloading', 'verifying'].includes(state.phase))) cancelPlan(plan.id).catch(() => { /* Best effort: dispose is teardown; nothing can act on a failure. */ });
     },
   };
 }

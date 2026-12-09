@@ -22,7 +22,7 @@ async function change(request) {
   const result = await sys.executeDriver(plan.id);
   const recovery = request.kind === 'recover';
   if (!result || result.ok !== true || result.journalId !== plan.id || result.stagedOnly !== recovery || typeof result.detail !== 'string') throw invalid();
-  await record({ type: 'Driver', title: recovery ? 'Verified driver package staged for recovery' : 'Unused driver package removed with verified backup', detail: result.detail, undo: recovery ? null : { channel: 'drivers:recover', arg: { journalId: result.journalId } } }).catch(() => {});
+  await record({ type: 'Driver', title: recovery ? 'Verified driver package staged for recovery' : 'Unused driver package removed with verified backup', detail: result.detail, undo: recovery ? null : { channel: 'drivers:recover', arg: { journalId: result.journalId } } }).catch(() => { /* Best effort: history bookkeeping; the verified result already stands. */ });
   return result;
 }
 export async function deleteDriver(driverId) {

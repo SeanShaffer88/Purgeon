@@ -14,7 +14,7 @@ import { record } from './history.js';
 import { objectResult } from './contracts.js';
 import { sys } from './sys.js';
 
-const note = (entry) => record(entry).catch(() => {});
+const note = (entry) => record(entry).catch(() => { /* Best effort: history bookkeeping; the reported result stands. */ });
 
 // Processes that must never be ended, suspended or reprioritised: Windows
 // cannot run without them, and stopping one blue-screens or signs out.

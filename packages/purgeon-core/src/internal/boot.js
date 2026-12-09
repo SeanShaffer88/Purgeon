@@ -22,7 +22,7 @@ async function change(request, title) {
     type: 'Boot', title,
     detail: 'The native helper checked the current loader and exact settings, recorded the original state, and verified the change. Settings persist across restarts; nothing here restarts the PC. Safe Mode recovery: use Windows Recovery to inspect the correct loader before clearing its safeboot element.',
     undo: request.kind === 'undo' ? null : { channel: 'boot:undo', arg: { journalId: result.journalId } },
-  }).catch(() => {});
+  }).catch(() => { /* Best effort: bookkeeping; the verified result already stands. */ });
   return result;
 }
 
