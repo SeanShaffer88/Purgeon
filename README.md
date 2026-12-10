@@ -1,5 +1,18 @@
 # Purgeon
 
+Uninstall Windows apps and review the files and settings they leave behind. Undo is available for supported changes.
+
+Choose Windows x64 setup or PortableApps. Preview removals first. Recovery depends on the action and on whether its backup or recycled file is still available.
+
+[Downloads](https://github.com/SeanShaffer88/Purgeon/releases)
+
+![Purgeon’s program list](docs/screenshots/main.png)
+
+**First safe step:** Review a proposed cleanup with **Dry Run** before allowing any removal.
+
+<details>
+<summary>Full guide and reference</summary>
+
 ## TL;DR
 
 Purgeon helps you remove Windows programs and inspect what they leave behind.
@@ -17,7 +30,7 @@ It can also:
 - move programs, or a whole PC's worth, to another PC;
 - clean junk files and privacy traces;
 - update programs with winget;
-- manage everything that runs with Windows, and Explorer's right-click menu.
+- review programs and services that start with Windows, and Explorer's right-click menu.
 
 Supported cleanup changes retain recovery records where possible. Undo depends on the operation, an intact backup, and (for recycled files) continued Recycle Bin availability; irreversible actions and uncertain outcomes need separate review.
 
@@ -118,7 +131,7 @@ The menu bar is also the window’s title bar: drag its empty middle to move the
 
 **Choosing what to remove**
 - Every item shows its **ownership evidence**. Name-only matches and unattributed snapshot changes start unchecked. Internal ranking scores are selection heuristics, not measured probabilities.
-- Publisher folders count only when named exactly after the publisher, so removing one Google program never offers another's folders.
+- Publisher-folder matches require an exact name. Review ownership before removing a shared folder.
 - **Force** (`Shift+Del`) handles programs whose uninstaller is broken or missing.
 - **Rescue Broken Uninstall** reinstalls the program through winget over the existing copy, which puts a working uninstaller back, then uninstalls it normally.
 - **Analyze Leftovers** (`Ctrl+L`) shows what belongs to a program without uninstalling it.
@@ -178,8 +191,8 @@ Follow the vendor's interactive instructions. Purgeon supplies no silent or forc
   1. takes a snapshot of the file system and registry;
   2. runs your installer;
   3. takes a second snapshot;
-  4. records every folder, file, registry key, registry value and service that was added.
-- **Live tracking:** run as administrator, it also follows the installer with Windows' own event tracing. It records every file and registry change by the installer, the programs it starts and Windows Installer, as it happens and at any depth. Temporary files and Windows' bookkeeping are left out.
+  4. records additions in the monitored folders and registry locations.
+- **Live tracking:** run as administrator, it also follows the installer with Windows' own event tracing. It records file and registry changes that the live scan can observe and attribute to the installer or its related processes. Temporary files and Windows' bookkeeping are left out.
 - **Changed settings:** existing settings the installer changed (a file association, a replaced Run entry) are recorded and put back when you uninstall.
 - **Monitored Programs** (`Ctrl+3`) lists the recordings. Uninstalling one removes exactly what its installation created.
 - Select one recording and choose **Compare Recording…** to review it alongside another saved session. The comparison shows targets observed in each recording, metadata differences and changed-file counts. The version stamp describes the installer file. Installed versions and capture completeness are unknown. Very large recordings and result groups show their comparison limits.
@@ -203,7 +216,7 @@ Follow the vendor's interactive instructions. Purgeon supplies no silent or forc
 
 - **Tools › Trial Installs** lets you try a program and review and undo its recorded changes where recovery data is available.
 - A snapshot is taken, the installer runs, and you use the program for as long as you like.
-- **Try Over** removes everything added since the snapshot, including what the program created while you tried it, and puts changed settings back. You review the full list first, and everything removed is backed up.
+- **Try Over** shows items the snapshot can identify for cleanup and settings it can restore. Review the list and the available recovery option for each item before you continue.
 - **Keep It** ends the trial and keeps the program.
 - Close other programs during a trial: anything else that changes is part of the trial too.
 
@@ -260,7 +273,7 @@ From there, **Uninstall** and **Analyze Leftovers** are one click away.
   - **My settings only**: for a PC where the program is already installed.
 - **What counts as what:** each item is marked as part of the program (install folders, shortcuts, machine-wide settings, the uninstall entry) or as your settings (AppData, documents, per-user registry). Nothing on this PC changes.
 - **Restoring:** **Tools › Restore a Program Backup** restores it on any PC. Paths in the old user profile and the old user's registry settings are moved to the new user.
-- **Safety:** a restore never overwrites existing folders or files. Existing registry keys are saved before anything is merged into them, and the whole restore can be undone.
+- **Safety:** a restore never overwrites existing folders or files. Existing registry keys are saved before anything is merged into them, and Undo is available only for supported changes.
 - **Limits:**
   - Services, scheduled tasks and drivers are not included.
   - Programs installed by Windows Installer run after a restore, but need their installer to repair or update them later; the restore says so.
@@ -471,7 +484,7 @@ It never uninstalls anything and never runs the permanent Windows clean-ups. Eac
 - scheduled tasks are exported to XML, and firewall rules and service definitions are saved;
 - files go to the Recycle Bin.
 
-**Undo:** **Tools › Change History** (`Ctrl+H`) lists every change and undoes it with a double-click. **Tools › Backups** (`Ctrl+4`) restores any removal. After a removal, the report has an **Undo** button.
+**Undo:** **Tools › Change History** (`Ctrl+H`) lists recorded changes and offers Undo for supported items. **Tools › Backups** (`Ctrl+4`) can restore supported removals when the backup is still available. After a removal, the report has an **Undo** button.
 
 **Checks before anything is deleted:**
 - Purgeon never offers drive roots, the Windows folder, your profile folder, install roots, or generic folders such as `Microsoft` or `Common Files`.
@@ -668,3 +681,5 @@ Uninstalling software changes your system, so review what is selected before del
 ## License
 
 [MIT](LICENSE)
+
+</details>
