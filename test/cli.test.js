@@ -4,6 +4,8 @@ import { parseCliArgs } from '../src/cli-args.js';
 import { runCli } from '../src/cli.js';
 import { setSys } from '../src/backend/sys.js';
 import * as snapshots from '../src/backend/snapshots.js';
+import * as backups from '../src/backend/backups.js';
+import * as maintenance from '../src/backend/maintenance.js';
 import { createNodeSys } from './node-sys.js';
 
 const invalid = [
@@ -275,4 +277,58 @@ test('--history, --archive and --timeline dispatch and print their lists', async
   await runCli(['--timeline'], init);
   assert.match(output, /Removed: Old App|Nothing recorded yet/);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('--maintenance preview prints the shared safety summary and JSON result without writes', async () => {
+  const dataDir = `C:\\MaintenanceCLI\\${Date.now()}`;
+  const backupRoot = `${dataDir}\\backups`;
+  const output = [];
+  const exits = [];
+  const manifests = [
+    { id: 'older', title: 'Cleanup', created: '2020-01-01T00:00:00.000Z', complete: true, entries: [] },
+  ];
+  manifests.push({
+    id: 'newer', title: 'Cleanup', created: '2026-12-09T00:00:00.000Z', complete: true, entries: [],
+  });
+  const files = new Map([
+    [`${dataDir}\\settings.json`, JSON.stringify({ maintenance: { snapshot: false, junk: [] }, backupMaxDays: 1 })],
+    ...manifests.map((manifest) => [`${backupRoot}\\${manifest.id}\\manifest.json`, JSON.stringify(manifest)]),
+  ]);
+  const before = [...files];
+  setSys({
+    info: { dataDir, env: {} },
+    makeDir: async () => {},
+    readDir: async (target) => {
+      if (target === backupRoot) return manifests.map(({ id }) => ({ name: id, dir: true, file: false, link: false }));
+      if (manifests.some(({ id }) => target === `${backupRoot}\\${id}`)) return [{ name: 'manifest.json', dir: false, file: true, link: false }];
+      return [];
+    },
+    readText: async (target) => {
+      if (files.has(target)) return files.get(target);
+      throw new Error(`Missing fixture file ${target}`);
+    },
+    readOptionalText: async (target) => files.get(target) ?? null,
+    stat: async (target) => files.has(target) ? { modified: 1, dir: false, size: files.get(target).length } : null,
+    listJunk: async () => [],
+    print: async (text) => { output.push(text); },
+    quit: async (code) => { exits.push(code); },
+  });
+  await backups.setRoot(backupRoot);
+  await maintenance.setRoot(`${dataDir}\\reports`);
+  const initialize = async () => {};
+
+  await runCli(['--maintenance', '--preview'], initialize);
+  assert.equal(exits.pop(), 0);
+  assert.match(output.join(''), /Maintenance preview — nothing changed/);
+  assert.match(output.join(''), /Would recycle 0; permanently prune 1/);
+  assert.match(output.join(''), /Cleanup — Older than the 1-day backup limit/);
+
+  output.length = 0;
+  await runCli(['--maintenance', '--preview', '--json'], initialize);
+  assert.equal(exits.pop(), 0);
+  const wrapped = JSON.parse(output.join('').trim());
+  assert.equal(wrapped.ok, true);
+  assert.equal(wrapped.output.summary.wouldPrune, 1);
+  assert.equal(wrapped.output.results[0].recovery.kind, 'none');
+  assert.deepEqual([...files], before);
 });

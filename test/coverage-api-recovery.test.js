@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as leftovers from '../packages/purgeon-core/src/features/leftovers.js';
 import * as backups from '../packages/purgeon-core/src/features/backups.js';
 import * as history from '../packages/purgeon-core/src/features/history.js';
+import * as maintenance from '../packages/purgeon-core/src/features/maintenance.js';
 import { api } from '../src/backend/api.js';
 import { createCoverageApiFixture } from './coverage-api-fixture.js';
 
@@ -221,7 +222,7 @@ test('restore cancellation stops between entries while retaining the sealed reco
 });
 
 test('maintenance preview returns the shared summary without snapshots or mutations', async () => {
-  const result = await api.invoke('maintenance:preview', { snapshot: true, junk: [] });
+  const result = await maintenance.preview({ snapshot: true, junk: [] });
   assert.equal(result.readOnly, true);
   assert.equal(result.snapshot.selected, true);
   assert.deepEqual(result.summary, {
