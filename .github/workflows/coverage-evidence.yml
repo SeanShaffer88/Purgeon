@@ -1,0 +1,257 @@
+name: Manual coverage evidence
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  coverage-evidence:
+    if: github.event.pull_request.number == 128
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 26.13.0
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.99.0
+          targets: x86_64-pc-windows-msvc
+          components: llvm-tools-preview
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Collect Node coverage evidence
+        shell: pwsh
+        run: |
+          node scripts/collect-node-coverage.mjs coverage/pr128-node
+          $collectorExit = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          "Node collector exit: $collectorExit" | Add-Content $env:GITHUB_STEP_SUMMARY
+
+      - name: Collect instrumented Windows Rust test evidence
+        shell: pwsh
+        run: |
+          $target = Join-Path (Get-Location) 'coverage/pr128-native'
+          $profiles = Join-Path $target 'profiles'
+          New-Item -ItemType Directory -Path $profiles -Force | Out-Null
+          $env:CARGO_TARGET_DIR = $target
+          $env:RUSTFLAGS = '-Cinstrument-coverage'
+          $env:LLVM_PROFILE_FILE = Join-Path $profiles '%p-%m.profraw'
+          $cargoJson = Join-Path $target 'cargo.jsonl'
+          $cargoLog = Join-Path $target 'cargo.stderr.log'
+          $cargo = (Get-Command cargo -ErrorAction Stop).Source
+          $process = Start-Process -FilePath $cargo `
+            -ArgumentList @('test', '--locked', '--all-targets', '--target', 'x86_64-pc-windows-msvc', '--message-format=json') `
+            -WorkingDirectory (Join-Path (Get-Location) 'src-tauri') `
+            -RedirectStandardOutput $cargoJson -RedirectStandardError $cargoLog `
+            -PassThru -Wait -NoNewWindow
+          "Cargo test exit: $($process.ExitCode)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          $sysroot = (& rustc --print sysroot).Trim()
+          $llvmBin = Join-Path $sysroot 'lib/rustlib/x86_64-pc-windows-msvc/bin'
+          "PURGEON_LLVM_COV=$llvmBin/llvm-cov.exe" | Add-Content $env:GITHUB_ENV
+          node scripts/collect-native-coverage.mjs $target $llvmBin coverage/pr128-native-export
+          $nativeExit = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+          "Native collector exit: $nativeExit" | Add-Content $env:GITHUB_STEP_SUMMARY
+
+      - name: Assemble matching evidence and produce manual comparison
+        shell: pwsh
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          New-Item -ItemType Directory -Path coverage/pr128-complete -Force | Out-Null
+          @'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { pathToFileURL } from 'node:url';
+          const root = process.cwd();
+          const nodeDir = path.resolve('coverage/pr128-node');
+          const nativeDir = path.resolve('coverage/pr128-native-export');
+          const completeDir = path.resolve('coverage/pr128-complete');
+          const { canonical, hash } = await import(pathToFileURL(path.join(root, 'scripts/coverage-report.mjs')).href);
+          const manifest = JSON.parse(fs.readFileSync(path.join(nodeDir, 'manifest.json'), 'utf8'));
+          const evidence = JSON.parse(fs.readFileSync(path.join(nodeDir, 'evidence.json'), 'utf8'));
+          const native = JSON.parse(fs.readFileSync(path.join(nativeDir, 'provenance.json'), 'utf8'));
+          const rustVersion = native.compilerVersion.match(/^rustc\s+([^\s]+)/m)?.[1];
+          const llvmVersion = native.version.match(/LLVM version\s+([0-9.]+)/i)?.[1];
+          if (!rustVersion || !llvmVersion) throw new Error('Could not identify the Rust and LLVM tool versions');
+          const instrumentation = {
+            ...manifest.instrumentation,
+            rustVersion,
+            llvmVersion,
+            nativeFlags: ['-Cinstrument-coverage'],
+          };
+          const instrumentationId = hash(JSON.stringify(canonical(instrumentation)));
+          manifest.instrumentation = instrumentation;
+          manifest.instrumentationId = instrumentationId;
+          manifest.sourceCommit = process.env.HEAD_SHA;
+          evidence.instrumentation = instrumentation;
+          evidence.instrumentationId = instrumentationId;
+          evidence.sourceCommit = process.env.HEAD_SHA;
+          for (const run of evidence.runs) run.instrumentationId = instrumentationId;
+          evidence.runs.push({
+            id: 'windows-x64-rust-tests',
+            kind: 'native-llvm',
+            sourceTreeHash: manifest.sourceTreeHash,
+            instrumentationId,
+            artifacts: {
+              profdataPath: native.profile.path,
+              profdataSha256: native.profile.sha256,
+              objects: native.objects,
+              jsonPath: path.join(nativeDir, 'llvm.json'),
+              lcovPath: path.join(nativeDir, 'llvm.lcov'),
+            },
+          });
+          fs.writeFileSync(path.join(completeDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+          fs.writeFileSync(path.join(completeDir, 'evidence.json'), JSON.stringify(evidence, null, 2) + '\n');
+          '@ | node --input-type=module
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          node scripts/coverage-report.mjs `
+            --manifest coverage/pr128-complete/manifest.json `
+            --evidence coverage/pr128-complete/evidence.json `
+            --out coverage/pr128-complete/report.json `
+            --llvm-cov $env:PURGEON_LLVM_COV
+          $reportExit = $LASTEXITCODE
+          $global:LASTEXITCODE = 0
+
+          @'
+          import fs from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          const report = JSON.parse(fs.readFileSync('coverage/pr128-complete/report.json', 'utf8'));
+          const baseline = JSON.parse(fs.readFileSync('coverage/baseline.json', 'utf8'));
+          const policy = JSON.parse(fs.readFileSync('coverage/policy.json', 'utf8'));
+          const head = process.env.HEAD_SHA;
+          const base = process.env.BASE_SHA;
+          const diff = execFileSync('git', ['diff', '--unified=0', base, head], { encoding: 'utf8' });
+          const files = new Map(report.files.map((file) => [file.path, file]));
+          const baselineFiles = new Map(baseline.files.map((file) => [file.path, file]));
+          const changedLines = new Map();
+          let currentPath = null;
+          for (const line of diff.split(/\r?\n/)) {
+            if (line.startsWith('+++ b/')) {
+              currentPath = line.slice(6);
+              continue;
+            }
+            const hunk = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
+            if (hunk) {
+              const count = hunk[2] === undefined ? 1 : Number(hunk[2]);
+              changedLines.set(currentPath, changedLines.get(currentPath) || { next: Number(hunk[1]), lines: new Set() });
+              changedLines.get(currentPath).next = Number(hunk[1]);
+              changedLines.get(currentPath).count = count;
+              continue;
+            }
+            if (currentPath && changedLines.has(currentPath) && line.startsWith('+') && !line.startsWith('+++')) {
+              const change = changedLines.get(currentPath);
+              change.lines.add(change.next++);
+            }
+          }
+          const isCritical = (filePath) => policy.criticalPrefixes.some((prefix) => filePath.startsWith(prefix)) || policy.criticalFiles.includes(filePath);
+          const changed = { javascript: { covered: 0, executable: 0 }, rust: { covered: 0, executable: 0 } };
+          const touched = [];
+          for (const [filePath, change] of changedLines) {
+            if (!isCritical(filePath)) continue;
+            const file = files.get(filePath);
+            if (!file) continue;
+            const executable = file.executableLines;
+            if (executable === null) {
+              touched.push({ path: filePath, status: 'unknown-denominator' });
+              continue;
+            }
+            const executableSet = new Set(executable);
+            const coveredSet = new Set(file.coveredLines);
+            const lines = [...change.lines].filter((lineNumber) => executableSet.has(lineNumber));
+            const hit = lines.filter((lineNumber) => coveredSet.has(lineNumber)).length;
+            changed[file.language].covered += hit;
+            changed[file.language].executable += lines.length;
+            const oldFile = baselineFiles.get(filePath);
+            const oldCovered = oldFile?.covered ?? null;
+            const oldExecutable = oldFile?.executable ?? null;
+            const noFall = oldCovered === null || oldExecutable === null || oldExecutable === 0 || file.executableLines.length === 0
+              ? null
+              : file.coveredLines.length * oldExecutable >= oldCovered * file.executableLines.length;
+            const floorOnceAchieved = oldExecutable && oldCovered * 100 >= oldExecutable * 85
+              ? file.coveredLines.length * 100 >= file.executableLines.length * 85
+              : null;
+            touched.push({ path: filePath, changedCovered: hit, changedExecutable: lines.length, baselineCovered: oldCovered, baselineExecutable: oldExecutable, noFall, floorOnceAchieved });
+          }
+          const ratioRows = [];
+          let aggregatesNoFall = true;
+          for (const language of ['javascript', 'rust']) {
+            for (const scope of ['overall', 'core']) {
+              const current = report.languages[language][scope];
+              const previous = baseline.ratios[language][scope];
+              const noFall = current.executableLines !== null && previous.executable > 0
+                ? current.coveredLines * previous.executable >= previous.covered * current.executableLines
+                : null;
+              if (noFall === false) aggregatesNoFall = false;
+              ratioRows.push({ language, scope, currentCovered: current.coveredLines, currentExecutable: current.executableLines, baselineCovered: previous.covered, baselineExecutable: previous.executable, noFall });
+            }
+          }
+          const changedRows = Object.entries(changed).map(([language, value]) => ({
+            language, ...value,
+            percent: value.executable ? value.covered / value.executable * 100 : null,
+            status: value.executable ? (value.covered * 100 >= value.executable * 85 ? 'meets 85% threshold' : 'below 85% threshold') : '0/0 not applicable',
+          }));
+          const comparison = {
+            sourceCommit: head, baseCommit: base, sourceTreeHash: report.sourceTreeHash,
+            reportVerdict: report.verdict, incompleteReasons: report.incompleteReasons,
+            aggregateRatios: ratioRows, aggregatesNoFall, changedCritical: changedRows, touchedCriticalFiles: touched,
+            independentReviewRequired: true, automatedGate: false,
+          };
+          fs.writeFileSync('coverage/pr128-complete/comparison.json', JSON.stringify(comparison, null, 2) + '\n');
+          const pct = (n, d) => d === null ? 'unknown' : d ? `${(100*n/d).toFixed(2)}%` : '0/0';
+          const lines = [
+            '# Manual coverage evidence',
+            '',
+            `Source commit: \`${head}\``,
+            `Base commit: \`${base}\``,
+            `Source tree: \`${report.sourceTreeHash}\``,
+            `Coverage report: **${report.verdict}**. This workflow does not approve a merge; independent review remains required.`,
+            '',
+            '| Language | Scope | Current | Baseline | No fall |',
+            '|---|---|---:|---:|---|',
+            ...ratioRows.map((row) => `| ${row.language} | ${row.scope} | ${row.currentCovered}/${row.currentExecutable} (${pct(row.currentCovered,row.currentExecutable)}) | ${row.baselineCovered}/${row.baselineExecutable} (${pct(row.baselineCovered,row.baselineExecutable)}) | ${row.noFall === null ? 'unknown' : row.noFall ? 'yes' : 'no'} |`),
+            '',
+            '## Changed critical executable lines',
+            '',
+            '| Language | Covered | Executable | Result |',
+            '|---|---:|---:|---|',
+            ...changedRows.map((row) => `| ${row.language} | ${row.covered} | ${row.executable} | ${row.status} |`),
+            '',
+            `Touched critical files: ${touched.length}. See \`coverage/pr128-complete/comparison.json\` for per-file no-fall details.`,
+            '',
+            'The full manifest, Node and native evidence, report, logs and artifacts are attached to this workflow run.',
+          ];
+          const markdown = lines.join('\n') + '\n';
+          fs.writeFileSync('coverage/pr128-complete/comparison.md', markdown);
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, markdown);
+          if (report.verdict === 'incomplete' || report.verdict === 'invalid') process.exitCode = 2;
+          '@ | node --input-type=module
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          if ($reportExit -eq 2) { exit 2 }
+
+      - name: Upload coverage evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: purgeon-pr128-coverage-evidence
+          path: |
+            coverage/pr128-node/
+            coverage/pr128-native/
+            coverage/pr128-native-export/
+            coverage/pr128-complete/
+          if-no-files-found: warn
