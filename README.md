@@ -2,16 +2,67 @@
 
 Uninstall Windows apps and review the files and settings they leave behind. Undo is available for supported changes.
 
+**On this page:** [Start here](#start-here) · [Screenshots](#screenshots) · [Guide](#help-and-reference)
+
+## Start here
+
 Choose Windows x64 setup or PortableApps. Preview removals first. Recovery depends on the action and on whether its backup or recycled file is still available.
 
 [Downloads](https://github.com/SeanShaffer88/Purgeon/releases)
 
-![Purgeon’s program list](docs/screenshots/main.png)
 
 **First safe step:** Review a proposed cleanup with **Dry Run** before allowing any removal.
 
+## Download
+
+Get published versions from [Releases](https://github.com/SeanShaffer88/Purgeon/releases/latest).
+Releases from v1.0.4 on use the two files below. Earlier releases retain their
+original files. Purgeon is 64-bit only: it needs 64-bit Windows 10 or 11.
+
+- **`Purgeon-Setup-x64.exe`** is the native x64 installer. It installs for all
+  users, with a Start Menu shortcut. Its last page offers to start Purgeon with
+  Windows (unticked). Silent installation uses `/S`; an optional
+  `/D=C:\Your Folder` must be last and unquoted.
+- **`PurgeonPortable_1.6.6.paf.exe`** is the portable package
+  (PortableApps.com format). Run it and it places Purgeon in a folder you
+  choose; start it with `PurgeonPortable.exe` there. Settings, backups and
+  WebView2 data live in the package's `Data` folder, travel with the folder,
+  and are kept when a newer package replaces the program files.
+
+**Upgrading from SweepUninstall:** Purgeon is the same program under a new name.
+- Your settings, backups, snapshots, groups and Change History carry over: Purgeon uses the same data folder.
+- The installer puts Purgeon in its own `Program Files\Purgeon` folder. Afterwards, uninstall SweepUninstall from Windows Settings and leave **Delete the application data** unticked, because that folder is now Purgeon's.
+- A portable copy keeps using its `SweepUninstall Data` folder until you rename it to `Purgeon Data`.
+- Scheduled maintenance and Start with Windows tasks from SweepUninstall are replaced the next time you save those options.
+
+**Requirements and notes:**
+- **Administrator rights:** release executables ask for them when they start. Removing programs installed for all users, creating restore points, machine-wide tweaks and live install tracking need them. Development and default test builds run with the caller's existing rights.
+- **WebView2:** Microsoft Edge WebView2 must be installed. Setup packages include its bootstrapper, which downloads the runtime if missing; that step needs internet access. Portable copies require an existing runtime.
+- **Platform coverage:** Windows 10/11 x64 is the existing target. Native ARM64 builds are not included; Windows 11 has no x86 edition.
+- **Lightweight:** while idle, Purgeon uses about 125–135 MB of memory, counting WebView2's helper processes.
+- **SmartScreen:** the exes are not code-signed yet, so Windows SmartScreen may show "Windows protected your PC". Click **More info › Run anyway**.
+
+## Screenshots
+
+![Purgeon program list](docs/screenshots/main.png)
+
 <details>
-<summary>Full guide and reference</summary>
+<summary>More screenshots</summary>
+
+![Purgeon: archive](docs/screenshots/archive.png)
+
+![Purgeon: context menu](docs/screenshots/context-menu.png)
+
+![Purgeon: dry run](docs/screenshots/dry-run.png)
+
+![Purgeon: leftovers](docs/screenshots/leftovers.png)
+
+</details>
+
+## Help and reference
+
+<details>
+<summary>Usage and troubleshooting</summary>
 
 ## TL;DR
 
@@ -499,69 +550,6 @@ It never uninstalls anything and never runs the permanent Windows clean-ups. Eac
 - **Command log:** **Tools › Open Command Log** shows every command Purgeon ran, with its result, for 14 days.
 - **Tests:** an automated safety test suite runs on every build and blocks a release if it fails.
 
-## Command line
-
-```bash
-Purgeon --snapshot "Before installing X" --preset quick
-Purgeon --compare "Before installing X" now --report changes.html
-Purgeon --list-snapshots
-Purgeon --monitor "C:\Downloads\setup.exe" --name "Foo Editor"
-Purgeon --maintenance
-Purgeon --autostart on
-Purgeon --help
-```
-
-**Options:**
-- `--preset` is `quick`, `standard` (the default) or `deep`.
-- Use --list-snapshots --json for a list of saved snapshots that scripts and local AI can read. It returns IDs, names, dates and depth settings, not the files or registry entries inside the snapshots.
-- A snapshot is named by its id, its name, or `latest`. Compare two snapshots, or one with `now`.
-- `--report` saves a comparison as HTML, JSON or plain text, depending on the file extension.
-- `--monitor` runs an installer, waits for it and saves the recording under Monitored Programs, with live tracking as administrator.
-- `--maintenance` runs the weekly maintenance set up in Tools › Scheduled Maintenance.
-- `--autostart on` or `off` turns View › Start with Windows on or off.
-- `--tray` starts Purgeon hidden in the tray.
-
-The exit code is 0 on success and 1 on an error. Run from an administrator terminal to see the output there.
-
-Use one command at a time. Put quotes around names and paths that contain spaces, and
-put the command before its options. Unknown options, repeated options, extra values,
-and missing values are errors; Purgeon checks the whole request before starting the
-operation. For example, `--maintenance --dry-run` is rejected: maintenance has no
-`--dry-run` option. `--help` (also `-h` or `/?`) must be used on its own.
-Names and other values cannot begin with a dash (`-`); use a full path for such a file.
-
-Development validation and outstanding build checks are recorded in
-[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
-
-## Download
-
-Get published versions from [Releases](https://github.com/SeanShaffer88/Purgeon/releases/latest).
-Releases from v1.0.4 on use the two files below. Earlier releases retain their
-original files. Purgeon is 64-bit only: it needs 64-bit Windows 10 or 11.
-
-- **`Purgeon-Setup-x64.exe`** is the native x64 installer. It installs for all
-  users, with a Start Menu shortcut. Its last page offers to start Purgeon with
-  Windows (unticked). Silent installation uses `/S`; an optional
-  `/D=C:\Your Folder` must be last and unquoted.
-- **`PurgeonPortable_1.6.6.paf.exe`** is the portable package
-  (PortableApps.com format). Run it and it places Purgeon in a folder you
-  choose; start it with `PurgeonPortable.exe` there. Settings, backups and
-  WebView2 data live in the package's `Data` folder, travel with the folder,
-  and are kept when a newer package replaces the program files.
-
-**Upgrading from SweepUninstall:** Purgeon is the same program under a new name.
-- Your settings, backups, snapshots, groups and Change History carry over: Purgeon uses the same data folder.
-- The installer puts Purgeon in its own `Program Files\Purgeon` folder. Afterwards, uninstall SweepUninstall from Windows Settings and leave **Delete the application data** unticked, because that folder is now Purgeon's.
-- A portable copy keeps using its `SweepUninstall Data` folder until you rename it to `Purgeon Data`.
-- Scheduled maintenance and Start with Windows tasks from SweepUninstall are replaced the next time you save those options.
-
-**Requirements and notes:**
-- **Administrator rights:** release executables ask for them when they start. Removing programs installed for all users, creating restore points, machine-wide tweaks and live install tracking need them. Development and default test builds run with the caller's existing rights.
-- **WebView2:** Microsoft Edge WebView2 must be installed. Setup packages include its bootstrapper, which downloads the runtime if missing; that step needs internet access. Portable copies require an existing runtime.
-- **Platform coverage:** Windows 10/11 x64 is the existing target. Native ARM64 builds are not included; Windows 11 has no x86 edition.
-- **Lightweight:** while idle, Purgeon uses about 125–135 MB of memory, counting WebView2's helper processes.
-- **SmartScreen:** the exes are not code-signed yet, so Windows SmartScreen may show "Windows protected your PC". Click **More info › Run anyway**.
-
 ## Keyboard shortcuts
 
 | Key | Action |
@@ -660,10 +648,6 @@ release asset.
 - **Trials:** Try Over removes what changed since the trial's snapshot, so changes made by other programs during a trial are listed too.
 - **Services:** a restored service comes back after a restart.
 
-## Roadmap
-
-Planned enhancements are listed in [docs/ROADMAP.md](docs/ROADMAP.md).
-
 ## Disclaimer
 
 Purgeon is an independent project, written from scratch using documented Windows APIs.
@@ -681,5 +665,53 @@ Uninstalling software changes your system, so review what is selected before del
 ## License
 
 [MIT](LICENSE)
+
+</details>
+
+<details>
+<summary>Versions and roadmap</summary>
+
+## Roadmap
+
+Planned enhancements are listed in [docs/ROADMAP.md](docs/ROADMAP.md).
+
+</details>
+
+<details>
+<summary>Build, tests and automation</summary>
+
+## Command line
+
+```bash
+Purgeon --snapshot "Before installing X" --preset quick
+Purgeon --compare "Before installing X" now --report changes.html
+Purgeon --list-snapshots
+Purgeon --monitor "C:\Downloads\setup.exe" --name "Foo Editor"
+Purgeon --maintenance
+Purgeon --autostart on
+Purgeon --help
+```
+
+**Options:**
+- `--preset` is `quick`, `standard` (the default) or `deep`.
+- Use --list-snapshots --json for a list of saved snapshots that scripts and local AI can read. It returns IDs, names, dates and depth settings, not the files or registry entries inside the snapshots.
+- A snapshot is named by its id, its name, or `latest`. Compare two snapshots, or one with `now`.
+- `--report` saves a comparison as HTML, JSON or plain text, depending on the file extension.
+- `--monitor` runs an installer, waits for it and saves the recording under Monitored Programs, with live tracking as administrator.
+- `--maintenance` runs the weekly maintenance set up in Tools › Scheduled Maintenance.
+- `--autostart on` or `off` turns View › Start with Windows on or off.
+- `--tray` starts Purgeon hidden in the tray.
+
+The exit code is 0 on success and 1 on an error. Run from an administrator terminal to see the output there.
+
+Use one command at a time. Put quotes around names and paths that contain spaces, and
+put the command before its options. Unknown options, repeated options, extra values,
+and missing values are errors; Purgeon checks the whole request before starting the
+operation. For example, `--maintenance --dry-run` is rejected: maintenance has no
+`--dry-run` option. `--help` (also `-h` or `/?`) must be used on its own.
+Names and other values cannot begin with a dash (`-`); use a full path for such a file.
+
+Development validation and outstanding build checks are recorded in
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 </details>
