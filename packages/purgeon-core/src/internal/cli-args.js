@@ -5,7 +5,7 @@ const COMMANDS = {
   '--compare': { values: 2, options: ['--report'], missing: 'Name two snapshots to compare, or a snapshot and "now".' },
   '--list-snapshots': { values: 0, options: [], flags: ['--json'] },
   '--monitor': { values: 1, options: ['--name'], missing: 'Name the installer: --monitor "C:\\Downloads\\setup.exe"' },
-  '--maintenance': { values: 0, options: [] },
+  '--maintenance': { values: 0, options: [], flags: ['--preview', '--json'] },
   '--autostart': { values: 1, options: [], missing: 'Use --autostart on or --autostart off.' },
   '--help': { values: 0, options: [] },
 };
@@ -55,6 +55,9 @@ export function parseCliArgs(args) {
   }
   if (command === '--autostart' && !['on', 'off'].includes(values[0].toLowerCase())) {
     throw new Error('Use --autostart on or --autostart off.');
+  }
+  if (command === '--maintenance' && options['--json'] && !options['--preview']) {
+    throw new Error('Maintenance JSON is read-only; use --maintenance --preview --json.');
   }
   return { command, values, options };
 }

@@ -22,6 +22,7 @@ const invalid = [
   ['short help mixed with operation', ['--maintenance', '-h'], /one command/],
   ['Windows help mixed with operation', ['--maintenance', '/?'], /one command/],
   ['unknown option', ['--maintenance', '--dry-run'], /Unknown option/],
+  ['maintenance JSON requires preview', ['--maintenance', '--json'], /read-only/i],
   ['option for another command', ['--maintenance', '--preset', 'quick'], /Unknown option/],
   ['extra positional value', ['--autostart', 'on', 'off'], /Unexpected argument/],
   ['missing snapshot name', ['--snapshot'], /Give the snapshot a name/],
@@ -79,6 +80,8 @@ test('parses every documented operation and preserves names and paths', () => {
     [['--list-snapshots', '--JSON'], '--list-snapshots', [], { '--json': true }],
     [['--monitor', 'C:\\Downloads\\My setup.exe', '--name', 'My Program'], '--monitor', ['C:\\Downloads\\My setup.exe'], { '--name': 'My Program' }],
     [['--maintenance'], '--maintenance', [], {}],
+    [['--maintenance', '--preview'], '--maintenance', [], { '--preview': true }],
+    [['--maintenance', '--preview', '--json'], '--maintenance', [], { '--preview': true, '--json': true }],
     [['--autostart', 'ON'], '--autostart', ['ON'], {}],
     [['--autostart', 'off'], '--autostart', ['off'], {}],
   ];
@@ -98,7 +101,11 @@ test('help aliases print help without initializing the backend', async () => {
     assert.match(output, /Purgeon command line/);
     assert.match(output, /Use one command at a time/);
     assert.doesNotMatch(output, /portableapps|paf\.exe|makensis/i);
-    assert.equal(output, `\r\n${sharedHelp.replace(/\n/g, '\r\n')}`);
+    const expected = sharedHelp.replace(
+      '  --maintenance\n        Runs the weekly maintenance chosen in Tools › Scheduled Maintenance.',
+      '  --maintenance\n        Runs the weekly maintenance chosen in Tools › Scheduled Maintenance.\n  --maintenance --preview [--json]\n        Read-only preview of Recycle Bin cleanups and permanently pruned Recovery Packages.'
+    );
+    assert.equal(output, `\r\n${expected.replace(/\n/g, '\r\n')}`);
   }
 });
 

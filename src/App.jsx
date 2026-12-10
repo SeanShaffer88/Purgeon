@@ -1145,7 +1145,8 @@ const [reducedMotion, setReducedMotion] = useState(false);
 
   // The Removal Report's Undo button: restore that backup through its history entry.
   const undoRemoval = async (backupId) => {
-    const entry = (await api.invoke('history:list')).find((e) => e.undo?.channel === 'backups:restore' && e.undo.arg === backupId && !e.undone);
+    const entry = (await api.invoke('history:list')).find((e) => e.undo?.channel === 'backups:restore'
+      && (typeof e.undo.arg === 'string' ? e.undo.arg === backupId : e.undo.arg?.id === backupId) && !e.undone);
     if (entry) return runUndo(entry.id, entry.title);
     setModal(null);
     setBusy({ message: tx("Restoring…"), canCancel: true, onCancel: () => api.invoke('backups:restoreCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ }) });
@@ -3591,6 +3592,7 @@ ${visible.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.version)}</td><td>$
       {modal?.type === 'maintenance' && (
         <MaintenanceDialog
           {...modal}
+          onPreview={(m) => api.invoke('maintenance:preview', m)}
           onSave={async (m) => {
             setModal(null);
             try {
@@ -3605,7 +3607,12 @@ ${visible.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.version)}</td><td>$
             setBusy(tx("Running maintenance…"));
             try {
               const out = await api.invoke('maintenance:runNow');
-              setModal({ type: 'results', title: tx("Maintenance Report"), results: out.lines.slice(2).map((l) => ({ kind: 'file', path: l, ok: !/failed/i.test(l), detail: '' })), note: tx("Saved to {p0}", { p0: (out.report) }) });
+              setModal({
+                type: 'results',
+                title: tx("Maintenance Report"),
+                results: out.results || [],
+                note: `${tx("Saved to {p0}", { p0: (out.report) })}\n${out.lines.slice(2).join('\n')}`,
+              });
             } catch (e) {
               setError(e.message);
             } finally {

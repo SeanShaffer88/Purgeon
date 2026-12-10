@@ -11,7 +11,7 @@ const dir = { kind: 'dir', path: root };
 const owner = 'HKLM\\Software\\Uninstall\\Selected';
 const other = 'HKEY_LOCAL_MACHINE\\Software\\Uninstall\\Consumer';
 
-function host({ ownership = { programs: [], shared: [] }, entries = [], tasks = [], integrationFailure = false, taskFailure = false } = {}) {
+function host({ ownership = { complete: true, programs: [], shared: [] }, entries = [], tasks = [], integrationFailure = false, taskFailure = false } = {}) {
   const reads = { ownership: 0, integrations: 0, tasks: 0 };
   const forbidden = () => assert.fail('preview must not modify the system');
   setSys({
@@ -49,6 +49,7 @@ function host({ ownership = { programs: [], shared: [] }, entries = [], tasks = 
 test('opt-in cleanup impact uses the same ownership snapshot and keeps the legacy plan shape', async () => {
   const reads = host({
     ownership: {
+      complete: true,
       programs: [
         { name: 'Selected', key: owner, location: root },
         { name: 'Consumer', key: other, location: root + '\\tools' },
@@ -62,7 +63,7 @@ test('opt-in cleanup impact uses the same ownership snapshot and keeps the legac
     ],
   });
   const legacy = await plan({ items: [file, dir], owners: [owner] });
-  assert.deepEqual(Object.keys(legacy), ['results']);
+  assert.deepEqual(Object.keys(legacy), ['results', 'summary']);
   assert.deepEqual(reads, { ownership: 1, integrations: 0, tasks: 0 });
   const enhanced = await plan({ items: [file, dir], owners: [owner], includeImpact: true });
   assert.deepEqual(enhanced.results, legacy.results);
@@ -103,6 +104,15 @@ test('impact distinguishes no matches, partial references, and unavailable owner
   result = await plan({ items: [file], includeImpact: true });
   assert.deepEqual(result.impact.sources, { installed: 'unavailable', shared: 'unavailable', integration: 'unavailable' });
   assert.doesNotMatch(JSON.stringify(result.impact), /denied/);
+});
+
+test('incomplete ownership inventory is uncertain and blocks file cleanup', async () => {
+  host({ ownership: { complete: false, programs: null, shared: null, error: 'registry read denied' } });
+  const result = await plan({ items: [file] });
+  assert.equal(result.results[0].ok, false);
+  assert.equal(result.results[0].uncertain, true);
+  assert.match(result.results[0].detail, /Could not check/);
+  assert.equal(result.summary.uncertain, 1);
 });
 
 test('recovery wording follows plan outcome and native task inventory is reused', async () => {

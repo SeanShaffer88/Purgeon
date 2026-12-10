@@ -41,7 +41,7 @@ async function makePackage(root, id = 'test1', recycled = false) {
     entries: [
       { kind: 'key', path: 'HKLM\\SOFTWARE\\Test', file: '0.reg' },
       { kind: 'key', path: 'HKLM\\SOFTWARE\\Other', file: '1.reg' },
-      ...(recycled ? [{ kind: 'file', path: 'C:\\Temp\\Gone.txt', recycled: true }] : []),
+      ...(recycled ? [{ kind: 'file', path: 'C:\\Temp\\Gone.txt', recycled: true, recycleId: '$Itest' }] : []),
     ],
   };
   fs.writeFileSync(at(root, id, 'manifest.json'), JSON.stringify(manifest, null, 2));
@@ -186,7 +186,7 @@ test('restore readback observes only successfully restored selected local target
   const missing = 'C:\\RestoreFixture\\missing.txt';
   const unselected = 'C:\\RestoreFixture\\unselected.txt';
   const observations = [];
-  saveManifest(dir, { ...manifest, entries: [restored, occupied, denied, missing, unselected].map((target) => ({ kind: 'file', path: target, recycled: true })) });
+   saveManifest(dir, { ...manifest, entries: [restored, occupied, denied, missing, unselected].map((target, index) => ({ kind: 'file', path: target, recycled: true, recycleId: `$Itest${index}` })) });
   setSys({
     stat: async (target) => {
       observations.push(target);
@@ -194,18 +194,19 @@ test('restore readback observes only successfully restored selected local target
       return { dir: false };
     },
     runPS: async (_script, input) => {
-      const [target] = JSON.parse(input);
-      return JSON.stringify({ [target]: target === occupied ? 'EXISTS' : target === missing ? 'NOTFOUND' : 'OK' });
+      const [{ path: target, recycleId }] = JSON.parse(input);
+      assert.match(recycleId, /^\$Itest\d$/);
+      return JSON.stringify({ [target]: target === occupied ? 'CONFLICT' : target === missing ? 'NOTFOUND' : 'OK' });
     },
   });
   const old = await __handlers['backups:restoreEntries']({ id: 'test1', indexes: [0] });
   assert.equal(old[0].readback, undefined);
   assert.deepEqual(observations, []);
   const current = await __handlers['backups:restoreEntries']({ id: 'test1', indexes: [0, 1, 2, 3], includeReadback: true });
-  assert.deepEqual(current.map((entry) => entry.ok), [true, true, true, false]);
+   assert.deepEqual(current.map((entry) => entry.ok), [true, false, true, false]);
   assert.deepEqual(current.map((entry) => entry.readback?.status), ['confirmed', 'unknown', 'unknown', undefined]);
   assert.deepEqual(observations, [restored, denied]);
-  assert.match(current[1].readback.detail, /already occupied/);
+   assert.match(current[1].readback.detail, /destination exists/);
   assert.match(current[0].readback.detail, /Contents were not checked/);
   const cancelled = await backups.restore('test1', [4], () => true, { includeReadback: true });
   assert.equal(cancelled[0].readback, undefined);

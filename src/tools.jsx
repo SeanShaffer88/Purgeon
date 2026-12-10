@@ -125,10 +125,40 @@ export function UpdatesDialog({ onUpdate, onClose }) {
 }
 
 // Tools › Scheduled Maintenance: a weekly snapshot, junk clean-up and backup limits.
-export function MaintenanceDialog({ settings, categories, status, onSave, onRunNow, onClose }) {
+export function MaintenanceDialog({ settings, categories, status, onSave, onRunNow, onPreview, onClose }) {
   const [m, setM] = useState(settings);
-  const set = (patch) => setM((x) => ({ ...x, ...patch }));
+  const [preview, setPreview] = useState(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState('');
+  const [needsPreview, setNeedsPreview] = useState(!settings.enabled);
+  const set = (patch, { invalidatePreview = true } = {}) => {
+    setM((x) => ({ ...x, ...patch }));
+    if (invalidatePreview) {
+      setPreview(null);
+      setNeedsPreview(true);
+    }
+    setPreviewError('');
+  };
   const toggleJunk = (id) => set({ junk: m.junk.includes(id) ? m.junk.filter((x) => x !== id) : [...m.junk, id] });
+  const showPreview = async () => {
+    setPreviewBusy(true);
+    setPreviewError('');
+    try {
+      const result = await onPreview(m);
+      if (!result?.readOnly || !Array.isArray(result.results) || !result.summary) throw new Error('Preview could not be confirmed.');
+      setPreview(result);
+      setNeedsPreview(false);
+    }
+    catch (error) { setPreviewError(error?.message || 'Preview could not be loaded.'); }
+    finally { setPreviewBusy(false); }
+  };
+  const save = () => {
+    if (m.enabled && needsPreview) {
+      setPreviewError('Preview the selected changes before enabling weekly maintenance.');
+      return;
+    }
+    onSave(m);
+  };
   return (
     <Dialog
       title={tx("Scheduled Maintenance")}
@@ -136,35 +166,63 @@ export function MaintenanceDialog({ settings, categories, status, onSave, onRunN
       width={600}
       buttons={
         <>
-          <button onClick={onRunNow}>{tx("Run Now")}</button>
-          <button className="primary" onClick={() => onSave(m)}>{tx("Save")}</button>
+          <button onClick={showPreview} disabled={previewBusy}>{previewBusy ? tx("Previewing…") : tx("Preview Changes")}</button>
+          <button onClick={onRunNow} disabled={previewBusy}>{tx("Run Now")}</button>
+          <button className="primary" onClick={save} disabled={previewBusy || (m.enabled && needsPreview)}>{tx("Save")}</button>
           <button onClick={onClose}>{tx("Cancel")}</button>
         </>
       }
     >
       <p className="heading">{tx("Once a week, Windows runs Purgeon in the background to keep things tidy. Programs are never uninstalled. Cleanup recovery depends on retained records and Recycle Bin copies.")}</p>
       <label className="check-row">
-        <input type="checkbox" checked={m.enabled} onChange={(e) => set({ enabled: e.target.checked })} />{tx(" Run weekly maintenance")}</label>
+        <input type="checkbox" checked={m.enabled} disabled={previewBusy} onChange={(e) => set({ enabled: e.target.checked }, { invalidatePreview: false })} />{tx(" Run weekly maintenance")}</label>
       <div className="field-row maintenance-when">
-        <select title={tx("The day of the week maintenance runs")} value={m.day} disabled={!m.enabled} onChange={(e) => set({ day: e.target.value })}>
+        <select title={tx("The day of the week maintenance runs")} value={m.day} disabled={previewBusy} onChange={(e) => set({ day: e.target.value }, { invalidatePreview: false })}>
           {['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map((d) => (
             <option key={d}>{d}</option>
           ))}
         </select>
-        <input title={tx("The time of day maintenance runs, like 10:00. If the PC is off then, it runs when it is next on.")} value={m.time} disabled={!m.enabled} onChange={(e) => set({ time: e.target.value.trim() })} placeholder="10:00" />
+        <input title={tx("The time of day maintenance runs, like 10:00. If the PC is off then, it runs when it is next on.")} value={m.time} disabled={previewBusy} onChange={(e) => set({ time: e.target.value.trim() }, { invalidatePreview: false })} placeholder="10:00" />
       </div>
       <label className="check-row">
-        <input type="checkbox" checked={m.snapshot} disabled={!m.enabled} onChange={(e) => set({ snapshot: e.target.checked })} />{tx(" Take a Quick snapshot")}</label>
+        <input type="checkbox" checked={m.snapshot} disabled={previewBusy} onChange={(e) => set({ snapshot: e.target.checked })} />{tx(" Take a Quick snapshot")}</label>
       <div className="field">{tx("Clean these junk files (to the Recycle Bin)")}</div>
       <div className="maintenance-junk">
         {categories.map((c) => (
           <label key={c.id} className="check-row">
-            <input type="checkbox" checked={m.junk.includes(c.id)} disabled={!m.enabled} onChange={() => toggleJunk(c.id)} /> {tx(c.label)}
+            <input type="checkbox" checked={m.junk.includes(c.id)} disabled={previewBusy} onChange={() => toggleJunk(c.id)} /> {tx(c.label)}
           </label>
         ))}
       </div>
       <p className="footnote">
         {status?.registered ? tx("Scheduled. Next run: {p0}{p1}.", { p0: (status.nextRun ? new Date(status.nextRun).toLocaleString() : 'not set'), p1: (status.lastRun ? ` · last run ${new Date(status.lastRun).toLocaleString()}` : '') }) : tx("Not scheduled.")}{tx(" Backup limits from Tools › Backup Settings are applied too. Windows' own permanent clean-ups are never run automatically.")}</p>
+      {m.enabled && needsPreview && <p className="footnote" role="status">{tx("Preview the selected changes before enabling weekly maintenance.")}</p>}
+      {previewError && <p role="alert" className="footnote">{tx(previewError)}</p>}
+      {preview && (
+        <section aria-label={tx("Maintenance preview")} aria-live="polite" style={{ borderTop: '1px solid var(--line)', marginTop: 12, paddingTop: 10 }}>
+          <h3>{tx("Preview only · nothing changed")}</h3>
+          <p>{tx(preview.snapshot?.detail || '')}</p>
+          <p>{tx("Would recycle {p0}; permanently prune {p1}; already gone {p2}; skipped {p3}; failed {p4}; uncertain {p5}.", {
+            p0: preview.summary?.wouldRecycle || 0,
+            p1: preview.summary?.wouldPrune || 0,
+            p2: preview.summary?.alreadyGone || 0,
+            p3: preview.summary?.skipped || 0,
+            p4: preview.summary?.failed || 0,
+            p5: preview.summary?.uncertain || 0,
+          })}</p>
+          <div style={{ maxHeight: 240, overflow: 'auto' }}>
+            {preview.results?.map((row, index) => (
+              <div key={`${row.kind}-${row.path}-${index}`} className="result">
+                <strong>{row.name || row.path}</strong>
+                <div className="muted">{tx(row.detail)}</div>
+                <div className="muted">{tx("Why selected: {p0}", { p0: row.reason || 'Selection reason not recorded.' })}</div>
+                <div className="muted">{tx("Recovery: {p0}", { p0: row.recovery?.detail || 'Recovery information not recorded.' })}</div>
+              </div>
+            ))}
+            {!preview.results?.length && <p className="muted">{tx("Nothing selected would be recycled or pruned.")}</p>}
+          </div>
+        </section>
+      )}
     </Dialog>
   );
 }

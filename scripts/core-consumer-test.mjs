@@ -32,7 +32,7 @@ for (const [subpath, exports] of Object.entries(modules)) {
     operations++;
   }
 }
-assert.equal(operations, 275);
+assert.equal(operations, 276);
 assert.equal(modules['./winpath'].join('C:\\demo', 'child'), 'C:\\demo\\child');
 assert.equal(modules['./cli-args'].parseCliArgs instanceof Function, true);
 const runtime = modules['./runtime'];

@@ -20,9 +20,8 @@ test('exportPlan writes HTML with correct counts', async () => {
   assert.equal(result.items, 2);
   const content = await nodeSys.readText(result.file);
   assert.ok(content.includes('Purgeon Removal Plan'));
-  assert.ok(content.includes('2 items'));
-  assert.ok(content.includes('1 would be removed'));
-  assert.ok(content.includes('1 would be skipped'));
+  assert.ok(content.includes('Would remove 1'));
+  assert.ok(content.includes('skipped 1'));
 });
 
 test('exportPlan writes CSV', async () => {
@@ -30,7 +29,7 @@ test('exportPlan writes CSV', async () => {
   const result = await backups.exportPlan({ plan, format: 'csv' });
   assert.ok(result.file.endsWith('.csv'));
   const content = await nodeSys.readText(result.file);
-  assert.ok(content.includes('Kind,Path,Name,Detail,Ok'));
+  assert.ok(content.includes('Kind,Path,Name,Selection reason,Recovery,Outcome,Detail'));
   assert.ok(content.includes('file'));
   assert.ok(content.includes('C:\\Foo'));
 });
@@ -43,6 +42,8 @@ test('exportPlan writes JSON', async () => {
   const parsed = JSON.parse(content);
   assert.equal(parsed.results.length, 1);
   assert.equal(parsed.results[0].kind, 'file');
+  assert.equal(parsed.summary.wouldRemove, 1);
+  assert.equal(parsed.results[0].outcome, 'wouldRemove');
 });
 
 test('remove rejects invalid backup ids', () => {

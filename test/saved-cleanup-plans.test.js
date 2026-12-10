@@ -148,7 +148,13 @@ test('a service the cleanup planner reports already gone saves as no change and 
   setSys({ runPS: async () => 'GONE' });
   const check = (items) => planRemoval({ items });
   const { results } = await check([service]);
-  assert.deepEqual(results, [{ ...service, ok: false, detail: 'Already gone' }]);
+  assert.deepEqual(results, [{
+    ...service,
+    ok: false,
+    detail: 'Already gone',
+    recovery: { kind: 'backup', detail: 'A Recovery Package records the change before it is made.' },
+    outcome: 'alreadyGone',
+  }]);
   const plan = saved(results);
   assert.equal(plan.rows[0].outcome, 'no-change');
   const [review] = await reviewSavedCleanupPlan(plan, [service], { isAllowed: () => true, check });
