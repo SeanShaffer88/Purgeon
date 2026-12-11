@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   autofix:
-    if: github.event.pull_request.number == 128 && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.head.ref == 'agent/coverage-rustfmt-fix-20261211' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -30,6 +30,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: 1.99.0
+          components: rustfmt
 
       - name: Install JavaScript dependencies
         run: npm ci
@@ -95,7 +96,7 @@ jobs:
 
   coverage-evidence:
     needs: autofix
-    if: github.event.pull_request.number == 128
+    if: github.event.pull_request.head.ref == 'agent/coverage-rustfmt-fix-20261211'
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -113,7 +114,7 @@ jobs:
         with:
           toolchain: 1.99.0
           targets: x86_64-pc-windows-msvc
-          components: llvm-tools-preview
+          components: llvm-tools-preview, rustfmt
 
       - name: Install JavaScript dependencies
         run: npm ci
@@ -249,7 +250,7 @@ jobs:
         shell: pwsh
         env:
           HEAD_SHA: ${{ needs.autofix.outputs.head_sha || github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.head.ref == 'agent/coverage-rustfmt-fix-20261211' && '29ab10d673dcd35e32d00f38fafe4272e0a0d313' || github.event.pull_request.base.sha }}
         run: |
           New-Item -ItemType Directory -Path coverage/pr128-complete -Force | Out-Null
           @'
