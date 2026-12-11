@@ -44,10 +44,45 @@ jobs:
         run: |
           $target = Join-Path (Get-Location) 'coverage/pr128-native'
           $profiles = Join-Path $target 'profiles'
+          $nativeEvidence = Join-Path (Get-Location) 'coverage/pr128-native-evidence'
           New-Item -ItemType Directory -Path $profiles -Force | Out-Null
+          New-Item -ItemType Directory -Path $nativeEvidence -Force | Out-Null
+          $wrapperSource = Join-Path $nativeEvidence 'rustc-wrapper.rs'
+          $wrapperExecutable = Join-Path $nativeEvidence 'rustc-wrapper.exe'
+          @'
+          use std::{env, ffi::OsString, process::Command};
+
+          fn main() {
+              let mut input = env::args_os().skip(1);
+              let compiler = input.next().expect("rustc wrapper missing compiler");
+              let mut args = input.collect::<Vec<OsString>>();
+              let workspace_build_script = args.windows(2).any(|pair| {
+                  pair[0].to_string_lossy() == "--crate-name"
+                      && pair[1].to_string_lossy() == "build_script_build"
+              }) && args.iter().any(|arg| {
+                  arg.to_string_lossy()
+                      .replace('\\', "/")
+                      .to_ascii_lowercase()
+                      .ends_with("/src-tauri/build.rs")
+              });
+              if workspace_build_script
+                  && !args.iter().any(|arg| arg.to_string_lossy() == "-Cinstrument-coverage")
+              {
+                  args.insert(0, OsString::from("-Cinstrument-coverage"));
+              }
+              let status = Command::new(compiler)
+                  .args(args)
+                  .status()
+                  .expect("could not launch rustc");
+              std::process::exit(status.code().unwrap_or(1));
+          }
+          '@ | Set-Content -Encoding utf8 $wrapperSource
+          rustc --edition=2021 $wrapperSource -o $wrapperExecutable
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:CARGO_TARGET_DIR = $target
           $env:RUSTFLAGS = '-Cinstrument-coverage'
           $env:LLVM_PROFILE_FILE = Join-Path $profiles '%p-%m.profraw'
+          $env:RUSTC_WRAPPER = $wrapperExecutable
           $cargoJson = Join-Path $target 'cargo.jsonl'
           $cargoLog = Join-Path $target 'cargo.stderr.log'
           $cargo = (Get-Command cargo -ErrorAction Stop).Source
@@ -64,6 +99,45 @@ jobs:
           $nativeExit = $LASTEXITCODE
           $global:LASTEXITCODE = 0
           "Native collector exit: $nativeExit" | Add-Content $env:GITHUB_STEP_SUMMARY
+          if ($nativeExit -eq 0) {
+            $provenance = Get-Content coverage/pr128-native-export/provenance.json -Raw | ConvertFrom-Json
+            $objectDir = Join-Path $nativeEvidence 'objects'
+            $profileDir = Join-Path $nativeEvidence 'profiles'
+            New-Item -ItemType Directory -Path $objectDir,$profileDir -Force | Out-Null
+            $objectMap = @()
+            $index = 0
+            foreach ($object in $provenance.objects) {
+              $leaf = '{0:D2}-{1}' -f $index,[System.IO.Path]::GetFileName($object.path)
+              $copy = Join-Path $objectDir $leaf
+              Copy-Item -LiteralPath $object.path -Destination $copy
+              $digest = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($digest -ne $object.sha256) { throw "Copied native object hash mismatch: $leaf" }
+              $objectMap += [ordered]@{ sourcePath = $object.path; artifactPath = "objects/$leaf"; sha256 = $digest }
+              $index++
+            }
+            $profileMap = @()
+            foreach ($profile in Get-ChildItem -LiteralPath $profiles -Filter '*.profraw' -File) {
+              $copy = Join-Path $profileDir $profile.Name
+              Copy-Item -LiteralPath $profile.FullName -Destination $copy
+              $digest = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant()
+              $profileMap += [ordered]@{ sourcePath = $profile.FullName; artifactPath = "profiles/$($profile.Name)"; sha256 = $digest }
+            }
+            Copy-Item -LiteralPath $cargoJson,$cargoLog -Destination $nativeEvidence
+            $mergedCopy = Join-Path $nativeEvidence 'merged.profdata'
+            Copy-Item -LiteralPath $provenance.profile.path -Destination $mergedCopy
+            $mergedHash = (Get-FileHash -LiteralPath $mergedCopy -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($mergedHash -ne $provenance.profile.sha256) { throw 'Copied merged profile hash mismatch' }
+            $archiveIndex = [ordered]@{
+              provenance = $provenance
+              objects = $objectMap
+              rawProfiles = $profileMap
+              mergedProfile = [ordered]@{ sourcePath = $provenance.profile.path; artifactPath = 'merged.profdata'; sha256 = $mergedHash }
+              cargoJson = 'cargo.jsonl'
+              cargoStderr = 'cargo.stderr.log'
+              rustcWrapperSourceSha256 = (Get-FileHash -LiteralPath $wrapperSource -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+            $archiveIndex | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 (Join-Path $nativeEvidence 'native-evidence.json')
+          }
 
       - name: Assemble matching evidence and produce manual comparison
         shell: pwsh
@@ -92,6 +166,10 @@ jobs:
             rustVersion,
             llvmVersion,
             nativeFlags: ['-Cinstrument-coverage'],
+            nativeBuildScript: {
+              wrapperSha256: hash(fs.readFileSync(path.join(root, 'coverage/pr128-native-evidence/rustc-wrapper.rs'))),
+              policy: 'Configured workspace build_script_build receives -Cinstrument-coverage; all other compiler arguments forwarded',
+            },
           };
           const instrumentationId = hash(JSON.stringify(canonical(instrumentation)));
           manifest.instrumentation = instrumentation;
@@ -131,6 +209,11 @@ jobs:
           import fs from 'node:fs';
           import { execFileSync } from 'node:child_process';
           const report = JSON.parse(fs.readFileSync('coverage/pr128-complete/report.json', 'utf8'));
+          if (!Array.isArray(report.files)) {
+            const detail = JSON.stringify({ verdict: report.verdict, incompleteReasons: report.incompleteReasons });
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `Coverage reporter produced no file metrics: ${detail}\n`);
+            throw new Error(`Coverage reporter produced no file metrics: ${detail}`);
+          }
           const baseline = JSON.parse(fs.readFileSync('coverage/baseline.json', 'utf8'));
           const policy = JSON.parse(fs.readFileSync('coverage/policy.json', 'utf8'));
           const head = process.env.HEAD_SHA;
@@ -251,7 +334,8 @@ jobs:
           name: purgeon-pr128-coverage-evidence
           path: |
             coverage/pr128-node/
-            coverage/pr128-native/
+            coverage/pr128-native-evidence/
             coverage/pr128-native-export/
             coverage/pr128-complete/
           if-no-files-found: warn
+          compression-level: 1
