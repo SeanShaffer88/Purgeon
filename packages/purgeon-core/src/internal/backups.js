@@ -15,6 +15,7 @@ import { readSettings, settingsFile } from './settings.js';
 import { isLegacyMsiDirectory, isMsiFile } from './installers.js';
 import { cleanupImpact, hasImpactPaths } from './cleanup-impact.js';
 import * as startup from './startup.js';
+import { classifyResult, summarizeResults } from './result-summary.js';
 
 let backupRoot = '';
 const setRoot = async (dir) => {
@@ -302,15 +303,25 @@ const confirmedFile = async (target) => (await sys.stat(target).catch(() => null
 
 async function guardFor(items, owners, state) {
   const guarded = items.some((i) => ['dir', 'file', 'key'].includes(i.kind));
-  const live = guarded && state === undefined ? await readState().catch(() => null) : state;
+  const live = guarded && state === undefined ? await readState({ requireEvidence: true }).catch(() => null) : state;
   return (item) => (!guarded ? null : live ? guardReason(item, live, owners) : 'Could not check whether other programs use this, not deleted');
 }
+
+const recoveryFor = (item) => {
+  if (['file', 'dir', 'junk'].includes(item.kind)) return { kind: 'recycle-bin', detail: 'Recovery depends on the exact Recycle Bin copy remaining available.' };
+  if (['service', 'task', 'firewall', 'value', 'key', 'createkey', 'setvalue'].includes(item.kind)) return { kind: 'backup', detail: 'A Recovery Package records the change before it is made.' };
+  return { kind: 'none', detail: 'This operation has no supported undo.' };
+};
 
 // What a removal would do, without changing anything: { results } like removeItems, where ok
 // means "would be removed or put back".
 async function planRemoval({ items, owners = [], state, includeImpact = false }) {
   const results = [];
-  const log = (item, ok, detail) => results.push({ ...item, ok, detail });
+  const log = (item, ok, detail, extra = {}) => {
+    const row = { ...item, ok, detail, recovery: recoveryFor(item), ...extra };
+    row.outcome = classifyResult(row, true);
+    results.push(row);
+  };
   const pathsRequested = includeImpact && hasImpactPaths(items);
   const ownership = pathsRequested && state === undefined ? await readState({ requireEvidence: true }).catch(() => null) : state;
   const blocked = await guardFor(items, owners, ownership);
@@ -337,7 +348,10 @@ async function planRemoval({ items, owners = [], state, includeImpact = false })
   for (const item of values) log(item, true, captured.some((c) => c.path === item.path && c.name === item.name) ? 'Would record and delete the value' : 'Already gone');
   for (const item of items.filter((i) => i.kind === 'key')) {
     if (isProtectedKey(item.path)) log(item, false, 'Protected Windows key, would be skipped');
-    else if (blocked(item)) log(item, false, `${blocked(item)}, would be skipped`);
+    else if (blocked(item)) {
+      const reason = blocked(item);
+      log(item, false, `${reason}, would be skipped`, { uncertain: /could not check/i.test(reason) });
+    }
     else log(item, true, (await registry.queryKey(item.path)).ok ? 'Would export and delete the key' : 'Already gone');
   }
   for (const item of items.filter((i) => i.kind === 'createkey')) log(item, true, (await registry.queryKey(item.path)).ok ? 'Already exists' : 'Would recreate the key');
@@ -347,21 +361,27 @@ async function planRemoval({ items, owners = [], state, includeImpact = false })
     else if (isProtected(item.path)) log(item, false, 'Protected location, would be skipped');
     else if (!(await sys.exists(item.path))) log(item, true, 'Already gone');
     else if (isMsiFile(item) && !(await confirmedFile(item.path))) log(item, false, msiFileDetail);
-    else if (blocked(item)) log(item, false, `${blocked(item)}, would be skipped`);
+    else if (blocked(item)) {
+      const reason = blocked(item);
+      log(item, false, `${reason}, would be skipped`, { uncertain: /could not check/i.test(reason) });
+    }
     else if (await changedSinceScan(item)) log(item, false, 'Changed since the scan, would be skipped');
     else log(item, true, 'Would move to the Recycle Bin');
   }
   for (const item of items.filter((i) => i.kind === 'junk')) log(item, isJunkPath(item.path), isJunkPath(item.path) ? 'Would move to the Recycle Bin' : 'Not in a junk folder, would be skipped');
-  if (!includeImpact) return { results };
+  const summary = summarizeResults(results, true);
+  if (!includeImpact) return { results, summary };
   const integrations = pathsRequested ? await startup.referenceInventory(native) : null;
-  return { results, impact: cleanupImpact(results, owners, ownership, integrations, pathsRequested) };
+  return { results, summary, impact: cleanupImpact(results, owners, ownership, integrations, pathsRequested) };
 }
 
 // `owners`: uninstall keys of the programs being removed (see safety.js). `state` replaces the
 // live system state in tests.
-async function removeItemsLocked(leaseToken, { title, items, owners = [], state, trashItem = (p) => sys.trash(p), shouldStop }) {
+async function removeItemsLocked(leaseToken, { title, items, owners = [], state, trashItem, shouldStop }) {
   const cmd = recoveryCommands(leaseToken);
   const runPS = cmd.runPS;
+  const moveToRecycleBin = trashItem || ((target) => sys.trash(target));
+  const trackRecycleIdentity = !trashItem;
   const pending = await readPending();
   if (pending?.corrupt) throw new Error(pending.detail);
   if (pending) throw recoveryError('the interrupted removal requires review or resolution before another cleanup');
@@ -376,14 +396,16 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
   const dir = path.join(backupRoot, id);
   await sys.makeDir(dir);
   const manifest = { id, title, created: new Date().toISOString(), complete: false, entries: [], intents: [] };
-  const results = [...refused];
+  const results = refused.map((row) => ({ ...row, recovery: recoveryFor(row), outcome: classifyResult(row) }));
   // Cancellation: `shouldStop` is polled between items. When it trips, everything
   // not yet touched is reported as left in place and the backup seals with only
   // what was actually removed, so a cancelled removal is still fully undoable.
   const seen = new Set();
-  const log = (item, ok, detail) => {
+  const log = (item, ok, detail, extra = {}) => {
     seen.add(item);
-    results.push({ ...item, ok, detail });
+    const row = { ...item, ok, detail, recovery: recoveryFor(item), ...extra };
+    row.outcome = classifyResult(row);
+    results.push(row);
   };
   let stopped = false;
   let checkpointFailed = false;
@@ -598,8 +620,16 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
     }
     const why = blocked(item) || ((await changedSinceScan(item)) && 'Changed since the scan; scan again to include it');
     if (why) {
-      log(item, false, `${why}, skipped`);
+      log(item, false, `${why}, skipped`, { uncertain: /could not check/i.test(why) });
       continue;
+    }
+    let beforeRecycleIds = [];
+    if (trackRecycleIdentity) {
+      try { beforeRecycleIds = (await recycleBinIds(runPS, [item.path]))[item.path]; }
+      catch (error) {
+        log(item, false, `Could not confirm the exact Recycle Bin backup; not deleted: ${error?.message || error}`, { uncertain: true });
+        continue;
+      }
     }
     try {
       await intent({ kind: item.kind, path: item.path, recycled: true });
@@ -608,9 +638,17 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
         log(item, false, msiFileDetail);
         continue;
       }
-      await trashItem(item.path);
-      await record({ kind: item.kind, path: item.path, recycled: true });
-      log(item, true, 'Moved to Recycle Bin');
+      await moveToRecycleBin(item.path);
+      let recovery = {};
+      if (trackRecycleIdentity) {
+        try {
+          const afterRecycleIds = (await recycleBinIds(runPS, [item.path]))[item.path];
+          const added = afterRecycleIds.filter((recycleId) => !beforeRecycleIds.includes(recycleId));
+          recovery = added.length === 1 ? { recycleId: added[0] } : { recycleIdentityUncertain: true };
+        } catch { recovery = { recycleIdentityUncertain: true }; }
+      } else recovery = { recycleIdentityUncertain: true };
+      await record({ kind: item.kind, path: item.path, recycled: true, ...recovery });
+      log(item, true, recovery.recycleId ? 'Moved to Recycle Bin; exact recovery copy recorded' : 'Moved to Recycle Bin; exact recovery copy could not be confirmed', { ...recovery, uncertain: !recovery.recycleId });
     } catch (e) {
       log(item, false, checkpointFailed ? String(e?.message || e) : `Could not move to Recycle Bin: ${e?.message || e}`);
     }
@@ -635,27 +673,47 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
   for (const item of allowed) {
     if (stopNow()) break;
     const entry = { kind: item.dir ? 'dir' : 'file', path: item.path, recycled: true };
+    let beforeRecycleIds = [];
+    if (trackRecycleIdentity) {
+      try { beforeRecycleIds = (await recycleBinIds(runPS, [item.path]))[item.path]; }
+      catch (error) {
+        log(item, false, `Could not confirm the exact Recycle Bin backup; not deleted: ${error?.message || error}`, { uncertain: true });
+        continue;
+      }
+    }
     await intent(entry);
-    try { await trashItem(item.path); await record(entry); log(item, true, 'Moved to Recycle Bin'); }
+    try {
+      await moveToRecycleBin(item.path);
+      let recovery = {};
+      if (trackRecycleIdentity) {
+        try {
+          const afterRecycleIds = (await recycleBinIds(runPS, [item.path]))[item.path];
+          const added = afterRecycleIds.filter((recycleId) => !beforeRecycleIds.includes(recycleId));
+          recovery = added.length === 1 ? { recycleId: added[0] } : { recycleIdentityUncertain: true };
+        } catch { recovery = { recycleIdentityUncertain: true }; }
+      } else recovery = { recycleIdentityUncertain: true };
+      await record({ ...entry, ...recovery });
+      log(item, true, recovery.recycleId ? 'Moved to Recycle Bin; exact recovery copy recorded' : 'Moved to Recycle Bin; exact recovery copy could not be confirmed', { ...recovery, uncertain: !recovery.recycleId });
+    }
     catch (e) { log(item, false, String(e?.message || e)); }
   }
 
   if (stopped) for (const item of items) if (!seen.has(item)) log(item, false, checkpointFailed ? 'Left in place — cleanup stopped because recovery information could not be saved' : 'Left in place — the removal was cancelled');
   if (checkpointFailed || manifest.inFlight) {
-    return { backupId: id, results, cancelled: stopped, interrupted: true, recoveryRequired: true };
+    return { backupId: id, results, summary: summarizeResults(results), cancelled: stopped, interrupted: true, recoveryRequired: true };
   }
   // Keep a backup only when something was actually removed.
   if (!manifest.entries.length) {
     await sys.removePath(dir);
     await sys.removePath(pendingFile());
-    return { backupId: null, results, cancelled: stopped };
+    return { backupId: null, results, summary: summarizeResults(results), cancelled: stopped };
   }
   await seal(dir, manifest);
   // Prove the new package can be restored before calling it done. Best
   // effort: a failed proof never fails the removal itself.
   await verifyPackage(id).catch(() => {});
   await sys.removePath(pendingFile());
-  return { backupId: id, results, cancelled: stopped };
+  return { backupId: id, results, summary: summarizeResults(results), cancelled: stopped };
 }
 
 // Recovery is fail-closed: unreadable evidence is never treated as an empty backup.
@@ -669,6 +727,8 @@ const validBackupFile = (name) => nonblank(name) && !/[\\/:<>"|?*\x00-\x1f]/.tes
 function validateRecoveryEntry(entry) {
   if (!validItem(entry, recoveryKinds)) throw new Error('invalid recovery entry');
   if ('file' in entry && !validBackupFile(entry.file)) throw new Error('invalid stored export filename');
+  if ('recycleId' in entry && (!validBackupFile(entry.recycleId) || !entry.recycleId.startsWith('$I'))) throw new Error('invalid exact Recycle Bin identity');
+  if ('recycleIdentityUncertain' in entry && entry.recycleIdentityUncertain !== true) throw new Error('invalid Recycle Bin identity state');
   if (['key', 'service', 'firewall'].includes(entry.kind) && !validBackupFile(entry.file)) throw new Error('missing stored export filename');
   if (entry.kind === 'task' && !(/^[a-f0-9]{32}$/i.test(entry.nativeTaskJournalId || '') || validBackupFile(entry.file))) throw new Error('missing native task journal or retained legacy export');
   if (['value', 'newvalue'].includes(entry.kind) && typeof entry.name !== 'string') throw new Error('invalid registry value name');
@@ -788,9 +848,59 @@ async function resolveInterruptedLocked(leaseToken, action) {
   return { action, results: [] };
 }
 
-// Deletes old backups beyond the limits (days, megabytes; 0 = no limit), oldest first, but
-// never the newest backup made for each title (each program), nor an unfinished one.
-async function pruneLocked(_leaseToken, { maxDays = 0, maxMB = 0 } = {}, now = Date.now(), hooks = {}) {
+// Read-only counterpart to pruning. It uses the same age/size selection policy as the remover.
+async function prunePlanLocked({ maxDays = 0, maxMB = 0 } = {}, now = Date.now()) {
+  if (!maxDays && !maxMB) return { results: [], summary: summarizeResults([], true) };
+  const all = await list();
+  const newest = new Set();
+  const seenTitles = new Set();
+  for (const backup of all) if (!seenTitles.has(backup.title)) (seenTitles.add(backup.title), newest.add(backup.id));
+  const pending = await readPending();
+  if (pending?.corrupt) throw new Error(pending.detail);
+  const candidates = all.filter((backup) => !newest.has(backup.id) && backup.id !== pending?.id && backup.complete !== false
+    && !backup.inFlight && (!backup.recovery || backup.recovery.status === 'completed')).reverse();
+  const reasons = new Map();
+  const totalBytes = new Map();
+  for (const backup of candidates) {
+    if (maxDays && now - new Date(backup.created).getTime() > maxDays * 86400000) {
+      reasons.set(backup.id, `Older than the {p0}-day backup limit`.replace('{p0}', String(maxDays)));
+    }
+  }
+  if (maxMB) {
+    await Promise.all(all.filter((backup) => !reasons.has(backup.id)).map(async (backup) => {
+      const bytes = (await sys.folderSize(path.join(backupRoot, backup.id), 100000, 5000)).bytes;
+      totalBytes.set(backup.id, bytes);
+    }));
+    let total = [...totalBytes.values()].reduce((sum, bytes) => sum + bytes, 0);
+    for (const backup of candidates) {
+      if (total <= maxMB * 1048576) break;
+      if (reasons.has(backup.id)) continue;
+      reasons.set(backup.id, `Needed to meet the {p0} MB backup limit`.replace('{p0}', String(maxMB)));
+      total -= totalBytes.get(backup.id) || 0;
+    }
+  }
+  const results = candidates.filter((backup) => reasons.has(backup.id)).map((backup) => ({
+    kind: 'backup',
+    path: backup.id,
+    name: backup.title,
+    backupId: backup.id,
+    created: backup.created,
+    bytes: totalBytes.get(backup.id) ?? null,
+    reason: reasons.get(backup.id),
+    ok: true,
+    detail: `Would permanently prune “${backup.title}” (${backup.id}).`,
+    recovery: { kind: 'none', detail: 'No backup-of-this-backup exists; pruning is permanent.' },
+    outcome: 'wouldRemove',
+  }));
+  return { results, summary: summarizeResults(results, true) };
+}
+
+export async function planPrune(limits, now = Date.now()) {
+  return prunePlanLocked(limits, now);
+}
+
+// Deletes old backups beyond the limits (days, megabytes; 0 = no limit), oldest first.
+async function pruneLocked(_leaseToken, limits = {}, now = Date.now(), hooks = {}) {
   // Called once, just before the first backup is actually removed (so a caller can
   // take a safety snapshot only when something is really about to be deleted).
   let hookDone = false;
@@ -800,41 +910,12 @@ async function pruneLocked(_leaseToken, { maxDays = 0, maxMB = 0 } = {}, now = D
       await hooks.beforeFirstRemove?.();
     }
   };
-  if (!maxDays && !maxMB) return [];
-  const all = await list(); // newest first
-  const newest = new Set();
-  const seenTitles = new Set();
-  for (const m of all) if (!seenTitles.has(m.title)) (seenTitles.add(m.title), newest.add(m.id));
-  const pending = await readPending();
-  if (pending?.corrupt) throw new Error(pending.detail);
-  const candidates = all.filter((m) => !newest.has(m.id) && m.id !== pending?.id && m.complete !== false && !m.inFlight && (!m.recovery || m.recovery.status === 'completed')).reverse(); // oldest first
   const removed = [];
-  for (const m of candidates) {
-    if (maxDays && now - new Date(m.created).getTime() > maxDays * 86400000) {
-      await beforeRemove();
-      await destroyLocked(m.id);
-      removed.push(m.id);
-    }
-  }
-  if (maxMB) {
-    const sizes = new Map();
-    await Promise.all(
-      all
-        .filter((m) => !removed.includes(m.id))
-        .map(async (m) => {
-          const bytes = (await sys.folderSize(path.join(backupRoot, m.id), 100000, 5000)).bytes;
-          sizes.set(m.id, bytes);
-        })
-    );
-    let total = [...sizes.values()].reduce((a, b) => a + b, 0);
-    for (const m of candidates) {
-      if (total <= maxMB * 1048576) break;
-      if (removed.includes(m.id)) continue;
-      await beforeRemove();
-      await destroyLocked(m.id);
-      removed.push(m.id);
-      total -= sizes.get(m.id) || 0;
-    }
+  const plan = await prunePlanLocked(limits, now);
+  for (const row of plan.results) {
+    await beforeRemove();
+    await destroyLocked(row.backupId);
+    removed.push(row.backupId);
   }
   return removed;
 }
@@ -898,6 +979,61 @@ async function binPresence(originals) {
   const paths = Array.isArray(arr) ? arr : [arr];
   if (!paths.every((target) => typeof target === 'string')) throw new Error('Invalid Recycle Bin observation');
   return new Set(paths.map((target) => target.toLowerCase()));
+}
+
+const RECYCLE_BIN_INDEX = `
+$ErrorActionPreference = 'Stop'
+$wanted = @([Console]::In.ReadToEnd() | ConvertFrom-Json)
+$records = @()
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Add-Type -Namespace Purgeon -Name LongPath -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern uint GetLongPathName(string s, System.Text.StringBuilder b, uint n);'
+function Get-LongPath([string]$p) {
+  if ($p -notmatch '~') { return $p }
+  $tail = ''; $head = $p
+  while ($head -and -not (Test-Path -LiteralPath $head -ErrorAction Stop)) { $tail = '\\' + (Split-Path -Leaf $head) + $tail; $head = Split-Path -Parent $head }
+  $sb = New-Object Text.StringBuilder 1024
+  if ($head -and [Purgeon.LongPath]::GetLongPathName($head, $sb, 1024) -gt 0) { return $sb.ToString() + $tail }
+  return $p
+}
+function Normalize-Path([string]$p) { return (Get-LongPath $p).TrimEnd('\\').ToLowerInvariant() }
+foreach ($root in @($wanted | ForEach-Object { [IO.Path]::GetPathRoot([string]$_) } | Sort-Object -Unique)) {
+  $bin = Join-Path $root ('$Recycle.Bin\\' + $sid)
+  if (-not (Test-Path -LiteralPath $bin -PathType Container -ErrorAction Stop)) { continue }
+  foreach ($i in Get-ChildItem -LiteralPath $bin -Filter '$I*' -Force -ErrorAction Stop) {
+    $b = [IO.File]::ReadAllBytes($i.FullName)
+    if ($b.Length -lt 28) { throw 'Recycle Bin metadata is incomplete' }
+    $version = [BitConverter]::ToInt64($b, 0)
+    if ($version -eq 2) {
+      $length = [BitConverter]::ToInt32($b, 24)
+      if ($length -lt 1 -or $length -gt 32768 -or 28 + ($length * 2) -ne $b.Length) { throw 'Recycle Bin path length is invalid' }
+      $original = [Text.Encoding]::Unicode.GetString($b, 28, ($length - 1) * 2)
+    } elseif ($version -eq 1 -and $b.Length -eq 544) {
+      $original = [Text.Encoding]::Unicode.GetString($b, 24, 520).TrimEnd([char]0)
+    } else { throw 'Recycle Bin metadata format is unsupported' }
+    foreach ($target in $wanted) {
+      if ((Normalize-Path ([string]$target)) -eq (Normalize-Path $original)) {
+        $payload = Join-Path $bin ('$R' + $i.Name.Substring(2))
+        if (Test-Path -LiteralPath $payload -ErrorAction Stop) {
+          $records += [pscustomobject]@{ path = [string]$target; id = [string]$i.Name }
+        }
+      }
+    }
+  }
+}
+[pscustomobject]@{ complete = $true; records = @($records) } | ConvertTo-Json -Compress -Depth 4
+`;
+
+async function recycleBinIds(run, originals) {
+  if (!originals.length) return Object.fromEntries(originals.map((target) => [target, []]));
+  const out = await run(RECYCLE_BIN_INDEX, { input: JSON.stringify(originals) });
+  const parsed = JSON.parse(out.trim() || '{}');
+  if (parsed?.complete !== true || !Array.isArray(parsed.records)
+    || !parsed.records.every((row) => isObject(row) && typeof row.path === 'string' && typeof row.id === 'string' && row.id.startsWith('$I') && validBackupFile(row.id))) {
+    throw new Error('Recycle Bin identity inventory is incomplete');
+  }
+  const result = Object.fromEntries(originals.map((target) => [target, []]));
+  for (const row of parsed.records) if (Object.hasOwn(result, row.path)) result[row.path].push(row.id);
+  return result;
 }
 
 const safeReadinessName = (name) => validBackupFile(name) && /^[a-z0-9][a-z0-9._-]*$/i.test(name);
@@ -995,9 +1131,11 @@ async function verifyPackage(id, shouldStop) {
   const hashes = manifest.fingerprint && regular.length ? await sys.sha256Files(regular.map((name) => path.join(dir, name))).catch(() => []) : [];
   const byName = new Map(regular.map((name, index) => [name, hashes[index]]));
   if (shouldStop?.()) return result(true);
-  const recycledPaths = manifest.entries.filter((entry) => entry.recycled && localObservedPath(entry.path) && !entry.path.includes('~')).map((entry) => entry.path);
-  const present = recycledPaths.length ? await binPresence(recycledPaths).catch(() => null) : null;
-  if (present) binChecked = recycledPaths.length;
+  const recycledPaths = [...new Set(manifest.entries.filter((entry) => entry.recycled && entry.recycleId && localObservedPath(entry.path)).map((entry) => entry.path))];
+  const recycleIndex = recycledPaths.length
+    ? await recycleBinIds((script, options) => sys.runPS(script, options.input, options.timeout), recycledPaths).catch(() => null)
+    : null;
+  if (recycleIndex) binChecked = recycledPaths.length;
   const add = (index, status, detail) => {
     entries.push({ index, status, detail });
     if (status === 'blocked') problems.push(detail);
@@ -1031,9 +1169,12 @@ async function verifyPackage(id, shouldStop) {
         }
       }
     } else if (entry.recycled) {
-      add(index, 'unknown', present?.has(entry.path.toLowerCase())
-        ? 'A matching original path was observed in the Recycle Bin. Exact item identity was not checked.'
-        : 'A matching Recycle Bin record could not be confirmed.');
+      const exactObserved = !!entry.recycleId && recycleIndex?.[entry.path]?.includes(entry.recycleId);
+      add(index, exactObserved ? 'checked' : 'unknown', exactObserved
+        ? 'The exact Recycle Bin record and payload were observed. File contents were not checked.'
+        : !entry.recycleId
+          ? 'Exact Recycle Bin identity was not recorded; another copy will not be used.'
+          : 'The exact Recycle Bin record and payload could not be confirmed.');
     } else {
       add(index, manifest.fingerprint ? 'checked' : 'unknown', manifest.fingerprint
         ? 'Inline recovery data passed manifest and seal checks.'
@@ -1043,32 +1184,20 @@ async function verifyPackage(id, shouldStop) {
   return record();
 }
 
-// Moves the newest Recycle Bin copy of each original path back into place, in one pass. Each
-// recycled item has a $I record holding its original path (format 2: path length at byte 24,
-// UTF-16 path from 28; format 1: fixed 520-byte path from 24) next to the $R item itself.
-// Resolves to { [original]: 'OK' | 'EXISTS' | 'NOTFOUND' | error text }.
+// Restores only the recorded $I/$R pair, never another Recycle Bin copy at the same path.
 async function restoreManyFromRecycleBinLocked(leaseToken, originals) {
   const { runPS } = recoveryCommands(leaseToken);
   if (!originals.length) return {};
+  const requests = originals.map((item) => typeof item === 'string' ? { path: item } : item);
+  if (requests.some((item) => !isObject(item) || !nonblank(item.path)
+    || (item.recycleId !== undefined && (!validBackupFile(item.recycleId) || !item.recycleId.startsWith('$I'))))) {
+    throw new Error('Invalid exact Recycle Bin restore request');
+  }
   const out = await runPS(
-    `# Windows PowerShell passes a parsed JSON array on as one object; assigning it first unrolls it.
-    $wanted = [Console]::In.ReadToEnd() | ConvertFrom-Json
-    $wanted = @($wanted)
+    `$ErrorActionPreference = 'Stop'
+    $wanted = @([Console]::In.ReadToEnd() | ConvertFrom-Json)
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $index = @{}
-    foreach ($root in @($wanted | ForEach-Object { [IO.Path]::GetPathRoot([string]$_) } | Sort-Object -Unique)) {
-      $bin = Join-Path $root ('$Recycle.Bin\\' + $sid)
-      foreach ($i in Get-ChildItem -LiteralPath $bin -Filter '$I*' -Force -ErrorAction SilentlyContinue) {
-        try { $b = [IO.File]::ReadAllBytes($i.FullName) } catch { continue }
-        if ($b.Length -lt 28) { continue }
-        if ([BitConverter]::ToInt64($b, 0) -eq 2) { $len = [BitConverter]::ToInt32($b, 24); $p = [Text.Encoding]::Unicode.GetString($b, 28, [Math]::Max(0, $len - 1) * 2) }
-        else { $p = [Text.Encoding]::Unicode.GetString($b, 24, [Math]::Min(520, $b.Length - 24)).TrimEnd([char]0) }
-        $t = [BitConverter]::ToInt64($b, 16); $k = $p.ToLowerInvariant()
-        if (-not $index.ContainsKey($k) -or $index[$k].Time -lt $t) { $index[$k] = @{ Info = $i; Time = $t; Bin = $bin } }
-      }
-    }
-    # The Recycle Bin records long paths; paths built from %TEMP% can hold 8.3 short names (SEANSH~1).
-    if (@($wanted) -match '~') { Add-Type -Namespace Purgeon -Name LongPath -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern uint GetLongPathName(string s, System.Text.StringBuilder b, uint n);' }
+    Add-Type -Namespace Purgeon -Name LongPath -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern uint GetLongPathName(string s, System.Text.StringBuilder b, uint n);'
     function Get-LongPath([string]$p) {
       if ($p -notmatch '~') { return $p }
       $tail = ''; $head = $p
@@ -1077,27 +1206,49 @@ async function restoreManyFromRecycleBinLocked(leaseToken, originals) {
       if ($head -and [Purgeon.LongPath]::GetLongPathName($head, $sb, 1024) -gt 0) { return $sb.ToString() + $tail }
       $p
     }
+    function Normalize-Path([string]$p) { return (Get-LongPath $p).TrimEnd('\\').ToLowerInvariant() }
     $result = @{}
     foreach ($w in $wanted) {
-      $orig = [string]$w
+      $orig = [string]$w.path
+      $moved = $false
       try {
-        if (Test-Path -LiteralPath $orig) { $result[$orig] = 'EXISTS'; continue }
-        $hit = $index[(Get-LongPath $orig).ToLowerInvariant()]
-        if (-not $hit) { $result[$orig] = 'NOTFOUND'; continue }
-        $item = Join-Path $hit.Bin ('$R' + $hit.Info.Name.Substring(2))
-        if (-not (Test-Path -LiteralPath $item)) { $result[$orig] = 'NOTFOUND'; continue }
+        if (Test-Path -LiteralPath $orig -ErrorAction Stop) { $result[$orig] = 'CONFLICT'; continue }
+        $id = [string]$w.recycleId
+        if (-not $id -or -not $id.StartsWith('$I') -or [IO.Path]::GetFileName($id) -ne $id) { $result[$orig] = 'NOIDENTITY'; continue }
+        $bin = Join-Path ([IO.Path]::GetPathRoot($orig)) ('$Recycle.Bin\\' + $sid)
+        $info = Join-Path $bin $id
+        if (-not (Test-Path -LiteralPath $info -PathType Leaf -ErrorAction Stop)) { $result[$orig] = 'NOTFOUND'; continue }
+        $b = [IO.File]::ReadAllBytes($info)
+        if ($b.Length -lt 28) { $result[$orig] = 'IDENTITYMISMATCH'; continue }
+        $version = [BitConverter]::ToInt64($b, 0)
+        if ($version -eq 2) {
+          $length = [BitConverter]::ToInt32($b, 24)
+          if ($length -lt 1 -or $length -gt 32768 -or 28 + ($length * 2) -ne $b.Length) { $result[$orig] = 'IDENTITYMISMATCH'; continue }
+          $recorded = [Text.Encoding]::Unicode.GetString($b, 28, ($length - 1) * 2)
+        } elseif ($version -eq 1 -and $b.Length -eq 544) {
+          $recorded = [Text.Encoding]::Unicode.GetString($b, 24, 520).TrimEnd([char]0)
+        } else { $result[$orig] = 'IDENTITYMISMATCH'; continue }
+        if ((Normalize-Path $recorded) -ne (Normalize-Path $orig)) { $result[$orig] = 'IDENTITYMISMATCH'; continue }
+        $item = Join-Path $bin ('$R' + $id.Substring(2))
+        if (-not (Test-Path -LiteralPath $item -ErrorAction Stop)) { $result[$orig] = 'NOTFOUND'; continue }
         $parent = Split-Path -Parent $orig
         if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        if (Test-Path -LiteralPath $orig -ErrorAction Stop) { $result[$orig] = 'CONFLICT'; continue }
         Move-Item -LiteralPath $item -Destination $orig -ErrorAction Stop
-        Remove-Item -LiteralPath $hit.Info.FullName -Force -ErrorAction SilentlyContinue
-        $result[$orig] = if (Test-Path -LiteralPath $orig) { 'OK' } else { 'Could not move it back' }
-      } catch { $result[$orig] = $_.Exception.Message }
+        $moved = $true
+        Remove-Item -LiteralPath $info -Force -ErrorAction Stop
+        $result[$orig] = if (Test-Path -LiteralPath $orig -ErrorAction Stop) { 'OK' } else { 'Could not move it back' }
+      } catch {
+        if ($moved -and (Test-Path -LiteralPath $orig -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath $item -ErrorAction SilentlyContinue)) { $result[$orig] = 'OK' }
+        elseif (Test-Path -LiteralPath $orig -ErrorAction SilentlyContinue) { $result[$orig] = 'CONFLICT' }
+        else { $result[$orig] = $_.Exception.Message }
+      }
     }
     $result | ConvertTo-Json -Compress`,
-    { input: JSON.stringify(originals) }
+    { input: JSON.stringify(requests) }
   );
   const result = JSON.parse(out.trim() || '{}');
-  if (!isObject(result) || originals.some(original => !Object.hasOwn(result, original) || typeof result[original] !== 'string')) throw new Error('Recycle Bin helper returned invalid or missing outcome evidence');
+  if (!isObject(result) || requests.some(({ path: original }) => !Object.hasOwn(result, original) || typeof result[original] !== 'string')) throw new Error('Recycle Bin helper returned invalid or missing outcome evidence');
   return result;
 }
 
@@ -1116,67 +1267,83 @@ async function restoreLocked(leaseToken, id, onlyIndexes, shouldStop, internalTo
   const changed = await verify(dir, manifest);
   const only = Array.isArray(onlyIndexes) ? new Set(onlyIndexes) : null;
   const results = [];
+  const pushResult = (entryIndex, entry, result) => {
+    const row = { ...entry, ...result, entryIndex, recovery: recoveryFor(entry) };
+    row.outcome = classifyResult(row);
+    results.push(row);
+  };
   const reportReadback = (status, detail) => {
     if (includeReadback) results.at(-1).readback = { status, detail, at: new Date().toISOString() };
   };
   for (const [entryIndex, e] of manifest.entries.entries()) {
     if (only && !only.has(entryIndex)) continue;
     if (shouldStop && shouldStop()) {
-      results.push({ ...e, ok: false, detail: 'Left in place — the restore was cancelled' });
+      pushResult(entryIndex, e, { ok: false, detail: 'Left in place — the restore was cancelled' });
       continue;
     }
     if (e.file && changed.has(e.file)) {
-      results.push({ ...e, ok: false, detail: 'Its backup file was changed after it was made, so it was not restored' });
+      pushResult(entryIndex, e, { ok: false, detail: 'Its backup file was changed after it was made, so it was not restored' });
       continue;
     }
     if (e.kind === 'key') {
       const r = await cmd.importKey(e.path, path.join(dir, e.file));
-      results.push({ ...e, ok: r.ok, detail: r.ok ? 'Key restored' : r.stderr });
+      pushResult(entryIndex, e, { ok: r.ok, detail: r.ok ? 'Key restored' : r.stderr });
     } else if (e.kind === 'newvalue') {
       let r = await cmd.deleteValue(e.path, e.name);
       if (!r.ok && /unable to find/i.test(r.stderr)) r = { ok: true };
-      results.push({ ...e, kind: 'value', ok: r.ok, detail: r.ok ? 'Recreated value removed again' : r.stderr });
+      pushResult(entryIndex, e, { kind: 'value', ok: r.ok, detail: r.ok ? 'Recreated value removed again' : r.stderr });
     } else if (e.kind === 'newkey') {
       // Only keys Purgeon itself created are removed again, and never a protected one.
       let r = isProtectedKey(e.path) ? { ok: false, stderr: 'Protected Windows key, left in place' } : await cmd.deleteKey(e.path);
       if (!r.ok && /unable to find/i.test(r.stderr)) r = { ok: true };
-      results.push({ ...e, kind: 'key', ok: r.ok, detail: r.ok ? 'Recreated key removed again' : r.stderr });
+      pushResult(entryIndex, e, { kind: 'key', ok: r.ok, detail: r.ok ? 'Recreated key removed again' : r.stderr });
     } else if (e.kind === 'value') {
       const r = await cmd.setValue(e.path, e.name, REG_TYPE[e.valueKind] || 'REG_SZ', e.data);
-      results.push({ ...e, ok: r.ok, detail: r.ok ? 'Value restored' : r.stderr });
+      pushResult(entryIndex, e, { ok: r.ok, detail: r.ok ? 'Value restored' : r.stderr });
     } else if (e.kind === 'service' && e.file) {
       const r = await cmd.importKey(`HKLM\\SYSTEM\\CurrentControlSet\\Services\\${e.path}`, path.join(dir, e.file));
-      results.push({ ...e, ok: r.ok, detail: r.ok ? 'Service restored; restart Windows to start it' : r.stderr });
+      pushResult(entryIndex, e, { ok: r.ok, detail: r.ok ? 'Service restored; restart Windows to start it' : r.stderr });
     } else if (e.kind === 'task') {
-      if (!/^[a-f0-9]{32}$/i.test(e.nativeTaskJournalId || '')) { results.push({ ...e, ok: false, detail: 'Legacy task XML requires manual review; it is not elevated recovery authority.' }); continue; }
+      if (!/^[a-f0-9]{32}$/i.test(e.nativeTaskJournalId || '')) { pushResult(entryIndex, e, { ok: false, detail: 'Legacy task XML requires manual review; it is not elevated recovery authority.' }); continue; }
       try {
         const native = await nativeTasks.recoveryStatus(e.nativeTaskJournalId);
         if (!native?.completed || native.deleted !== true || native.path !== e.path) throw new Error('Task backup does not reference a completed native deletion journal.');
         const restored = await nativeTasks.restoreDeleted(e.nativeTaskJournalId);
-        results.push({ ...e, ok: true, detail: 'Native task original restored disabled without overwriting another task' });
+        pushResult(entryIndex, e, { ok: true, detail: 'Native task original restored disabled without overwriting another task' });
         const exact = restored.settled === true && restored.changed === true && restored.task?.path === e.path && restored.task.enabled === false;
         reportReadback(exact ? 'confirmed' : 'unknown', exact ? 'Native readback confirmed the exact task path and disabled state.' : 'The exact disabled task could not be confirmed.');
       }
-      catch (error) { results.push({ ...e, ok: false, detail: error.message }); }
+      catch (error) { pushResult(entryIndex, e, { ok: false, detail: error.message }); }
     } else if (e.kind === 'firewall') {
       let confirmed = false;
       const out = await runPS(firewallRestoreScript(e.path, path.join(dir, e.file))).then((text) => {
         confirmed = text.trim() === 'OK';
         return text;
       }).catch((err) => err.message);
-      results.push({ ...e, ok: /^OK/.test(out.trim()), detail: /^OK/.test(out.trim()) ? 'Firewall rule restored' : out.trim() });
+      pushResult(entryIndex, e, { ok: /^OK/.test(out.trim()), detail: /^OK/.test(out.trim()) ? 'Firewall rule restored' : out.trim() });
       if (confirmed) reportReadback('confirmed', 'Readback matched the supported firewall rule fields.');
     } else if (e.recycled) {
+      if (!e.recycleId) {
+        pushResult(entryIndex, e, { ok: false, uncertain: true, detail: 'The exact Recycle Bin copy was not recorded; no item was restored.' });
+        continue;
+      }
       let recycled;
-      try { recycled = await restoreManyFromRecycleBinLocked(leaseToken, [e.path]); }
+      try { recycled = await restoreManyFromRecycleBinLocked(leaseToken, [{ path: e.path, recycleId: e.recycleId }]); }
       catch (error) {
-        results.push({ ...e, ok: false, uncertain: true, detail: `Restore outcome uncertain; inspect the original path before retrying: ${error.message}` });
+        pushResult(entryIndex, e, { ok: false, uncertain: true, detail: `Restore outcome uncertain; inspect the original path before retrying: ${error.message}` });
         continue;
       }
       const out = String(recycled[e.path] || 'Restore outcome uncertain; helper returned no result').trim();
-      const detail = { OK: 'Restored from the Recycle Bin', EXISTS: 'Already back in place', NOTFOUND: 'Not in the Recycle Bin any more (it may have been emptied)' }[out] || out.replace(/^ERR /, '');
-      results.push({ ...e, ok: out === 'OK' || out === 'EXISTS', ...(!recycled[e.path] ? { uncertain: true } : {}), detail });
-      if (includeReadback && out === 'EXISTS') reportReadback('unknown', 'The destination was already occupied. Its identity was not checked.');
+      const detail = {
+        OK: 'Restored from the exact Recycle Bin copy',
+        CONFLICT: 'Conflict: destination already exists; the Recycle Bin item was not restored.',
+        NOTFOUND: 'The exact Recycle Bin copy is no longer available.',
+        NOIDENTITY: 'The exact Recycle Bin copy was not recorded.',
+        IDENTITYMISMATCH: 'The recorded Recycle Bin item does not match this original path.',
+      }[out] || out.replace(/^ERR /, '');
+      const uncertain = out === 'IDENTITYMISMATCH' || !recycled[e.path];
+      pushResult(entryIndex, e, { ok: out === 'OK', ...(uncertain && { uncertain: true }), detail });
+      if (includeReadback && out === 'CONFLICT') reportReadback('unknown', 'The destination exists; its identity was not checked.');
       if (includeReadback && out === 'OK' && !shouldStop?.() && localObservedPath(e.path)) {
         const s = await Promise.resolve().then(() => sys.stat(e.path)).catch(() => null);
         const confirmed = s?.dir === (e.kind === 'dir');
@@ -1185,7 +1352,7 @@ async function restoreLocked(leaseToken, id, onlyIndexes, shouldStop, internalTo
           : 'The expected item type could not be observed at the original path.');
       }
     } else {
-      results.push({ ...e, ok: false, detail: 'Not restorable' });
+      pushResult(entryIndex, e, { ok: false, detail: 'Not restorable' });
     }
   }
   if (includeReadback) for (const item of results) if (item.ok && !item.uncertain && !item.readback) {
@@ -1238,29 +1405,39 @@ async function destroyLocked(id) {
 export async function exportPlan({ plan, format = 'html', fileName }) {
   const ext = format === 'csv' ? '.csv' : format === 'json' ? '.json' : '.html';
   const file = fileName || `purgeon-removal-plan-${new Date().toISOString().slice(0, 10)}${ext}`;
+  const summary = plan.summary || summarizeResults(plan.results || [], true);
+  const fullPlan = {
+    ...plan,
+    summary,
+    results: (plan.results || []).map((row) => ({
+      ...row,
+      outcome: row.outcome || classifyResult(row, true),
+      recovery: row.recovery || recoveryFor(row),
+    })),
+  };
   let content = '';
   if (format === 'csv') {
-    const lines = ['Kind,Path,Name,Detail,Ok'];
-    for (const r of plan.results) {
-      lines.push(`"${r.kind}","${(r.path || '').replace(/"/g, '""')}","${(r.name || '').replace(/"/g, '""')}","${(r.detail || '').replace(/"/g, '""')}","${r.ok}"`);
+    const lines = ['Kind,Path,Name,Selection reason,Recovery,Outcome,Detail'];
+    for (const r of fullPlan.results) {
+      lines.push(`"${r.kind}","${(r.path || '').replace(/"/g, '""')}","${(r.name || '').replace(/"/g, '""')}","${(r.reason || r.evidence || '').replace(/"/g, '""')}","${(r.recovery?.detail || '').replace(/"/g, '""')}","${r.outcome}","${(r.detail || '').replace(/"/g, '""')}"`);
     }
     content = lines.join('\r\n');
   } else if (format === 'json') {
-    content = JSON.stringify(plan, null, 2);
+    content = JSON.stringify(fullPlan, null, 2);
   } else {
     const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    const rows = plan.results.map((r) => `<tr><td>${esc(r.kind)}</td><td>${esc(r.path)}</td><td>${esc(r.name)}</td><td>${esc(r.detail)}</td><td>${r.ok ? 'yes' : 'no'}</td></tr>`).join('\n');
+    const rows = fullPlan.results.map((r) => `<tr><td>${esc(r.kind)}</td><td>${esc(r.path)}</td><td>${esc(r.name)}</td><td>${esc(r.reason || r.evidence)}</td><td>${esc(r.recovery?.detail)}</td><td>${esc(r.detail)}</td><td>${esc(r.outcome)}</td></tr>`).join('\n');
     content = `<!doctype html><meta charset="utf-8"><title>Purgeon Removal Plan</title>
 <style>body{font:13px Segoe UI,sans-serif;margin:24px}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:4px 8px;border-bottom:1px solid #ddd}th{background:#2a2a2a;color:#fff}tr:nth-child(even){background:#1a1a1a}</style>
 <h2>Purgeon Removal Plan</h2>
-<p>Generated ${new Date().toLocaleString()}. ${plan.results.length} items, ${plan.results.filter((r) => r.ok).length} would be removed, ${plan.results.filter((r) => !r.ok).length} would be skipped.</p>
-<table><tr><th>Kind</th><th>Path</th><th>Name</th><th>Detail</th><th>Ok</th></tr>
+<p>Generated ${new Date().toLocaleString()}. Would remove ${summary.wouldRemove}; already gone ${summary.alreadyGone}; skipped ${summary.skipped}; failed ${summary.failed}; uncertain ${summary.uncertain}.</p>
+<table><tr><th>Kind</th><th>Path</th><th>Name</th><th>Selection reason</th><th>Recovery</th><th>Detail</th><th>Outcome</th></tr>
 ${rows}
 </table>
 <p class="note">Review before approving. Nothing is changed until you confirm the removal in Purgeon.</p>`;
   }
   await sys.writeText(file, content);
-  return { file, format, items: plan.results.length };
+  return { file, format, items: fullPlan.results.length };
 }
 
 export { setRoot, removeItems, planRemoval, interrupted, resolveInterrupted, prune, list, restore, remove, restoreFromRecycleBin, restoreManyFromRecycleBin, verifyPackage };

@@ -204,14 +204,14 @@ test('completed receipt rejects missing or changed fingerprint and unknown state
 });
 
 test('recycled cancellation respects dispatch boundaries and reports actual completed moves', async () => {
-  const entries = ['first', 'second'].map(name => ({ kind: 'file', path: `C:\\Fixture\\${name}`, recycled: true }));
+  const entries = ['first', 'second'].map((name, index) => ({ kind: 'file', path: `C:\\Fixture\\${name}`, recycled: true, recycleId: `$I${index}` }));
   for (const stopBefore of [true, false]) {
     await fixture({ m: { ...manifest(), complete: true, entries } });
     let stopped = stopBefore;
     const moved = [];
     setSys({ runPS: async (_script, input) => {
-      const originals = JSON.parse(input); moved.push(...originals); stopped = true;
-      return JSON.stringify(Object.fromEntries(originals.map(p => [p, 'OK'])));
+      const originals = JSON.parse(input); moved.push(...originals.map(({ path }) => path)); stopped = true;
+      return JSON.stringify(Object.fromEntries(originals.map(({ path }) => [path, 'OK'])));
     } });
     const result = await backups.restore(id, undefined, () => stopped);
     assert.deepEqual(moved, stopBefore ? [] : [entries[0].path]);
@@ -222,7 +222,7 @@ test('recycled cancellation respects dispatch boundaries and reports actual comp
 });
 
 test('selective restore dispatches no excluded recycled entry; lost response reports uncertainty', async () => {
-  const entries = [{ kind: 'file', path: 'C:\\Fixture\\first', recycled: true }, { kind: 'newkey', path: 'HKCU\\Software\\Fixture' }];
+  const entries = [{ kind: 'file', path: 'C:\\Fixture\\first', recycled: true, recycleId: '$Ifirst' }, { kind: 'newkey', path: 'HKCU\\Software\\Fixture' }];
   await fixture({ m: { ...manifest(), complete: true, entries } });
   let calls = 0;
   setSys({ runPS: async () => { calls++; throw Error('Response lost after move'); } });
@@ -361,7 +361,7 @@ test('pending deletion committed before rejection leaves a terminal receipt and 
 });
 
 test('malformed or missing recycled helper response is uncertain rather than untouched', async () => {
-  const m = { ...manifest(), complete: true, entries: [{ kind: 'file', path: 'C:\\Fixture\\file', recycled: true }] };
+  const m = { ...manifest(), complete: true, entries: [{ kind: 'file', path: 'C:\\Fixture\\file', recycled: true, recycleId: '$Ifixture' }] };
   for (const response of ['invalid json', '{}', 'null']) {
     await fixture({ m });
     setSys({ runPS: async () => response });

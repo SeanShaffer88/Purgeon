@@ -6,6 +6,7 @@ import { rolldown } from 'rolldown';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { leftoverSections } from '../src/leftover-sections.js';
+import * as resultSummary from '../src/backend/result-summary.js';
 
 const require = createRequire(import.meta.url);
 const cache = new Map();
@@ -34,6 +35,7 @@ function componentModule(name) {
     if (id === './core-dialog.jsx') return { Dialog: dialog, Busy: noop, ConfirmDialog: noop, useModalLayer: noop };
     if (id === './onboarding.jsx') return { SettingHelp: noop };
     if (id === './backend/impact.js') return { summarizeImpact: noop, failureHint: noop };
+    if (id === './backend/result-summary.js') return resultSummary;
     if (id === './backend/winpath.js') return {};
     if (id === './leftover-sections.js') return { leftoverSections };
     if (id === './backend/saved-cleanup-plans.js') return { readSavedCleanupPlan: noop, reviewSavedCleanupPlan: noop };

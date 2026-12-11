@@ -60,6 +60,7 @@ import * as browsers from './backend/browsers.js';
 import * as dns from './backend/dns.js';
 import * as policy from './backend/policy.js';
 import * as maintenance from './backend/maintenance.js';
+import * as settingsApi from './backend/settings.js';
 import * as autostart from './backend/autostart.js';
 import * as schedule from './backend/schedule.js';
 import * as restorepoint from './backend/restorepoint.js';
@@ -395,7 +396,19 @@ async function run(args) {
   }
 
   if (cmd === '--maintenance') {
-    const settings = await sys.readText(`${sys.info.dataDir}\\settings.json`).then(JSON.parse).catch(() => ({}));
+    const settings = await settingsApi.readSettings();
+    if (flag(args, '--preview')) {
+      const out = await maintenance.preview(settings.maintenance || {}, settings);
+      if (j) return wrap(true, out);
+      const summary = out.summary;
+      const lines = [
+        'Maintenance preview — nothing changed.',
+        out.snapshot.detail,
+        `Would recycle ${summary.wouldRecycle}; permanently prune ${summary.wouldPrune}; already gone ${summary.alreadyGone}; skipped ${summary.skipped}; failed ${summary.failed}; uncertain ${summary.uncertain}.`,
+        ...out.results.map((row) => `  ${row.kind} ${row.name || row.path} — ${row.reason || 'reason not recorded'} — ${row.recovery?.detail || 'recovery unknown'} — ${row.detail}`),
+      ];
+      return wrap(true, `${lines.join('\r\n')}\r\n`);
+    }
     const out = await maintenance.run(settings.maintenance || {}, settings);
     return wrap(true, `${out.lines.join('\r\n')}\r\nReport: ${out.report}\r\n`);
   }
@@ -680,7 +693,11 @@ async function run(args) {
     return wrap(true, lines + '\r\n');
   }
   if (cmd === '-h' || cmd === '/?' || cmd === '--help' || !cmd) {
-    return wrap(true, HELP.replace(/\n/g, '\r\n'));
+    const help = HELP.replace(
+      '  --maintenance\n        Runs the weekly maintenance chosen in Tools › Scheduled Maintenance.',
+      '  --maintenance\n        Runs the weekly maintenance chosen in Tools › Scheduled Maintenance.\n  --maintenance --preview [--json]\n        Read-only preview of Recycle Bin cleanups and permanently pruned Recovery Packages.'
+    );
+    return wrap(true, help.replace(/\n/g, '\r\n'));
   }
   throw new Error(`Unknown command: ${cmd}.`);
 }

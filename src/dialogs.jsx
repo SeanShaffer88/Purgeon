@@ -8,6 +8,7 @@ import { SettingHelp } from './onboarding.jsx';
 
 import { summarizeImpact, failureHint } from './backend/impact.js';
 import { t } from './backend/i18n.js';
+import { classifyResult, summarizeResults } from './backend/result-summary.js';
 import { leftoverSections } from './leftover-sections.js';
 import { SavedPlanReview, useSavedPlanReview } from './saved-plan-review.jsx';
 import { PersistenceTraceDialog, usePersistenceTrace } from './persistence-trace.jsx';
@@ -909,7 +910,10 @@ export function GraphDialog({ onClose }) {
 }
 
 export function ResultsDialog({ title, results, note, onClose, onUndo }) {
-  const failed = results.filter((r) => !r.ok);
+  const summary = summarizeResults(results);
+  const restoring = results.some((r) => r.recycled || /restored|put back|recreated/i.test(r.detail || ''));
+  const rank = { uncertain: 0, failed: 1, skipped: 2, alreadyGone: 3, removed: 4 };
+  const ordered = [...results].sort((a, b) => (rank[a.outcome || classifyResult(a)] ?? 5) - (rank[b.outcome || classifyResult(b)] ?? 5));
   return (
     <Dialog
       title={title}
@@ -923,17 +927,25 @@ export function ResultsDialog({ title, results, note, onClose, onUndo }) {
       }
     >
       <p className="heading">
-        {failed.length ? tx("{p0} of {p1} items done, {p2} failed.", { p0: (results.length - failed.length), p1: (results.length), p2: (failed.length) }) : tx("All {p0} items done.", { p0: (results.length) })}
+        {tx("{p0} {p1}; already gone {p2}; skipped {p3}; failed {p4}; uncertain {p5}.", {
+          p0: restoring ? 'Restored' : 'Removed',
+          p1: summary.removed,
+          p2: summary.alreadyGone,
+          p3: summary.skipped,
+          p4: summary.failed,
+          p5: summary.uncertain,
+        })}
       </p>
       <div className="tree">
         {/* Problems first; very long reports (a junk cleanup) show the first 500 rows. */}
-        {[...failed, ...results.filter((r) => r.ok)].slice(0, 500).map((r, i) => (
+        {ordered.slice(0, 500).map((r, i) => (
           <div key={i} className={`result ${r.ok ? 'ok' : 'fail'}`}>
-            <span className="mark">{r.ok ? '✓' : '✗'}</span>
+            <span className="mark">{r.uncertain ? '?' : r.ok ? '✓' : '✗'}</span>
             <span className="path">{itemLabel(r)}</span>
             <span className="muted">
               {tx(r.detail)}
               {!r.ok && failureHint(r.detail) && <span className="hint"> · {failureHint(r.detail)}</span>}
+              {r.recovery?.detail && <><br />{tx("Recovery: {p0}", { p0: r.recovery.detail })}</>}
             </span>
 
           </div>

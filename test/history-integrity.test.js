@@ -39,3 +39,45 @@ test('partial transfer undo remains retryable and history marks only confirmed c
     result=[{ok:true,undoComplete:true}];await __handlers['history:undo']('fixture');assert.equal((await history.list())[0].undone,true);
   } finally { __handlers['transfer:undo']=original; }
 });
+
+test('partial file undo stores completed entry indexes and retries only failed items', async () => {
+  let source = JSON.stringify([{
+    id: 'file-undo',
+    time: new Date().toISOString(),
+    type: 'Removal',
+    title: 'Two files',
+    detail: '',
+    undone: false,
+    undo: { channel: 'backups:restore', arg: 'package-1' },
+  }]);
+  setSys({ makeDir: async () => {}, readOptionalText: async () => source, writeTextAtomic: async (_path, text) => { source = text; } });
+  await history.setRoot('C:\\HistoryFileUndo');
+  const original = __handlers['backups:restore'];
+  const calls = [];
+  __handlers['backups:restore'] = async (request) => {
+    calls.push(request);
+    return request.indexes === undefined
+      ? [
+          { entryIndex: 0, ok: false, detail: 'Conflict: destination already exists' },
+          { entryIndex: 1, ok: true, detail: 'Restored from exact copy' },
+        ]
+      : [{ entryIndex: 0, ok: true, detail: 'Restored from exact copy' }];
+  };
+  try {
+    const partial = await __handlers['history:undo']('file-undo');
+    assert.equal(partial[0].ok, false);
+    let entry = (await history.list())[0];
+    assert.equal(entry.undone, false);
+    assert.deepEqual(entry.undo.recovery, { total: 2, completed: [1] });
+
+    const retry = await __handlers['history:undo']('file-undo');
+    assert.equal(retry.length, 1);
+    assert.equal(retry[0].entryIndex, 0);
+    assert.deepEqual(calls[1].indexes, [0]);
+    entry = (await history.list())[0];
+    assert.equal(entry.undone, true);
+    assert.deepEqual(entry.undo.recovery, { total: 2, completed: [0, 1] });
+  } finally {
+    __handlers['backups:restore'] = original;
+  }
+});

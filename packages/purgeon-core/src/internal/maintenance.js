@@ -9,6 +9,7 @@ import * as junk from './junk.js';
 import * as snapshots from './snapshots.js';
 import * as backups from './backups.js';
 import * as history from './history.js';
+import { summarizeResults } from './result-summary.js';
 
 export const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 export const DEFAULTS = { enabled: false, day: 'Sunday', time: '10:00', snapshot: true, junk: ['usertemp', 'dumps', 'wer', 'thumbs', 'shaders'], health: false };
@@ -37,21 +38,28 @@ const fmt = (b) => (b < 1048576 ? `${(b / 1024).toFixed(0)} KB` : b < 1073741824
 export async function run(settings, limits = {}) {
   const m = { ...DEFAULTS, ...settings };
   const lines = [`Purgeon maintenance, ${new Date().toLocaleString()}`, ''];
+  const operationResults = [];
+  let snapshotFailed = false;
   if (m.snapshot) {
     const meta = await snapshots.take(`Weekly maintenance ${new Date().toISOString().slice(0, 10)}`, 'quick').catch((e) => ({ error: e.message }));
-    lines.push(meta.error ? `Snapshot failed: ${meta.error}` : `Snapshot taken: ${meta.name}`);
+    lines.push(meta.error ? `Snapshot failed: ${meta.error}` : meta.cancelled ? 'Snapshot cancelled.' : `Snapshot taken: ${meta.name}`);
+    snapshotFailed = !!meta.error || meta.cancelled === true;
   }
-  const wanted = (m.junk || []).filter((id) => junk.CATEGORIES.some((c) => c.id === id));
-  if (wanted.length) {
-    const cats = (await junk.scan()).filter((c) => wanted.includes(c.id) && c.items.length);
-    if (cats.length) {
-      const bytes = cats.reduce((n, c) => n + c.bytes, 0);
-      const title = `Weekly maintenance junk (${cats.map((c) => c.label).join(', ')})`;
-      const { backupId, results } = await backups.removeItems({ title, items: junk.cleanupItems(cats) });
-      const done = results.filter((r) => r.ok).length;
-      lines.push(`Junk files: ${done} of ${results.length} items (about ${fmt(bytes)}) moved to the Recycle Bin.`);
-      if (backupId) await history.record({ type: 'Removal', title: `Removed ${done} items: ${title}`, detail: `Backup ${backupId}`, undo: { channel: 'backups:restore', arg: backupId } });
-    } else lines.push('Junk files: nothing to clean.');
+  if (snapshotFailed) {
+    lines.push('Cleanup and backup pruning skipped because the requested snapshot failed.');
+  } else {
+    const wanted = (m.junk || []).filter((id) => junk.CATEGORIES.some((c) => c.id === id));
+    if (wanted.length) {
+      const cats = (await junk.scan()).filter((c) => wanted.includes(c.id) && c.items.length);
+      if (cats.length) {
+        const bytes = cats.reduce((n, c) => n + c.bytes, 0);
+        const title = `Weekly maintenance junk (${cats.map((c) => c.label).join(', ')})`;
+        const { backupId, results: cleanupResults, summary: cleanupSummary } = await backups.removeItems({ title, items: junk.cleanupItems(cats) });
+        operationResults.push(...cleanupResults);
+        lines.push(`Junk files: removed ${cleanupSummary?.removed ?? cleanupResults.filter((r) => r.ok && !/already gone/i.test(r.detail)).length}, already gone ${cleanupSummary?.alreadyGone ?? 0}, skipped ${cleanupSummary?.skipped ?? 0}, failed ${cleanupSummary?.failed ?? 0}, uncertain ${cleanupSummary?.uncertain ?? 0} (about ${fmt(bytes)} selected).`);
+        if (backupId) await history.record({ type: 'Removal', title: `Removed items: ${title}`, detail: `Recovery Package ${backupId}`, undo: { channel: 'backups:restore', arg: backupId } });
+      } else lines.push('Junk files: nothing to clean.');
+    }
   }
   if (m.health) {
     const { runChecks } = await import('./health.js');
@@ -63,10 +71,56 @@ export async function run(settings, limits = {}) {
       for (const c of health.checks.filter((x) => x.status === 'warn' || x.status === 'fail')) lines.push(`  - ${c.label}: ${c.detail}`);
     } else lines.push('Health check: could not run.');
   }
-  const removed = await backups.prune({ maxDays: Number(limits.backupMaxDays) || 0, maxMB: Number(limits.backupMaxMB) || 0 }).catch(() => []);
-  if (removed.length) lines.push(`Backup limits: ${removed.length} old backups removed.`);
+  if (!snapshotFailed) {
+    const pruneLimits = { maxDays: Number(limits.backupMaxDays) || 0, maxMB: Number(limits.backupMaxMB) || 0 };
+    try {
+      const plan = await backups.planPrune(pruneLimits);
+      const removed = await backups.prune(pruneLimits);
+      const removedIds = new Set(removed);
+      for (const row of plan.results) {
+        if (removedIds.has(row.backupId)) operationResults.push({ ...row, ok: true, outcome: 'removed', detail: `Permanently pruned “${row.name}” (${row.backupId}).` });
+        else operationResults.push({ ...row, ok: false, uncertain: true, outcome: 'uncertain', detail: `Could not confirm whether “${row.name}” was pruned.` });
+      }
+      if (removed.length) lines.push(`Backup limits: ${removed.length} old backups permanently pruned.`);
+    } catch (error) {
+      operationResults.push({ kind: 'backup', path: 'Backup limits', ok: false, uncertain: true, detail: `Could not confirm backup pruning: ${error?.message || error}` });
+      lines.push('Backup limits: pruning outcome could not be confirmed.');
+    }
+  }
+  const summary = summarizeResults(operationResults);
+  lines.push(`Maintenance results: removed ${summary.removed}, already gone ${summary.alreadyGone}, skipped ${summary.skipped}, failed ${summary.failed}, uncertain ${summary.uncertain}.`);
   const report = path.join(dir, `${new Date().toISOString().slice(0, 10)}.txt`);
   await sys.writeText(report, lines.join('\r\n') + '\r\n');
   await history.record({ type: 'Maintenance', title: 'Weekly maintenance ran', detail: lines.slice(2).join(' ') || 'Nothing to do' });
-  return { report, lines };
+  return { report, lines, results: operationResults, summary };
+}
+
+// Read-only preview for the selected weekly maintenance settings. It never snapshots,
+// removes files, prunes backups, writes a report, or records history.
+export async function preview(settings, limits = {}) {
+  const m = { ...DEFAULTS, ...settings };
+  const wanted = new Set((m.junk || []).filter((id) => junk.CATEGORIES.some((category) => category.id === id)));
+  const categories = (await junk.scan()).filter((category) => wanted.has(category.id) && category.items.length);
+  const junkPlan = categories.length
+    ? await backups.planRemoval({ items: junk.cleanupItems(categories) })
+    : { results: [], summary: summarizeResults([], true) };
+  const prunePlan = await backups.planPrune({
+    maxDays: Number(limits.backupMaxDays) || 0,
+    maxMB: Number(limits.backupMaxMB) || 0,
+  });
+  const results = [
+    ...junkPlan.results,
+    ...prunePlan.results,
+  ];
+  const summary = summarizeResults(results, true);
+  return {
+    readOnly: true,
+    snapshot: m.snapshot ? { selected: true, detail: 'Would take a Quick snapshot before cleanup.' } : { selected: false, detail: 'No snapshot selected.' },
+    summary: {
+      ...summary,
+      wouldRecycle: junkPlan.summary?.wouldRemove || 0,
+      wouldPrune: prunePlan.summary?.wouldRemove || 0,
+    },
+    results,
+  };
 }

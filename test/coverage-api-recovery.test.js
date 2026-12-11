@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as leftovers from '../packages/purgeon-core/src/features/leftovers.js';
 import * as backups from '../packages/purgeon-core/src/features/backups.js';
 import * as history from '../packages/purgeon-core/src/features/history.js';
+import * as maintenance from '../packages/purgeon-core/src/features/maintenance.js';
 import { api } from '../src/backend/api.js';
 import { createCoverageApiFixture } from './coverage-api-fixture.js';
 
@@ -50,6 +51,18 @@ test('approved application removal persists a sealed package and history, then r
   assert.deepEqual(f.approvals.map(request => request.channel), ['items:remove', 'history:list', 'backups:restore', 'history:list']);
 });
 
+test('undo restores the exact recorded Recycle Bin copy when a newer copy shares the path', async () => {
+  const target = item('same-path');
+  seed(target);
+  const removed = await remove([target]);
+  const originalId = f.manifest(removed.backupId).entries[0].recycleId;
+  f.recycleIds.set(target.path, [originalId, '$Inewer']);
+  const result = await backups.restore(removed.backupId);
+  assert.equal(result[0].ok, true);
+  assert.equal(f.present.has(target.path), true);
+  assert.deepEqual(f.recycleIds.get(target.path), ['$Inewer']);
+});
+
 test('failed initial checkpoint admits no deletion or success history and releases both guards', async () => {
   const selected = item('backup-denied'); seed(selected);
   f.control.write = path => { if (path.endsWith('manifest.json')) throw Error('fixture write denied'); };
@@ -75,7 +88,7 @@ test('corrupt pending evidence blocks real removal before storage writes and is 
 test('fresh ownership and modification checks reject stale scan selections without deleting them', async () => {
   const owned = item('owned'), changed = { ...item('changed'), seen: 10 };
   seed(owned, changed);
-  f.control.inventory = { programs: [{ key: 'HKCU\\Software\\Other', name: 'Other program', location: owned.path }], shared: [] };
+  f.control.inventory = { complete: true, programs: [{ key: 'HKCU\\Software\\Other', name: 'Other program', location: owned.path }], shared: [] };
   f.control.stat = path => path === changed.path ? { modified: 3011 } : null;
   const result = await remove([owned, changed]);
   assert.equal(result.backupId, null);
@@ -163,9 +176,10 @@ test('partial selected restore reports exact outcomes and leaves unselected virt
   seed(first, missing, untouched);
   const removed = await remove([first, missing, untouched]);
   f.recycled.delete(missing.path);
+  f.recycleIds.delete(missing.path);
   const result = await backups.restoreEntries({ id: removed.backupId, indexes: [0, 1] });
   assert.deepEqual(result.map(row => row.ok), [true, false]);
-  assert.match(result[1].detail, /Not in the Recycle Bin/);
+  assert.match(result[1].detail, /exact Recycle Bin copy is no longer available/);
   assert.equal(f.present.has(first.path), true);
   assert.equal(f.recycled.has(untouched.path), true);
   assert.equal((await history.list())[0].detail, '1 of 2 entries restored');
@@ -176,6 +190,7 @@ test('partial interrupted rollback retains durable progress and refuses automati
   const first = item('partial-first'), missing = item('partial-missing'); seed(first, missing);
   const removed = await remove([first, missing]); interruptCompleted(removed.backupId);
   f.recycled.delete(missing.path);
+  f.recycleIds.delete(missing.path);
   const result = await backups.resolveInterrupted('rollback');
   assert.equal(result.retained, true); assert.equal(result.reviewRequired, true);
   assert.deepEqual(result.results.map(row => row.ok), [true, false]);
@@ -192,10 +207,11 @@ test('partial interrupted rollback retains durable progress and refuses automati
 test('restore cancellation stops between entries while retaining the sealed recovery package', async () => {
   const first = item('restore-cancel-first'), second = item('restore-cancel-second'); seed(first, second);
   const removed = await remove([first, second]);
-  f.control.restore = async paths => {
+  f.control.restore = async requests => {
     await backups.restoreCancel();
-    f.present.add(paths[0]); f.recycled.delete(paths[0]);
-    return JSON.stringify({ [paths[0]]: 'OK' });
+    const target = requests[0].path;
+    f.present.add(target); f.recycled.delete(target);
+    return JSON.stringify({ [target]: 'OK' });
   };
   const result = await backups.restore(removed.backupId);
   assert.equal(result[0].ok, true);
@@ -203,6 +219,17 @@ test('restore cancellation stops between entries while retaining the sealed reco
   assert.equal(f.recycled.has(second.path), true);
   assert.equal(f.manifest(removed.backupId).complete, true);
   assert.equal(f.calls.filter(([kind]) => kind === 'restore').length, 1);
+});
+
+test('maintenance preview returns the shared summary without snapshots or mutations', async () => {
+  const result = await maintenance.preview({ snapshot: true, junk: [] });
+  assert.equal(result.readOnly, true);
+  assert.equal(result.snapshot.selected, true);
+  assert.deepEqual(result.summary, {
+    total: 0, removed: 0, wouldRemove: 0, alreadyGone: 0, skipped: 0, failed: 0, uncertain: 0,
+    wouldRecycle: 0, wouldPrune: 0,
+  });
+  assert.equal(f.calls.some(([kind]) => ['write', 'trash', 'remove'].includes(kind)), false);
 });
 
 test('prototype and unknown requests reject without invoking inherited functions or acquiring recovery admission', async () => {

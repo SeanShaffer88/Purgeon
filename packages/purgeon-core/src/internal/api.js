@@ -266,7 +266,7 @@ const handlers = {
   'backups:restore': (request) => {
     const stop = newStop('restoreRun');
     const id = typeof request === 'string' ? request : request?.id;
-    return backups.restore(id, undefined, () => stop.stopped, { includeReadback: request?.includeReadback === true });
+    return backups.restore(id, request?.indexes, () => stop.stopped, { includeReadback: request?.includeReadback === true });
   },
   'backups:restoreCancel': () => stopOp('restoreRun'),
   'backups:restoreEntries': ({ id, indexes, includeReadback }) => {
@@ -421,6 +421,10 @@ const handlers = {
   'maintenance:runNow': async () => {
     const s = await readSettings();
     return maintenance.run(s.maintenance || {}, s);
+  },
+  'maintenance:preview': async (settings = {}) => {
+    const s = await readSettings();
+    return maintenance.preview({ ...maintenance.DEFAULTS, ...settings }, s);
   },
   // 1. uninstall queue
   'queue:get': () => queue.get(),
@@ -890,6 +894,23 @@ handlers['history:undo'] = async (id) => {
   if (!entry) throw new Error('That change is no longer in the history.');
   if (entry.undone) throw new Error('This change was already undone.');
   if (!entry.undo) throw new Error(entry.type === 'Uninstall' ? 'An uninstall cannot be undone here. Reinstall the program, or use the restore point made before it.' : 'This change cannot be undone here.');
+  if (entry.undo.channel === 'backups:restore') {
+    const progress = entry.undo.recovery;
+    const request = typeof entry.undo.arg === 'string' ? { id: entry.undo.arg } : { ...entry.undo.arg };
+    if (progress) request.indexes = Array.from({ length: progress.total }, (_, index) => index).filter((index) => !progress.completed.includes(index));
+    request.includeReadback = true;
+    const result = await handlers['backups:restore'](request);
+    if (!Array.isArray(result)) return result;
+    const total = progress?.total ?? Math.max(0, ...result.map((row) => Number.isInteger(row.entryIndex) ? row.entryIndex + 1 : 0));
+    const completed = [...new Set([
+      ...(progress?.completed || []),
+      ...result.filter((row) => row.ok === true && row.uncertain !== true && Number.isInteger(row.entryIndex)).map((row) => row.entryIndex),
+    ])];
+    await history.updateUndoProgress(id, total, completed);
+    if (total === 0 || completed.length !== total) return result;
+    await history.markUndone(id);
+    return result;
+  }
   const result = await handlers[entry.undo.channel](entry.undo.arg);
   if (entry.undo.channel === 'transfer:undo' && (!Array.isArray(result) || result.some((row) => row.ok !== true || row.undoComplete !== true))) return result;
   await history.markUndone(id);
@@ -958,7 +979,7 @@ games:list graph:graph graph:program snapshots:list snapshots:compare
 junk:scan junk:scanSystem drivers:list drivers:advisor drivers:candidates drivers:recovery
 programs:insights programs:sizeHistory files:signatures security:verifySignature
 owners:who owners:pick orphans:scan winget:available winget:upgrades winget:find
-archive:list running:bootImpact running:inbound maintenance:status
+archive:list running:bootImpact running:inbound maintenance:status maintenance:preview
 queue:get queue:restartPending trials:list
 explore:diskMap disk:drives disk:scan disk:list disk:measure disk:open
 processes:sample processes:alertThresholds processes:openFolder power:state

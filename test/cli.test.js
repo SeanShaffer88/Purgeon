@@ -4,6 +4,8 @@ import { parseCliArgs } from '../src/cli-args.js';
 import { runCli } from '../src/cli.js';
 import { setSys } from '../src/backend/sys.js';
 import * as snapshots from '../src/backend/snapshots.js';
+import * as backups from '../src/backend/backups.js';
+import * as maintenance from '../src/backend/maintenance.js';
 import { createNodeSys } from './node-sys.js';
 
 const invalid = [
@@ -22,6 +24,7 @@ const invalid = [
   ['short help mixed with operation', ['--maintenance', '-h'], /one command/],
   ['Windows help mixed with operation', ['--maintenance', '/?'], /one command/],
   ['unknown option', ['--maintenance', '--dry-run'], /Unknown option/],
+  ['maintenance JSON requires preview', ['--maintenance', '--json'], /read-only/i],
   ['option for another command', ['--maintenance', '--preset', 'quick'], /Unknown option/],
   ['extra positional value', ['--autostart', 'on', 'off'], /Unexpected argument/],
   ['missing snapshot name', ['--snapshot'], /Give the snapshot a name/],
@@ -79,6 +82,8 @@ test('parses every documented operation and preserves names and paths', () => {
     [['--list-snapshots', '--JSON'], '--list-snapshots', [], { '--json': true }],
     [['--monitor', 'C:\\Downloads\\My setup.exe', '--name', 'My Program'], '--monitor', ['C:\\Downloads\\My setup.exe'], { '--name': 'My Program' }],
     [['--maintenance'], '--maintenance', [], {}],
+    [['--maintenance', '--preview'], '--maintenance', [], { '--preview': true }],
+    [['--maintenance', '--preview', '--json'], '--maintenance', [], { '--preview': true, '--json': true }],
     [['--autostart', 'ON'], '--autostart', ['ON'], {}],
     [['--autostart', 'off'], '--autostart', ['off'], {}],
   ];
@@ -98,7 +103,11 @@ test('help aliases print help without initializing the backend', async () => {
     assert.match(output, /Purgeon command line/);
     assert.match(output, /Use one command at a time/);
     assert.doesNotMatch(output, /portableapps|paf\.exe|makensis/i);
-    assert.equal(output, `\r\n${sharedHelp.replace(/\n/g, '\r\n')}`);
+    const expected = sharedHelp.replace(
+      '  --maintenance\n        Runs the weekly maintenance chosen in Tools › Scheduled Maintenance.',
+      '  --maintenance\n        Runs the weekly maintenance chosen in Tools › Scheduled Maintenance.\n  --maintenance --preview [--json]\n        Read-only preview of Recycle Bin cleanups and permanently pruned Recovery Packages.'
+    );
+    assert.equal(output, `\r\n${expected.replace(/\n/g, '\r\n')}`);
   }
 });
 
@@ -268,4 +277,58 @@ test('--history, --archive and --timeline dispatch and print their lists', async
   await runCli(['--timeline'], init);
   assert.match(output, /Removed: Old App|Nothing recorded yet/);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('--maintenance preview prints the shared safety summary and JSON result without writes', async () => {
+  const dataDir = `C:\\MaintenanceCLI\\${Date.now()}`;
+  const backupRoot = `${dataDir}\\backups`;
+  const output = [];
+  const exits = [];
+  const manifests = [
+    { id: 'older', title: 'Cleanup', created: '2020-01-01T00:00:00.000Z', complete: true, entries: [] },
+  ];
+  manifests.push({
+    id: 'newer', title: 'Cleanup', created: '2026-12-09T00:00:00.000Z', complete: true, entries: [],
+  });
+  const files = new Map([
+    [`${dataDir}\\settings.json`, JSON.stringify({ maintenance: { snapshot: false, junk: [] }, backupMaxDays: 1 })],
+    ...manifests.map((manifest) => [`${backupRoot}\\${manifest.id}\\manifest.json`, JSON.stringify(manifest)]),
+  ]);
+  const before = [...files];
+  setSys({
+    info: { dataDir, env: {} },
+    makeDir: async () => {},
+    readDir: async (target) => {
+      if (target === backupRoot) return manifests.map(({ id }) => ({ name: id, dir: true, file: false, link: false }));
+      if (manifests.some(({ id }) => target === `${backupRoot}\\${id}`)) return [{ name: 'manifest.json', dir: false, file: true, link: false }];
+      return [];
+    },
+    readText: async (target) => {
+      if (files.has(target)) return files.get(target);
+      throw new Error(`Missing fixture file ${target}`);
+    },
+    readOptionalText: async (target) => files.get(target) ?? null,
+    stat: async (target) => files.has(target) ? { modified: 1, dir: false, size: files.get(target).length } : null,
+    listJunk: async () => [],
+    print: async (text) => { output.push(text); },
+    quit: async (code) => { exits.push(code); },
+  });
+  await backups.setRoot(backupRoot);
+  await maintenance.setRoot(`${dataDir}\\reports`);
+  const initialize = async () => {};
+
+  await runCli(['--maintenance', '--preview'], initialize);
+  assert.equal(exits.pop(), 0);
+  assert.match(output.join(''), /Maintenance preview — nothing changed/);
+  assert.match(output.join(''), /Would recycle 0; permanently prune 1/);
+  assert.match(output.join(''), /Cleanup — Older than the 1-day backup limit/);
+
+  output.length = 0;
+  await runCli(['--maintenance', '--preview', '--json'], initialize);
+  assert.equal(exits.pop(), 0);
+  const wrapped = JSON.parse(output.join('').trim());
+  assert.equal(wrapped.ok, true);
+  assert.equal(wrapped.output.summary.wouldPrune, 1);
+  assert.equal(wrapped.output.results[0].recovery.kind, 'none');
+  assert.deepEqual([...files], before);
 });

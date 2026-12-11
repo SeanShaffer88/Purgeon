@@ -17,7 +17,10 @@ const validEntry = (entry) => entry && typeof entry === 'object' && !Array.isArr
   && (typeof entry.id === 'string' || typeof entry.id === 'number') && typeof entry.time === 'string' && Number.isFinite(Date.parse(entry.time))
   && typeof entry.type === 'string' && typeof entry.title === 'string' && typeof entry.detail === 'string'
   && (entry.undone === undefined || typeof entry.undone === 'boolean')
-  && (entry.undo == null || typeof entry.undo === 'object' && !Array.isArray(entry.undo) && typeof entry.undo.channel === 'string');
+  && (entry.undo == null || typeof entry.undo === 'object' && !Array.isArray(entry.undo) && typeof entry.undo.channel === 'string'
+    && (entry.undo.recovery === undefined || entry.undo.recovery && Number.isInteger(entry.undo.recovery.total) && entry.undo.recovery.total >= 0
+      && Array.isArray(entry.undo.recovery.completed) && entry.undo.recovery.completed.every((n) => Number.isInteger(n) && n >= 0 && n < entry.undo.recovery.total)
+      && new Set(entry.undo.recovery.completed).size === entry.undo.recovery.completed.length));
 export async function list() {
   if (!file) return [];
   try {
@@ -47,4 +50,24 @@ export function record({ type, title, detail = '', undo = null }) {
   return update((entries) => [entry, ...entries]).then(() => entry);
 }
 
-export const markUndone = (id) => update((entries) => entries.map((e) => (e.id === id ? { ...e, undone: true, undoneAt: new Date().toISOString() } : e)));
+export const updateUndoProgress = (id, total, completed) => update((entries) => {
+  if (!Number.isInteger(total) || total < 0 || !Array.isArray(completed)
+    || completed.some((n) => !Number.isInteger(n) || n < 0 || n >= total)) throw new Error('Invalid undo recovery progress');
+  const unique = [...new Set(completed)].sort((a, b) => a - b);
+  let found = false;
+  const next = entries.map((entry) => {
+    if (entry.id !== id) return entry;
+    found = true;
+    if (!entry.undo || entry.undo.channel !== 'backups:restore') throw new Error('This history entry has no item recovery operation');
+    return { ...entry, undo: { ...entry.undo, recovery: { total, completed: unique } } };
+  });
+  if (!found) throw new Error('Change History entry no longer exists');
+  return next;
+});
+
+export const markUndone = (id) => update((entries) => entries.map((entry) => {
+  if (entry.id !== id) return entry;
+  const progress = entry.undo?.recovery;
+  if (progress && progress.completed.length !== progress.total) throw new Error('Undo still has items that need recovery');
+  return { ...entry, undone: true, undoneAt: new Date().toISOString() };
+}));

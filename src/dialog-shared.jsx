@@ -1,5 +1,6 @@
 import { tx } from './backend/i18n.js';
 import { failureHint } from './backend/impact.js';
+import { classifyResult, summarizeResults } from './backend/result-summary.js';
 import { useId, useState } from 'react';
 
 export const itemLabel = (i) =>
@@ -62,7 +63,9 @@ function CleanupImpactView({ results, impact }) {
 
 // A dry run's results: what would happen to each selected item, with nothing changed.
 export function PlanView({ results, onBack, onExport, impact, onSave }) {
-  const skipped = results.filter((r) => !r.ok);
+  const summary = summarizeResults(results, true);
+  const rank = { uncertain: 0, failed: 1, skipped: 2, alreadyGone: 3, wouldRemove: 4 };
+  const ordered = [...results].sort((a, b) => (rank[a.outcome || classifyResult(a, true)] ?? 5) - (rank[b.outcome || classifyResult(b, true)] ?? 5));
   const [saveStatus, setSaveStatus] = useState('');
   const save = async () => {
     setSaveStatus('saving');
@@ -77,7 +80,9 @@ export function PlanView({ results, onBack, onExport, impact, onSave }) {
       <div className="plan-bar">
         <b>{tx("Dry run · nothing was changed.")}</b>
         <span className="muted">
-          {results.length - skipped.length}{tx(" would be removed or put back")}{skipped.length ? tx(", {p0} would be skipped", { p0: (skipped.length) }) : ''}.
+          {tx("Would remove {p0}; already gone {p1}; skipped {p2}; failed {p3}; uncertain {p4}.", {
+            p0: summary.wouldRemove, p1: summary.alreadyGone, p2: summary.skipped, p3: summary.failed, p4: summary.uncertain,
+          })}
         </span>
         <span className="plan-actions">
           {onSave && <button onClick={save} disabled={saveStatus === 'saving'}>{tx("Save Plan…")}</button>}
@@ -90,13 +95,15 @@ export function PlanView({ results, onBack, onExport, impact, onSave }) {
       {saveStatus === 'failed' && <p className="impact-note" role="alert">{tx("Could not save the cleanup plan.")}</p>}
       {impact && <CleanupImpactView results={results} impact={impact} />}
       <div className="tree">
-        {[...skipped, ...results.filter((r) => r.ok)].slice(0, 800).map((r, i) => (
+        {ordered.slice(0, 800).map((r, i) => (
           <div key={i} className={`result ${r.ok ? 'ok' : 'fail'}`}>
             <span className="mark">{r.ok ? '→' : '–'}</span>
             <span className="path">{itemLabel(r)}</span>
             <span className="muted">
               {tx(r.detail)}
               {!r.ok && failureHint(r.detail) && <span className="hint"> · {failureHint(r.detail)}</span>}
+              <br />{tx("Why selected: {p0}", { p0: r.reason || r.evidence || 'Selection reason not recorded.' })}
+              <br />{tx("Recovery: {p0}", { p0: r.recovery?.detail || 'Recovery information not recorded.' })}
             </span>
           </div>
         ))}

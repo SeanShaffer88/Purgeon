@@ -7,13 +7,14 @@ import { recoveryLeaseFixture } from './recovery-lease-fixture.js';
 // nothing here opens a file, process, registry key, or network connection.
 export async function createCoverageApiFixture() {
   const root = 'C:\\CoverageApiFixture';
-  const files = new Map(), present = new Set(), recycled = new Set(), calls = [], approvals = [];
+  const files = new Map(), present = new Set(), recycled = new Set(), recycleIds = new Map(), calls = [], approvals = [];
   const control = {};
   const lease = recoveryLeaseFixture();
   let held = false;
   const host = {
     info: { dataDir: root, env: { TEMP: 'C:\\CoverageApiTemp' } },
     makeDir: async () => {}, readDir: async () => [], stat: async path => control.stat?.(path) ?? null,
+    listJunk: async () => [],
     readOptionalText: async path => files.get(path) ?? null,
     readText: async path => { assert.ok(files.has(path), `Missing virtual file ${path}`); return files.get(path); },
     writeTextAtomic: async (path, text) => {
@@ -36,22 +37,33 @@ export async function createCoverageApiFixture() {
       assert.ok(present.has(path), 'Only explicitly seeded virtual paths may be removed');
       await control.trash?.(path);
       present.delete(path); recycled.add(path);
+      recycleIds.set(path, [...(recycleIds.get(path) || []), `$Ifixture${recycleIds.get(path)?.length || 0}`]);
     },
     runPS: async (script, input, _timeout, token) => {
-      if (script.includes('$programs = foreach') && script.includes('$shared = foreach')) {
+      if (script.includes('$programs = @()') && script.includes('$shared = @()')) {
         calls.push(['inventory']);
-        return JSON.stringify(control.inventory || { programs: [], shared: [] });
+        return JSON.stringify(control.inventory || { complete: true, programs: [], shared: [] });
       }
       if (script.includes('$wanted =') && script.includes('$result | ConvertTo-Json')) {
         lease.assertRecoveryToken(token);
-        const paths = JSON.parse(input);
-        calls.push(['restore', ...paths]);
-        if (control.restore) return control.restore(paths);
-        return JSON.stringify(Object.fromEntries(paths.map(path => {
-          const status = present.has(path) ? 'EXISTS' : recycled.has(path) ? 'OK' : 'NOTFOUND';
-          if (status === 'OK') { recycled.delete(path); present.add(path); }
+        const requests = JSON.parse(input);
+        calls.push(['restore', ...requests.map(({ path }) => path)]);
+        if (control.restore) return control.restore(requests);
+        return JSON.stringify(Object.fromEntries(requests.map(({ path, recycleId }) => {
+          const ids = recycleIds.get(path) || [];
+          const status = present.has(path) ? 'CONFLICT' : ids.includes(recycleId) ? 'OK' : 'NOTFOUND';
+          if (status === 'OK') {
+            ids.splice(ids.indexOf(recycleId), 1);
+            if (!ids.length) { recycled.delete(path); recycleIds.delete(path); }
+            present.add(path);
+          }
           return [path, status];
         })));
+      }
+      if (script.includes('$records = @()') && script.includes('$Recycle.Bin') && input) {
+        const paths = JSON.parse(input);
+        const records = paths.flatMap(path => (recycleIds.get(path) || []).map(id => ({ path, id })));
+        return JSON.stringify({ complete: true, records });
       }
       // Verification reads the virtual bin; it never restores anything.
       if (script.includes('$Recycle.Bin') && script.includes('@($found) | ConvertTo-Json -Compress') && input) {
@@ -65,7 +77,7 @@ export async function createCoverageApiFixture() {
   const reset = async () => {
     await log.flushNow();
     assert.equal(held, false, 'Previous operation released the recovery lease');
-    files.clear(); present.clear(); recycled.clear(); calls.length = 0; approvals.length = 0;
+    files.clear(); present.clear(); recycled.clear(); recycleIds.clear(); calls.length = 0; approvals.length = 0;
     for (const key of Object.keys(control)) delete control[key];
     files.set(root + '\\settings.json', JSON.stringify({ createRestorePoints: false }));
   };
@@ -77,7 +89,7 @@ export async function createCoverageApiFixture() {
   await initializeRuntime();
   await log.flushNow();
   return {
-    root, files, present, recycled, calls, approvals, control, reset,
+    root, files, present, recycled, recycleIds, calls, approvals, control, reset,
     pendingPath: root + '\\backups\\pending.json',
     manifestPath: id => root + '\\backups\\' + id + '\\manifest.json',
     manifest: id => JSON.parse(files.get(root + '\\backups\\' + id + '\\manifest.json')),

@@ -11,19 +11,34 @@ import * as path from './winpath.js';
 import { isProtected } from './paths.js';
 
 const READ_STATE = `
-$programs = foreach ($root in 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall','HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall') {
-  foreach ($k in Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue) {
-    $p = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
-    if (-not $p.DisplayName) { continue }
-    [pscustomobject]@{ key = $k.Name; name = [string]$p.DisplayName; location = [string]$p.InstallLocation }
+$ErrorActionPreference = 'Stop'
+$programs = @()
+$shared = @()
+function Registry-KeyExists([string]$root) {
+  $parent = Get-Item -LiteralPath (Split-Path -Parent $root) -ErrorAction Stop
+  return $parent.GetSubKeyNames() -contains (Split-Path -Leaf $root)
+}
+try {
+  foreach ($root in 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall','HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall') {
+    if (-not (Registry-KeyExists $root)) { continue }
+    foreach ($k in Get-ChildItem -LiteralPath $root) {
+      $p = Get-ItemProperty -LiteralPath $k.PSPath
+      if (-not $p.DisplayName) { continue }
+      $programs += [pscustomobject]@{ key = $k.Name; name = [string]$p.DisplayName; location = [string]$p.InstallLocation }
+    }
   }
+  foreach ($root in 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SharedDLLs','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\SharedDLLs') {
+    if (-not (Registry-KeyExists $root)) { continue }
+    $k = Get-Item -LiteralPath $root
+    foreach ($v in $k.GetValueNames()) {
+      $n = $k.GetValue($v)
+      if ($n -is [int] -and $n -gt 1) { $shared += [pscustomobject]@{ path = $v; count = $n } }
+    }
+  }
+  [pscustomobject]@{ complete = $true; programs = @($programs); shared = @($shared); error = $null } | ConvertTo-Json -Compress -Depth 4
+} catch {
+  [pscustomobject]@{ complete = $false; programs = $null; shared = $null; error = $_.Exception.Message } | ConvertTo-Json -Compress -Depth 4
 }
-$shared = foreach ($root in 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SharedDLLs','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\SharedDLLs') {
-  $k = Get-Item -LiteralPath $root -ErrorAction SilentlyContinue
-  if (-not $k) { continue }
-  foreach ($v in $k.GetValueNames()) { $n = $k.GetValue($v); if ($n -is [int] -and $n -gt 1) { [pscustomobject]@{ path = $v; count = $n } } }
-}
-[pscustomobject]@{ programs = @($programs); shared = @($shared) } | ConvertTo-Json -Compress -Depth 4
 `;
 
 const longKey = (k) =>
@@ -43,8 +58,12 @@ export { cleanDir, inside, longKey };
 
 export async function readState({ requireEvidence = false } = {}) {
   const [s] = await runPSJson(READ_STATE);
-  if (requireEvidence && (!Array.isArray(s?.programs) || !Array.isArray(s?.shared))) throw new Error('Ownership inventory is unavailable');
-  return { programs: s?.programs || [], shared: s?.shared || [] };
+  if (s?.complete !== true || !Array.isArray(s.programs) || !Array.isArray(s.shared)) {
+    const detail = typeof s?.error === 'string' && s.error ? `: ${s.error}` : '';
+    throw new Error(`Ownership inventory is unavailable${detail}`);
+  }
+  if (requireEvidence && s.complete !== true) throw new Error('Ownership inventory is unavailable');
+  return { programs: s.programs, shared: s.shared, complete: true };
 }
 
 // Why an item must be left alone given the current state, or null when it may go.

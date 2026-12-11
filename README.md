@@ -503,7 +503,7 @@ Entries from Microsoft are tagged **Windows** and ask before being turned off.
 - cleans the junk categories you choose, to the Recycle Bin;
 - applies your backup limits.
 
-It never uninstalls anything and never runs the permanent Windows clean-ups. Each run writes a short report and appears in Change History.
+Use **Preview Changes** before enabling the schedule to see selected junk, backup pruning, reasons and recovery limits. A failed or cancelled requested snapshot skips cleanup and backup pruning for that run. It never uninstalls anything or runs permanent Windows clean-ups. Each run writes a short report and appears in Change History.
 
 **Window and tray** (all in the View menu):
 - **Always on Top**, or the 📌 thumbtack in the title bar, keeps the window in front of other windows.
@@ -533,7 +533,7 @@ It never uninstalls anything and never runs the permanent Windows clean-ups. Eac
 **Recovery varies by operation:**
 - registry keys are exported to `.reg` files, and values are recorded with their type and data;
 - scheduled tasks are exported to XML, and firewall rules and service definitions are saved;
-- files go to the Recycle Bin.
+- files go to the Recycle Bin. Undo tracks the exact Recycle Bin item; if it is missing or the original path is occupied, Purgeon reports that item and leaves it retryable.
 
 **Undo:** **Tools › Change History** (`Ctrl+H`) lists recorded changes and offers Undo for supported items. **Tools › Backups** (`Ctrl+4`) can restore supported removals when the backup is still available. After a removal, the report has an **Undo** button.
 
@@ -541,6 +541,7 @@ It never uninstalls anything and never runs the permanent Windows clean-ups. Eac
 - Purgeon never offers drive roots, the Windows folder, your profile folder, install roots, or generic folders such as `Microsoft` or `Common Files`.
 - It refuses to delete registry keys Windows depends on, Windows' own services, and scheduled tasks under `\Microsoft\`.
 - **Right before deleting** it checks again, and skips anything another installed program still uses, any file Windows counts as shared, and anything that changed after the scan. If that check can't run, nothing is deleted.
+- If ownership inventory cannot be read completely, Purgeon marks the check uncertain and leaves the affected item alone.
 
 **Seeing and limiting what happens:**
 - **Dry Run** previews the selected removal using current checks. **Tools › Safe Mode** limits selection to items that meet stricter evidence rules.
@@ -687,6 +688,7 @@ Purgeon --snapshot "Before installing X" --preset quick
 Purgeon --compare "Before installing X" now --report changes.html
 Purgeon --list-snapshots
 Purgeon --monitor "C:\Downloads\setup.exe" --name "Foo Editor"
+Purgeon --maintenance --preview --json
 Purgeon --maintenance
 Purgeon --autostart on
 Purgeon --help
@@ -699,6 +701,7 @@ Purgeon --help
 - `--report` saves a comparison as HTML, JSON or plain text, depending on the file extension.
 - `--monitor` runs an installer, waits for it and saves the recording under Monitored Programs, with live tracking as administrator.
 - `--maintenance` runs the weekly maintenance set up in Tools › Scheduled Maintenance.
+- `--maintenance --preview` shows a read-only plan; add `--json` for the same categorized summary and item details as JSON.
 - `--autostart on` or `off` turns View › Start with Windows on or off.
 - `--tray` starts Purgeon hidden in the tray.
 
@@ -707,8 +710,9 @@ The exit code is 0 on success and 1 on an error. Run from an administrator termi
 Use one command at a time. Put quotes around names and paths that contain spaces, and
 put the command before its options. Unknown options, repeated options, extra values,
 and missing values are errors; Purgeon checks the whole request before starting the
-operation. For example, `--maintenance --dry-run` is rejected: maintenance has no
-`--dry-run` option. `--help` (also `-h` or `/?`) must be used on its own.
+operation. For example, `--maintenance --dry-run` is rejected; use
+`--maintenance --preview` for its read-only plan. `--help` (also `-h` or `/?`) must
+be used on its own.
 Names and other values cannot begin with a dash (`-`); use a full path for such a file.
 
 Development validation and outstanding build checks are recorded in
