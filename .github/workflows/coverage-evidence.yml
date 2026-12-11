@@ -75,6 +75,11 @@ jobs:
           $headSha = (git rev-parse HEAD).Trim()
           "head_sha=$headSha" | Add-Content $env:GITHUB_OUTPUT
           "changed=$($changed.ToString().ToLowerInvariant())" | Add-Content $env:GITHUB_OUTPUT
+          if ($changed) {
+            "Auto-fix committed safe formatting/lint changes as $headSha." | Add-Content $env:GITHUB_STEP_SUMMARY
+          } else {
+            "Auto-fix found no formatting/lint changes." | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
 
       - name: Push the auto-fix commit
         if: steps.commit.outputs.changed == 'true'
