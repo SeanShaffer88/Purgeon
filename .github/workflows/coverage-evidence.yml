@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   autofix:
-    if: github.event.pull_request.number == 128 && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.head.ref == 'agent/coverage-rustfmt-fix-20261211' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -30,6 +30,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: 1.99.0
+          components: rustfmt
 
       - name: Install JavaScript dependencies
         run: npm ci
@@ -95,7 +96,7 @@ jobs:
 
   coverage-evidence:
     needs: autofix
-    if: github.event.pull_request.number == 128
+    if: github.event.pull_request.head.ref == 'agent/coverage-rustfmt-fix-20261211'
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -113,7 +114,7 @@ jobs:
         with:
           toolchain: 1.99.0
           targets: x86_64-pc-windows-msvc
-          components: llvm-tools-preview
+          components: llvm-tools-preview, rustfmt
 
       - name: Install JavaScript dependencies
         run: npm ci
@@ -153,25 +154,50 @@ jobs:
           $wrapperSource = Join-Path $nativeEvidence 'rustc-wrapper.rs'
           $wrapperExecutable = Join-Path $nativeEvidence 'rustc-wrapper.exe'
           @'
-          use std::{env, ffi::OsString, process::Command};
+          use std::{env, ffi::OsString, path::{Path, PathBuf}, process::Command};
+
+          fn normalized_path(path: &Path) -> String {
+              let value = path.to_string_lossy().replace('\\', "/");
+              if cfg!(windows) { value.to_ascii_lowercase() } else { value }
+          }
 
           fn main() {
               let mut input = env::args_os().skip(1);
               let compiler = input.next().expect("rustc wrapper missing compiler");
               let mut args = input.collect::<Vec<OsString>>();
-              let workspace_build_script = args.windows(2).any(|pair| {
+              let is_build_script = args.windows(2).any(|pair| {
                   pair[0].to_string_lossy() == "--crate-name"
                       && pair[1].to_string_lossy() == "build_script_build"
-              }) && args.iter().any(|arg| {
-                  arg.to_string_lossy()
-                      .replace('\\', "/")
-                      .to_ascii_lowercase()
-                      .ends_with("/src-tauri/build.rs")
+              });
+              let cwd = env::current_dir().unwrap_or_default();
+              let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+              let expected = env::var_os("PURGEON_BUILD_SCRIPT").map(PathBuf::from);
+              let workspace_build_script = is_build_script && expected.as_ref().is_some_and(|expected| {
+                  let cwd_matches = expected.parent()
+                      .is_some_and(|parent| normalized_path(&cwd) == normalized_path(parent));
+                  let manifest_matches = manifest_dir.as_ref().zip(expected.parent())
+                      .is_some_and(|(dir, parent)| normalized_path(dir) == normalized_path(parent));
+                  let source_matches = args.iter().any(|arg| {
+                      let candidate = PathBuf::from(arg);
+                      if candidate.extension().is_none_or(|extension| extension != "rs") {
+                          return false;
+                      }
+                      let source = if candidate.is_absolute() { candidate.clone() } else { cwd.join(&candidate) };
+                      normalized_path(&source) == normalized_path(expected)
+                          || (candidate.file_name() == expected.file_name() && cwd_matches)
+                  });
+                  source_matches || manifest_matches
               });
               if workspace_build_script
                   && !args.iter().any(|arg| arg.to_string_lossy() == "-Cinstrument-coverage")
               {
                   args.insert(0, OsString::from("-Cinstrument-coverage"));
+              }
+              if is_build_script {
+                  eprintln!(
+                      "Coverage wrapper target build script {}",
+                      if workspace_build_script { "matched" } else { "not matched" }
+                  );
               }
               let status = Command::new(compiler)
                   .args(args)
@@ -185,6 +211,7 @@ jobs:
           $env:CARGO_TARGET_DIR = $target
           $env:RUSTFLAGS = '-Cinstrument-coverage'
           $env:LLVM_PROFILE_FILE = Join-Path $profiles '%p-%m.profraw'
+          $env:PURGEON_BUILD_SCRIPT = Join-Path (Get-Location) 'src-tauri/build.rs'
           $env:RUSTC_WRAPPER = $wrapperExecutable
           $cargoJson = Join-Path $target 'cargo.jsonl'
           $cargoLog = Join-Path $target 'cargo.stderr.log'
@@ -249,7 +276,7 @@ jobs:
         shell: pwsh
         env:
           HEAD_SHA: ${{ needs.autofix.outputs.head_sha || github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.head.ref == 'agent/coverage-rustfmt-fix-20261211' && '29ab10d673dcd35e32d00f38fafe4272e0a0d313' || github.event.pull_request.base.sha }}
         run: |
           New-Item -ItemType Directory -Path coverage/pr128-complete -Force | Out-Null
           @'
@@ -268,13 +295,13 @@ jobs:
           const llvmVersion = native.version.match(/LLVM version\s+([0-9.]+)/i)?.[1];
           if (!rustVersion || !llvmVersion) throw new Error('Could not identify the Rust and LLVM tool versions');
           const instrumentation = {
-            ...manifest.instrumentation,
+            ...evidence.instrumentation,
             rustVersion,
             llvmVersion,
             nativeFlags: ['-Cinstrument-coverage'],
             nativeBuildScript: {
               wrapperSha256: hash(fs.readFileSync(path.join(root, 'coverage/pr128-native-evidence/rustc-wrapper.rs'))),
-              policy: 'Configured workspace build_script_build receives -Cinstrument-coverage; all other compiler arguments forwarded',
+              policy: 'Only the configured src-tauri/build.rs build_script_build receives -Cinstrument-coverage; all other compiler arguments are forwarded',
             },
           };
           const instrumentationId = hash(JSON.stringify(canonical(instrumentation)));
