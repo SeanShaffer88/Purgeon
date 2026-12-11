@@ -7,14 +7,96 @@ permissions:
   contents: read
 
 jobs:
+  autofix:
+    if: github.event.pull_request.number == 128 && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      head_sha: ${{ steps.commit.outputs.head_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 26.13.0
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.99.0
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Apply ESLint fixes
+        run: npm run lint -- --fix
+
+      - name: Apply Rust formatting
+        run: cargo fmt --all
+        working-directory: src-tauri
+
+      - name: Commit safe fixes to the pull request
+        id: commit
+        shell: pwsh
+        env:
+          PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          git diff --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $changed = $false
+          $files = @(git diff --name-only)
+          $unexpected = @($files | Where-Object {
+            $_ -notmatch '^(src-tauri/.+\.rs|src/.+\.(js|jsx|mjs|cjs|ts|tsx)|packages/purgeon-core/src/.+\.(js|jsx|mjs|cjs|ts|tsx))$'
+          })
+          if ($unexpected.Count -gt 0) {
+            throw "Auto-fix touched files outside its safe scope: $($unexpected -join ', ')"
+          }
+          if ($files.Count -gt 0) {
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -- src-tauri src packages/purgeon-core/src
+            git diff --cached --check
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            git diff --cached --quiet
+            if ($LASTEXITCODE -eq 1) {
+              git commit -m 'chore: auto-fix formatting and lint'
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              $changed = $true
+            } elseif ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+          }
+          $headSha = (git rev-parse HEAD).Trim()
+          "head_sha=$headSha" | Add-Content $env:GITHUB_OUTPUT
+          "changed=$($changed.ToString().ToLowerInvariant())" | Add-Content $env:GITHUB_OUTPUT
+
+      - name: Push the auto-fix commit
+        if: steps.commit.outputs.changed == 'true'
+        shell: pwsh
+        env:
+          PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh auth setup-git
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git push origin "HEAD:$env:PR_BRANCH"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
   coverage-evidence:
+    needs: autofix
     if: github.event.pull_request.number == 128
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ needs.autofix.outputs.head_sha || github.event.pull_request.head.sha }}
           fetch-depth: 0
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -30,6 +112,22 @@ jobs:
 
       - name: Install JavaScript dependencies
         run: npm ci
+
+      - name: Run Node regression tests
+        run: npm test
+
+      - name: Run package regression tests
+        run: npm run test:package
+
+      - name: Verify JavaScript lint
+        run: npm run lint
+
+      - name: Verify TypeScript types
+        run: npm run typecheck
+
+      - name: Verify Rust formatting
+        run: cargo fmt --all --check
+        working-directory: src-tauri
 
       - name: Collect Node coverage evidence
         shell: pwsh
@@ -92,6 +190,7 @@ jobs:
             -RedirectStandardOutput $cargoJson -RedirectStandardError $cargoLog `
             -PassThru -Wait -NoNewWindow
           "Cargo test exit: $($process.ExitCode)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          $cargoTestExit = $process.ExitCode
           $sysroot = (& rustc --print sysroot).Trim()
           $llvmBin = Join-Path $sysroot 'lib/rustlib/x86_64-pc-windows-msvc/bin'
           "PURGEON_LLVM_COV=$llvmBin/llvm-cov.exe" | Add-Content $env:GITHUB_ENV
@@ -99,6 +198,8 @@ jobs:
           $nativeExit = $LASTEXITCODE
           $global:LASTEXITCODE = 0
           "Native collector exit: $nativeExit" | Add-Content $env:GITHUB_STEP_SUMMARY
+          if ($nativeExit -ne 0) { exit $nativeExit }
+          if ($cargoTestExit -ne 0) { exit $cargoTestExit }
           if ($nativeExit -eq 0) {
             $provenance = Get-Content coverage/pr128-native-export/provenance.json -Raw | ConvertFrom-Json
             $objectDir = Join-Path $nativeEvidence 'objects'
@@ -142,7 +243,7 @@ jobs:
       - name: Assemble matching evidence and produce manual comparison
         shell: pwsh
         env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ needs.autofix.outputs.head_sha || github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           New-Item -ItemType Directory -Path coverage/pr128-complete -Force | Out-Null
