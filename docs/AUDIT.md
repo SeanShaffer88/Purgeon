@@ -47,3 +47,13 @@ them, and every release re-checks the shipped files.
   view reports what it can verify.
 - Windows behaviour is confirmed on a real Windows PC for each release;
   automated checks cover the logic, not the live operating system.
+
+## 2026-12-15 review
+
+Bounded review of dependencies, build settings, workflows and the update and
+link-opening paths. Fixed: yanked crates, a looser content security policy than
+needed, unused MSI settings, old action pins, unlinted scripts and tests.
+Not fixed: `cargo audit` still lists unmaintained and unsound warnings in
+transitive crates that only an upstream release can clear; the coverage workflow
+is still limited to one past pull request. Windows behaviour was not tested on
+a real PC.

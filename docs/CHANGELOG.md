@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- The content security policy now also blocks plugins, `<base>`, form posts and framing.
+- Yanked Rust crates (serde, pin-project-lite, async-executor) and minor-version tool and plugin updates.
+- Lint now covers `scripts/` and `test/`.
+- The test job in the release pipeline uses the same pinned actions as the other jobs.
+
+### Removed
+- Unused MSI (WiX) settings. Purgeon ships no MSI.
+
 ## 1.6.6 - 2026-12-08
 
 ### Fixed
