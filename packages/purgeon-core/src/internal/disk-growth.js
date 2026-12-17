@@ -51,7 +51,7 @@ export function parseSnapshot(text) {
 // separator is a nested path, never a direct child. Schema 2 folder names
 // always use "/". The "." entry is the root total, not a folder.
 function immediateChildren(snapshot) {
-  const children = {};
+  const children = Object.create(null);
   for (const [name, size] of Object.entries(snapshot.folders)) {
     if (name !== '.' && !name.includes('/')) children[name] = size;
   }

@@ -71,3 +71,14 @@ test('nested paths are not direct folders, and root files have their own delta',
   assert.deepEqual(report.rows.map((r) => r.folder), ['docs', 'games']);
   assert.equal(report.rootFilesDeltaBytes, 300);
 });
+
+test('ordinary folder names never resolve to inherited JavaScript properties', () => {
+  const old = snap({ '.': 5, constructor: 5 });
+  const next = snap({ '.': 12, ['__proto__']: 9, toString: 3 });
+  const report = compareSnapshotTexts(old, next);
+  assert.deepEqual(report.rows, [
+    { folder: '__proto__', oldBytes: 0, newBytes: 9, deltaBytes: 9, percent: null },
+    { folder: 'toString', oldBytes: 0, newBytes: 3, deltaBytes: 3, percent: null },
+    { folder: 'constructor', oldBytes: 5, newBytes: 0, deltaBytes: -5, percent: -100 },
+  ]);
+});
