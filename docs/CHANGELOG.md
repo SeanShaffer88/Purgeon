@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- The Disk Usage view now has a "What grew?" mode. The user picks an older and a newer PurgeonDiskGrowth snapshot file. The view shows each folder ranked by growth, with the size before, the size after, and the change. The view is read-only. It offers no delete or cleanup action. An incomplete scan is never ranked.
+
 ### Changed
 - The content security policy now also blocks plugins, `<base>`, form posts and framing.
 - Yanked Rust crates (serde, pin-project-lite, async-executor) and minor-version tool and plugin updates.

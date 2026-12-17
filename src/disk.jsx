@@ -5,10 +5,91 @@ import { crumbsOf, parentOf, shareText, sortEntries } from './backend/diskusage.
 
 const api = window.api;
 
+const signedBytes = (b) => (b > 0 ? `+${formatBytes(b)}` : b < 0 ? `-${formatBytes(-b)}` : '0 B');
+const fileLabel = (p) => p.split(/[\\/]/).filter(Boolean).pop() || p;
+const scanDate = (iso) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+};
+
+// "What grew?": pick two PurgeonDiskGrowth snapshots, an older and a newer
+// one, and see which folders grew. Read-only — nothing here changes anything.
+export function WhatGrewPanel({ onError, onStatus }) {
+  const [oldPath, setOldPath] = useState(null);
+  const [newPath, setNewPath] = useState(null);
+  const [report, setReport] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (report) return onStatus(`${report.root}: ${signedBytes(report.totalDeltaBytes)} between the two scans`);
+    return onStatus('What grew?');
+  }, [report]);
+
+  const pick = async (which) => {
+    try {
+      const file = await api.invoke('disk:pickSnapshot');
+      if (!file) return;
+      if (which === 'old') setOldPath(file);
+      else setNewPath(file);
+    } catch (e) {
+      onError(e.message);
+    }
+  };
+
+  const compare = async () => {
+    setBusy(true);
+    try {
+      // A failed compare keeps the current report on screen.
+      setReport(await api.invoke('disk:compareGrowth', { oldPath, newPath }));
+    } catch (e) {
+      onError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="growth-view">
+      <p className="disk-note">{tx('Pick two snapshot files made by PurgeonDiskGrowth: an older scan and a newer scan of the same folder. This view only reads the files. It deletes nothing.')}</p>
+      <div className="disk-nav">
+        <button className="debloat-button" onClick={() => pick('old')} title={tx('Choose the older snapshot file')}>{tx('Older snapshot')}{oldPath ? `: ${fileLabel(oldPath)}` : ''}</button>
+        <button className="debloat-button" onClick={() => pick('new')} title={tx('Choose the newer snapshot file')}>{tx('Newer snapshot')}{newPath ? `: ${fileLabel(newPath)}` : ''}</button>
+        <button className="debloat-button" disabled={!oldPath || !newPath || busy} onClick={compare} title={tx('Compare the two snapshots')}>{tx('Compare')}</button>
+      </div>
+      {!report && <div className="list-empty">{tx('No comparison yet. Pick both snapshots, then choose Compare.')}</div>}
+      {report && (
+        <>
+          <p className="disk-note">
+            {report.root} · {scanDate(report.oldCreatedAt)} → {scanDate(report.newCreatedAt)} · {formatBytes(report.totalOldBytes)} → {formatBytes(report.totalNewBytes)} ({signedBytes(report.totalDeltaBytes)})
+          </p>
+          <table className="growth-table">
+            <thead>
+              <tr><th scope="col">{tx('Folder')}</th><th scope="col">{tx('Before')}</th><th scope="col">{tx('After')}</th><th scope="col">{tx('Change')}</th><th scope="col">{tx('Change %')}</th></tr>
+            </thead>
+            <tbody>
+              {report.rows.map((r) => (
+                <tr key={r.folder}>
+                  <td>{r.folder}</td>
+                  <td>{formatBytes(r.oldBytes)}</td>
+                  <td>{formatBytes(r.newBytes)}</td>
+                  <td>{signedBytes(r.deltaBytes)}</td>
+                  <td>{r.percent == null ? '—' : `${r.percent >= 0 ? '+' : ''}${r.percent.toFixed(1)}%`}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {!report.rows.length && <div className="list-empty">{tx('No subfolders in these snapshots.')}</div>}
+        </>
+      )}
+    </div>
+  );
+}
+
 // Disk Usage: what's eating the disk, biggest first. Pick a drive, then open
 // folders to drill down. Read-only — nothing here changes anything.
 export function DiskUsageView({ filter, onError, onStatus }) {
   const [drives, setDrives] = useState(null);
+  const [mode, setMode] = useState('browse');
   const [path, setPath] = useState(null);
   const [data, setData] = useState(null); // { entries, total, complete }
   const [scanning, setScanning] = useState(false);
@@ -74,10 +155,11 @@ export function DiskUsageView({ filter, onError, onStatus }) {
   }, []);
 
   useEffect(() => {
+    if (mode === 'grew') return;
     if (scanning) return onStatus(`Measuring ${path || ''}…`);
     if (data) return onStatus(`${formatBytes(data.total)} in ${data.entries.length} items${data.complete ? '' : ' (scan stopped early)'}`);
     return onStatus('Disk Usage');
-  }, [data, scanning, path]);
+  }, [data, scanning, path, mode]);
 
   const cancel = () => {
     run.current++;
@@ -94,6 +176,14 @@ export function DiskUsageView({ filter, onError, onStatus }) {
 
   return (
     <div className="disk-view">
+      <div className="disk-drives" role="group" aria-label={tx('Disk views')}>
+        <button className={`drive-chip ${mode === 'browse' ? 'on' : ''}`} aria-pressed={mode === 'browse'} onClick={() => setMode('browse')}>{tx('Browse folders')}</button>
+        <button className={`drive-chip ${mode === 'grew' ? 'on' : ''}`} aria-pressed={mode === 'grew'} onClick={() => setMode('grew')}>{tx('What grew?')}</button>
+      </div>
+      {mode === 'grew' ? (
+        <WhatGrewPanel onError={onError} onStatus={onStatus} />
+      ) : (
+        <>
       <div className="disk-drives" role="group" aria-label={tx("Drives")}>
         {(drives || []).map((d) => (
           <button key={d.root} className={`drive-chip ${path && path.toUpperCase().startsWith(d.root.toUpperCase()) ? 'on' : ''}`} onClick={() => scan(d.root)} title={tx("Show drive {p0} — {p1} free of {p2}", { p0: (d.root), p1: (formatBytes(d.free)), p2: (formatBytes(d.used + d.free)) })}>
@@ -165,6 +255,8 @@ export function DiskUsageView({ filter, onError, onStatus }) {
           </div>
         ))}
       </div>
+        </>
+      )}
     </div>
   );
 }

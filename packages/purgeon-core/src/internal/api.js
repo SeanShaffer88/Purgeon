@@ -59,6 +59,7 @@ import { driverRetirementAdvice } from './driver-retirement-advisor.js';
 import * as trials from './trials.js';
 const explore = lazyNamespace(lazyExplore);
 import * as diskusage from './diskusage.js';
+import { compareSnapshotTexts } from './disk-growth.js';
 import * as processes from './processes.js';
 import * as power from './power.js';
 import * as restoremgr from './restoremgr.js';
@@ -481,6 +482,18 @@ const handlers = {
     return diskusage.measureFolders(Array.isArray(paths) ? paths : [], () => stop.stopped);
   },
   'disk:measureCancel': () => stopOp('diskMeasure'),
+  // "What grew?": pick one PurgeonDiskGrowth snapshot file. Read-only.
+  'disk:pickSnapshot': async () => {
+    const openDialog = sys.openDialog;
+    const file = await openDialog({ title: 'Choose a PurgeonDiskGrowth snapshot', multiple: false, filters: [{ name: 'Snapshot', extensions: ['json'] }] });
+    return typeof file === 'string' ? file : null;
+  },
+  // Compare two snapshot files and rank folder growth. The pure compare
+  // refuses incomplete scans, wrong formats and mismatched roots.
+  'disk:compareGrowth': async ({ oldPath, newPath }) => {
+    const [oldText, newText] = await Promise.all([sys.readText(oldPath), sys.readText(newPath)]);
+    return compareSnapshotTexts(oldText, newText);
+  },
   // Opens a folder (or a file's folder) in Explorer, from the Disk Usage view.
   'disk:open': async (entry) => {
     const target = entry?.dir ? entry.path : entry?.path ? entry.path.replace(/[\\/][^\\/]*$/, '') : '';
