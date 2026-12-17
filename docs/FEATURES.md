@@ -97,6 +97,10 @@ Tools › Advanced Tools holds the powerful tools, deliberately kept out of the 
 
 **Analyze** (`Ctrl+I`) — one read-only report: removal verdict (own uninstaller, silent or Force), whether it is running, whether other programs need it, signature status, whether it has gone unused for half a year, architecture, disk space (install folder plus data folders), last-used date from Prefetch, how it was installed, and what it hooks into Windows with counts per category.
 
+## What grew?
+
+**What grew?** — a mode in the Disk Usage view. Pick an older and a newer snapshot file made by PurgeonDiskGrowth. The view ranks the folders by growth and shows the size before, the size after, and the change for each one. Both scans must be complete and must cover the same folder. An incomplete scan is never ranked. The view only reads the files. It deletes nothing.
+
 ## Disk space map
 
 **Disk Space Map** — draws each program as a block sized by its install folder plus data folders named after it in ProgramData and AppData. Click a block to see its biggest folders, then open Analyze Leftovers.
