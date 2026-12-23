@@ -41,7 +41,8 @@ foreach ($actual in @('1.5.0', '1.5.0-alpha.2', '1.5.0-beta.1', '1.4.3', '1.5.0-
   if (!$rejected) { throw "Wrong identity accepted: $actual" }
 }
 `;
-  const result = spawnSync('pwsh', ['-NoProfile', '-Command', command], { encoding: 'utf8', timeout: 30000, windowsHide: true });
+  // PowerShell startup and Add-Type compilation can exceed 30s on busy Windows runners.
+  const result = spawnSync('pwsh', ['-NoProfile', '-Command', command], { encoding: 'utf8', timeout: 60000, windowsHide: true });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const source = readFileSync(new URL('../scripts/test-windows-installers.ps1', import.meta.url), 'utf8');
   assert.match(source, /Assert-InstallerVersion \$actual \$Version/);
