@@ -1,4 +1,22 @@
-# Purgeon
+<p align="center"><img src="build/icon.png" width="96" alt="Purgeon icon"></p>
+
+<h1 align="center">Purgeon</h1>
+<p align="center"><strong>Review and remove unwanted Windows apps and leftovers.</strong></p>
+<p align="center">Conservative cleanup previews, backup-aware recovery, and portable or installed use.</p>
+
+<div align="center">
+
+[English](README.md) · [Español](docs/i18n/README.es.md) · [Français](docs/i18n/README.fr.md) · [Deutsch](docs/i18n/README.de.md) · [Italiano](docs/i18n/README.it.md) · [Português (Brasil)](docs/i18n/README.pt-BR.md) · [Polski](docs/i18n/README.pl.md) · [日本語](docs/i18n/README.ja.md) · [简体中文](docs/i18n/README.zh-Hans.md)
+
+[![Release](https://img.shields.io/github/v/release/SeanShaffer88/Purgeon?label=release)](https://github.com/SeanShaffer88/Purgeon/releases/latest) · [![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue)](README.md) · [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+[Setup EXE](https://github.com/SeanShaffer88/Purgeon/releases/download/v1.7.0/Purgeon-Setup-x64.exe) · [PortableApps](https://github.com/SeanShaffer88/Purgeon/releases/download/v1.7.0/PurgeonPortable_1.7.0.paf.exe) · [SHA-256](https://github.com/SeanShaffer88/Purgeon/releases/download/v1.7.0/SHA256SUMS.txt) · [Release notes](https://github.com/SeanShaffer88/Purgeon/releases/tag/v1.7.0)
+
+</div>
+
+Current stable **1.7.0**. Always review **Dry Run** first. Recovery depends on the operation and retained backup or recycled file; not every change can be undone. Release executables request administrator rights, require WebView2 and are currently unsigned. If upgrading from SweepUninstall, follow the [existing migration instructions](#download) and preserve shared data.
+
+The linked localized quick guides are machine-assisted and await native-language review. The English documentation remains the detailed reference; translated documentation does not promise a localized application interface.
 
 Uninstall Windows apps and review the files and settings they leave behind. Undo is available for supported changes.
 
@@ -40,9 +58,11 @@ original files. Purgeon is 64-bit only: it needs 64-bit Windows 10 or 11.
 - **WebView2:** Microsoft Edge WebView2 must be installed. Setup packages include its bootstrapper, which downloads the runtime if missing; that step needs internet access. Portable copies require an existing runtime.
 - **Platform coverage:** Windows 10/11 x64 is the existing target. Native ARM64 builds are not included; Windows 11 has no x86 edition.
 - **Lightweight:** while idle, Purgeon uses about 125–135 MB of memory, counting WebView2's helper processes.
-- **SmartScreen:** the exes are not code-signed yet, so Windows SmartScreen may show "Windows protected your PC". Click **More info › Run anyway**.
+- **SmartScreen:** the exes are not code-signed yet, so Windows SmartScreen may show "Windows protected your PC". Verify the release source and SHA-256 value before deciding whether to run an unsigned executable.
 
 ## Screenshots
+
+Previously published screenshots illustrate the app; they are not a newly verified v1.7.0 capture.
 
 ![Purgeon program list](docs/screenshots/main.png)
 
@@ -100,7 +120,7 @@ It has a compact single-list window with a dark terminal theme. It is built with
 - [Snapshots](#snapshots)
 - [Change timeline](#change-timeline)
 - [Analyze a program](#analyze-a-program)
-- [What a program does](#what-a-program-does)
+- [Analyze a program](#analyze-a-program)
 - [Disk space map](#disk-space-map)
 - [Program migration and settings sync](#program-migration-and-settings-sync)
 - [Uninstall Archive](#uninstall-archive)
