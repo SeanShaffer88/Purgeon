@@ -1,4 +1,4 @@
-import { useId, useSyncExternalStore } from 'react';
+import { useId, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { REVIEW_LIMITS } from '../packages/purgeon-core/src/internal/cleaner-review-plan.js';
 
 // Local presentation only. The future adapter may translate literal templates,
@@ -25,12 +25,12 @@ function Rows({ page, selectedIds, onToggle, tx }) {
   const selectable = typeof onToggle === 'function';
   const selected = new Set(selectedIds);
   return <div className="tree" style={{ maxWidth: '100%', overflowX: 'auto' }}>
-    <table style={{ width: '100%' }}>
+    <table style={{ width: '100%' }}><colgroup>{selectable && <col style={{ width: '56px' }} />}<col /><col style={{ width: '112px' }} /></colgroup>
       <thead><tr>{selectable && <th scope="col">{tx('Select')}</th>}<th scope="col">{tx('Exact file path')}</th><th scope="col">{tx('Logical size')}</th></tr></thead>
       <tbody>{page.rows.map(row => <tr key={row.id}>
         {selectable && <td><input type="checkbox" aria-label={tx('Select file: {p0}', row.path)} checked={selected.has(row.id)} disabled={!selected.has(row.id) && selected.size >= REVIEW_LIMITS.selectedRows} onChange={() => onToggle(row.id)} /></td>}
         <td style={{ overflowWrap: 'anywhere', whiteSpace: 'normal' }}><div className="muted">{row.categoryId}</div>{row.path}</td>
-        <td style={{ whiteSpace: 'nowrap' }}>{tx('{p0} bytes', row.bytes.toLocaleString())}</td>
+        <td style={{ overflowWrap: 'anywhere', whiteSpace: 'normal' }}>{tx('{p0} bytes', row.bytes.toLocaleString())}</td>
       </tr>)}</tbody>
     </table>
   </div>;
@@ -53,8 +53,18 @@ export function CleanerReviewPanel({ controller, translate }) {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
   const titleId = useId(), filterId = useId();
   const { phase, candidatePage, reviewPage, selectedIds, selectedCount, selectedBytes, hiddenSelectedCount } = state;
-  return <section className="saved-plan" aria-labelledby={titleId}>
-    <h3 id={titleId}>{tx('Cleaner file review')}</h3>
+  const lastFocused = useRef(null), focusTarget = useRef(null), previousPhase = useRef(phase);
+  useLayoutEffect(() => {
+    const changed = previousPhase.current !== phase;
+    previousPhase.current = phase;
+    // A focused review button may be removed/disabled by an asynchronous phase
+    // transition. Restore meaningful local focus only if the browser lost it;
+    // do not steal focus from the modal Close button or another live control.
+    const active = document.activeElement, prior = lastFocused.current;
+    if (changed && prior && (!prior.isConnected || prior.disabled) && (!active || active === document.body || active === document.documentElement)) focusTarget.current?.focus();
+  }, [phase]);
+  return <section className="saved-plan" aria-labelledby={titleId} onFocusCapture={event => { lastFocused.current = event.target; }}>
+    <h3 id={titleId} tabIndex={-1} ref={phase === 'selection' ? focusTarget : undefined}>{tx('Cleaner file review')}</h3>
     <p className="impact-note">{tx('Review only. Cleanup is unavailable in this preview. No files will be moved or deleted.')}</p>
     {(phase === 'selection' || phase === 'preparing' || phase === 'ready' || phase === 'acknowledging') && <p role="status">
       <b>{tx('{p0} selected files', selectedCount)}</b> · {tx('{p0} logical bytes', selectedBytes.toLocaleString())} · {tx('{p0} selected files hidden by the filter', hiddenSelectedCount)}
@@ -66,29 +76,29 @@ export function CleanerReviewPanel({ controller, translate }) {
       <Pagination page={candidatePage} onChange={controller.changeCandidatePage} label={tx('Candidate file pages')} tx={tx} />
       <Rows page={candidatePage} selectedIds={selectedIds} onToggle={controller.toggle} tx={tx} />
       <p className="muted">{tx('Select up to {p0} files per review.', REVIEW_LIMITS.selectedRows)}</p>
-      <div className="dialog-buttons">
+      <div className="dialog-buttons" style={{ flexWrap: 'wrap' }}>
         <button type="button" disabled={!selectedCount} onClick={controller.clearSelection}>{tx('Clear selection')}</button>
         <button type="button" disabled={!state.canPrepare} onClick={controller.prepare}>{tx('Review selected files')}</button>
         <button type="button" className="primary" data-safe-default onClick={controller.cancel}>{tx('Cancel')}</button>
       </div>
     </>}
     {(phase === 'preparing' || phase === 'acknowledging') && <>
-      <p role="status">{tx(messages[phase])}</p>
+      <p role="status" tabIndex={-1} ref={focusTarget}>{tx(messages[phase])}</p>
       <button type="button" className="primary" data-safe-default onClick={controller.cancel}>{tx('Cancel review')}</button>
     </>}
     {phase === 'ready' && <>
-      <h4>{tx('Exact selected files — all pages')}</h4>
+      <h4 tabIndex={-1} ref={focusTarget}>{tx('Exact selected files — all pages')}</h4>
       <p>{tx('The list includes every selected file, including files hidden by the filter. View every page before marking the review complete. This review expires automatically after two minutes.')}</p>
       <Pagination page={reviewPage} onChange={controller.changeReviewPage} label={tx('Selected file review pages')} tx={tx} />
       <Rows page={reviewPage} selectedIds={selectedIds} tx={tx} />
-      <div className="dialog-buttons">
+      <div className="dialog-buttons" style={{ flexWrap: 'wrap' }}>
         <button type="button" onClick={controller.returnToSelection}>{tx('Back to selection')}</button>
         <button type="button" disabled={!state.canAcknowledge} onClick={controller.acknowledge}>{tx('Mark review complete')}</button>
         <button type="button" className="primary" data-safe-default onClick={controller.cancel}>{tx('Cancel review')}</button>
       </div>
     </>}
     {Object.hasOwn(messages, phase) && phase !== 'preparing' && phase !== 'acknowledging' && <>
-      <p role={phase === 'failed' || phase === 'invalidated' || phase === 'expired' ? 'alert' : 'status'}>{tx(messages[phase])}</p>
+      <p role={phase === 'failed' || phase === 'invalidated' || phase === 'expired' ? 'alert' : 'status'} tabIndex={-1} ref={focusTarget}>{tx(messages[phase])}</p>
       {phase !== 'invalidated' && <button type="button" onClick={controller.returnToSelection}>{tx('Back to selection')}</button>}
       {phase === 'invalidated' && <p className="muted">{tx('A new verified scan is needed before selection can continue.')}</p>}
     </>}

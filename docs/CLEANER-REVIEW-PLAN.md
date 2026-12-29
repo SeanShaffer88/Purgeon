@@ -213,3 +213,10 @@ inert dependencies; the existing shared modal and React lifecycle still need
 real interaction qualification. No file is moved, no native execute route is
 added and no generic operation is granted by the preview. The full release and
 coverage gates are not satisfied by these focused checks.
+
+Phase-transition focus is restored to the new review heading or status when a
+focused local control is removed or disabled and the browser has lost focus.
+Meaningful focus already on another live control (such as modal Close) is not
+stolen. The shared modal focus and keyboard behavior are unchanged. Review
+columns prioritize the exact path and action rows wrap at narrow widths. These
+source changes require the actual isolated browser qualification below.
