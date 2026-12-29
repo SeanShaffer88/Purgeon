@@ -51,7 +51,7 @@ const messages = {
 export function CleanerReviewPanel({ controller, translate }) {
   const tx = reviewText(translate);
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
-  const titleId = useId(), filterId = useId();
+  const titleId = useId(), filterId = useId(), reviewProgressId = useId();
   const { phase, candidatePage, reviewPage, selectedIds, selectedCount, selectedBytes, hiddenSelectedCount } = state;
   const lastFocused = useRef(null), focusTarget = useRef(null), previousPhase = useRef(phase);
   useLayoutEffect(() => {
@@ -66,6 +66,7 @@ export function CleanerReviewPanel({ controller, translate }) {
   return <section className="saved-plan" aria-labelledby={titleId} onFocusCapture={event => { lastFocused.current = event.target; }}>
     <h3 id={titleId} tabIndex={-1} ref={phase === 'selection' ? focusTarget : undefined}>{tx('Cleaner file review')}</h3>
     <p className="impact-note">{tx('Review only. Cleanup is unavailable in this preview. No files will be moved or deleted.')}</p>
+    <p>{tx('Logical size means file length, not the disk space you would recover.')}</p>
     {(phase === 'selection' || phase === 'preparing' || phase === 'ready' || phase === 'acknowledging') && <p role="status">
       <b>{tx('{p0} selected files', selectedCount)}</b> · {tx('{p0} logical bytes', selectedBytes.toLocaleString())} · {tx('{p0} selected files hidden by the filter', hiddenSelectedCount)}
     </p>}
@@ -89,11 +90,12 @@ export function CleanerReviewPanel({ controller, translate }) {
     {phase === 'ready' && <>
       <h4 tabIndex={-1} ref={focusTarget}>{tx('Exact selected files — all pages')}</h4>
       <p>{tx('The list includes every selected file, including files hidden by the filter. View every page before marking the review complete. This review expires automatically after two minutes.')}</p>
+      <p id={reviewProgressId} role="status" aria-atomic="true">{tx('Review pages opened: {p0} of {p1}.', state.openedReviewPageCount, reviewPage.pages)}{' '}{state.canAcknowledge ? tx('Every page has been opened. Mark the review complete when you are ready.') : tx('Open every page to enable Mark review complete.')}</p>
       <Pagination page={reviewPage} onChange={controller.changeReviewPage} label={tx('Selected file review pages')} tx={tx} />
       <Rows page={reviewPage} selectedIds={selectedIds} tx={tx} />
       <div className="dialog-buttons" style={{ flexWrap: 'wrap' }}>
         <button type="button" onClick={controller.returnToSelection}>{tx('Back to selection')}</button>
-        <button type="button" disabled={!state.canAcknowledge} onClick={controller.acknowledge}>{tx('Mark review complete')}</button>
+        <button type="button" aria-describedby={reviewProgressId} disabled={!state.canAcknowledge} onClick={controller.acknowledge}>{tx('Mark review complete')}</button>
         <button type="button" className="primary" data-safe-default onClick={controller.cancel}>{tx('Cancel review')}</button>
       </div>
     </>}

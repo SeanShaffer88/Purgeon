@@ -37,6 +37,7 @@ const buttonDisabled = (html, label) => new RegExp(`<button[^>]*disabled=""[^>]*
 test('actual review markup begins empty, labels checkbox and filter, uses text paths and bounded paging', () => {
   const f = fixture(); const html = render(f.controller);
   assert.match(html, /Review only\. Cleanup is unavailable/);
+  assert.match(html, /Logical size means file length, not the disk space you would recover\./);
   assert.match(html, /0 selected files/);
   assert.equal([...html.matchAll(/type="checkbox"/g)].length, 20);
   assert.doesNotMatch(html, /checked=""/);
@@ -59,8 +60,13 @@ test('actual review keeps hidden selection, traverses every selected row and nev
   await c.prepare(); const first = render(c);
   assert.match(first, /Exact selected files — all pages/); assert.match(first, /1–20 of 22/); assert.match(first, /000&amp;\.tmp/); assert.doesNotMatch(first, /021&amp;\.tmp/);
   assert.equal(buttonDisabled(first, 'Mark review complete'), true);
+  assert.match(first, /Review pages opened: 1 of 2\. Open every page to enable Mark review complete\./);
+  const progress = first.match(/<p id="([^"]+)" role="status" aria-atomic="true">Review pages opened:/)?.[1];
+  const reviewButton = first.match(/<button[^>]*>Mark review complete<\/button>/)?.[0];
+  assert.ok(progress && reviewButton?.includes('aria-describedby="' + progress + '"'));
   c.changeReviewPage(1); const second = render(c);
   assert.match(second, /21–22 of 22/); assert.match(second, /021&amp;\.tmp/); assert.equal(buttonDisabled(second, 'Mark review complete'), false);
+  assert.match(second, /Review pages opened: 2 of 2\. Every page has been opened\. Mark the review complete when you are ready\./);
   assert.doesNotMatch(second, /<button[^>]*>[^<]*(?:Delete|Clean files|Remove files)/i);
   c.acknowledge(); assert.match(render(c), /no cleanup permission was granted/);
 });
@@ -106,4 +112,18 @@ test('broken translation placeholders, blank/nonstring values or thrown adapter 
   assert.match(html, /1 logical bytes/);
   assert.match(html, /Logical size/);
   assert.match(html, /Review selected files/);
+});
+
+test('review progress translates literal templates without sharing counts or paths', async () => {
+  const f = fixture(1); f.controller.toggle(f.scan.rows[0].id); await f.controller.prepare();
+  const calls = [];
+  const html = render(f.controller, message => {
+    calls.push(message);
+    if (message === 'Review pages opened: {p0} of {p1}.') return '{p1} pages total; {p0} opened.';
+    return message;
+  });
+  assert.match(html, /1 pages total; 1 opened\./);
+  assert.ok(calls.includes('Review pages opened: {p0} of {p1}.'));
+  assert.ok(calls.every(message => !message.includes('C:\\Fixture') && !message.includes('Review pages opened: 1 of 1.')));
+  assert.match(render(f.controller, message => message === 'Review pages opened: {p0} of {p1}.' ? '{p0} only' : message), /Review pages opened: 1 of 1\./);
 });

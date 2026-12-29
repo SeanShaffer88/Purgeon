@@ -27,17 +27,21 @@ test('candidate pagination and filter are independent of selected review; all se
   f.selectAll(); assert.equal(f.state().selectedCount, 45); assert.equal(f.state().selectedBytes, 1035);
   c.setFilter('044'); assert.equal(f.state().candidatePage.total, 1); assert.equal(f.state().hiddenSelectedCount, 44);
   await c.prepare(); assert.equal(f.state().phase, 'ready'); assert.equal(f.state().reviewPage.total, 45); assert.equal(f.state().reviewPage.pages, 3);
+  assert.equal(f.state().openedReviewPageCount, 1);
   assert.equal(f.state().canAcknowledge, false); c.acknowledge(); assert.equal(f.state().phase, 'ready');
   c.changeReviewPage(2); assert.equal(f.state().reviewPage.rows.length, 5); assert.equal(f.state().canAcknowledge, false);
-  c.changeReviewPage(1); assert.equal(f.state().canAcknowledge, true);
+  assert.equal(f.state().openedReviewPageCount, 2);
+  c.changeReviewPage(0); c.changeReviewPage(2); assert.equal(f.state().openedReviewPageCount, 2);
+  c.changeReviewPage(1); assert.equal(f.state().canAcknowledge, true); assert.equal(f.state().openedReviewPageCount, 3);
   const exact = f.state().review.selectedRows.map(row => row.id); assert.deepEqual(exact, f.scan.rows.map(row => row.id));
   c.acknowledge(); assert.equal(f.state().phase, 'acknowledged'); assert.equal(f.state().receipt.executionAuthorized, false); assert.equal(f.timers.size, 0);
+  assert.equal(f.state().openedReviewPageCount, 0);
   c.acknowledge(); assert.equal(f.state().phase, 'acknowledged');
 });
 test('back, changes, clear, cancel, and unmount discard prepared or pending state', async () => {
   const f = fixture(3); const c = f.controller;
   c.toggle(f.scan.rows[0].id); await c.prepare(); const stale = f.state().review;
-  c.returnToSelection(); c.toggle(f.scan.rows[1].id);
+  c.returnToSelection(); assert.equal(f.state().openedReviewPageCount, 0); c.toggle(f.scan.rows[1].id);
   assert.throws(() => f.store.acknowledgeReview({ scanId: stale.scanId, token: stale.token, reviewDigest: stale.reviewDigest }), /absent/);
   c.clearSelection(); assert.equal(f.state().selectedCount, 0);
   c.toggle(f.scan.rows[2].id); const pending = c.prepare(); c.cancel(); await pending;
@@ -48,8 +52,8 @@ test('back, changes, clear, cancel, and unmount discard prepared or pending stat
 test('expiry disables review with no acknowledgement; stale timer cannot affect replacement', async () => {
   const f = fixture(2); const c = f.controller; c.toggle(f.scan.rows[0].id); await c.prepare();
   const { fn } = [...f.timers.values()][0]; f.time(f.state().review.expiresAt); fn(); assert.equal(f.state().phase, 'expired'); assert.equal(f.state().canAcknowledge, false);
-  c.acknowledge(); assert.equal(f.state().receipt, null);
-  c.returnToSelection(); await c.prepare(); assert.equal(f.state().phase, 'ready'); fn(); assert.equal(f.state().phase, 'ready');
+  c.acknowledge(); assert.equal(f.state().receipt, null); assert.equal(f.state().openedReviewPageCount, 0);
+  c.returnToSelection(); await c.prepare(); assert.equal(f.state().phase, 'ready'); assert.equal(f.state().openedReviewPageCount, 1); fn(); assert.equal(f.state().phase, 'ready');
   f.time(f.state().review.expiresAt); c.acknowledge(); assert.equal(f.state().phase, 'expired');
 });
 test('scan or policy change invalidates through scope replacement and refuses old acknowledgement', async () => {
