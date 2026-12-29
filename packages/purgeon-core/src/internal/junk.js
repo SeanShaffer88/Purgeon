@@ -1,11 +1,7 @@
-// Junk files: temporary files, crash dumps, error reports and caches that Windows and programs
-// recreate when needed. Only the contents of these known folders are cleaned, never the folders
-// themselves, and only items left untouched for a while. Everything goes to the Recycle Bin
-// (through backups.removeItems), so a cleanup can be undone. The registry is never touched.
-import { sys, env } from './sys.js';
+// Conservative cleaner: known direct-file leaves only; permanent Windows cleanup is unavailable.
+// Recovery depends on the exact Recycle Bin copy remaining available; no blanket Undo promise.
+import { sys, env, homeDir } from './sys.js';
 import * as path from './winpath.js';
-import { runPS, runPSJson } from './shell.js';
-import * as registry from './registry.js';
 
 const DAY = 24 * 3600 * 1000;
 
@@ -14,9 +10,9 @@ const win = (...p) => env('SystemRoot') && path.join(env('SystemRoot'), ...p);
 const progData = (...p) => env('ProgramData') && path.join(env('ProgramData'), ...p);
 
 export const CATEGORIES = [
-  { id: 'usertemp', label: 'Temporary files', detail: 'Your Temp folder. Items used in the last day are kept.', roots: () => [env('TEMP')], minAge: DAY },
+  { id: 'usertemp', label: 'Temporary files', detail: 'Known local AppData Temp folder only. Recent files and all folders are kept.', roots: () => [local('Temp')], minAge: DAY },
   { id: 'wintemp', label: 'Windows temporary files', detail: 'The Windows Temp folder. Items used in the last day are kept.', roots: () => [win('Temp')], minAge: DAY, admin: true },
-  { id: 'dumps', label: 'Crash dumps', detail: 'Memory dumps written when programs or Windows crashed.', roots: () => [local('CrashDumps'), win('Minidump')], files: () => [win('MEMORY.DMP')] },
+  { id: 'dumps', label: 'Crash dumps', detail: 'Memory dumps written when programs or Windows crashed.', roots: () => [local('CrashDumps')] },
   {
     id: 'wer',
     label: 'Windows error reports',
@@ -46,10 +42,9 @@ export const CATEGORIES = [
   { id: 'iconcache', label: 'Icon cache', detail: 'Explorer rebuilds program and file icons when needed. Files in use are skipped.', roots: () => [local('Microsoft', 'Windows', 'Explorer')], match: /^iconcache_.*\.db$/i, privacy: true },
   {
     id: 'appdata',
-    label: 'Leftover app data folders',
-    detail: 'Data folders of Microsoft Store apps that are no longer installed.',
-    roots: () => [local('Packages')],
-    orphanPackages: true,
+    label: 'Retained Store app data',
+    detail: 'Retained settings and user data are not cleanup candidates.',
+    roots: () => [],
   },
   // Browser caches — safe to clean, browsers rebuild them.
   { id: 'chrome-cache',
@@ -85,204 +80,123 @@ export const CATEGORIES = [
     match: /^(cache2|startupCache)$/i,
     minAge: DAY,
   },
-  // Browser cookies, history and site data — privacy traces, never selected by default.
-  { id: 'chrome-cookies',
-    label: 'Chrome cookies and history',
-    detail: 'Cookies, browsing history, visited links and top sites. Signs you out of sites.',
-    roots: () => [
-      local('Google', 'Chrome', 'User Data', 'Default'),
-      local('Google', 'Chrome SxS', 'User Data', 'Default'),
-    ],
-    match: /^(Cookies|History|Visited Links|Top Sites|Login Data|Web Data)$/i,
-    privacy: true,
-  },
-  { id: 'edge-cookies',
-    label: 'Edge cookies and history',
-    detail: 'Cookies, browsing history, visited links and top sites. Signs you out of sites.',
-    roots: () => [
-      local('Microsoft', 'Edge', 'User Data', 'Default'),
-      local('Microsoft', 'Edge SxS', 'User Data', 'Default'),
-    ],
-    match: /^(Cookies|History|Visited Links|Top Sites|Login Data|Web Data)$/i,
-    privacy: true,
-  },
-  { id: 'firefox-cookies',
-    label: 'Firefox cookies and history',
-    detail: 'Cookies, browsing history, favicons and site data. Signs you out of sites.',
-    roots: () => [local('Mozilla', 'Firefox', 'Profiles')],
-    match: /^(cookies\.sqlite|places\.sqlite|favicons\.sqlite|siteSecurityService\.txt)$/i,
-    privacy: true,
-  },
+  // Retired raw profile deletion rules; retain IDs for existing saved settings.
+  { id: 'chrome-cookies', label: 'Chrome cookies and history', detail: 'Unavailable: profile data is protected.', roots: () => [], privacy: true },
+  { id: 'edge-cookies', label: 'Edge cookies and history', detail: 'Unavailable: profile data is protected.', roots: () => [], privacy: true },
+  { id: 'firefox-cookies', label: 'Firefox cookies and history', detail: 'Unavailable: profile data is protected.', roots: () => [], privacy: true },
 ];
 
-// ---- Windows' own clean-up tools -------------------------------------------------------
-// These are done by Windows itself (DISM, Disk Cleanup, Volume Shadow Copy) and cannot be undone
-// through the Recycle Bin, so they are never selected by default and need administrator rights.
-
-const drive = () => (env('SystemDrive') || 'C:').replace(/\\+$/, '');
-const freeBytes = async () => Number((await runPS(`(Get-PSDrive -Name ${drive().slice(0, 1)}).Free`).catch(() => '0')).trim()) || 0;
-
-// Runs one Disk Cleanup handler: sets its StateFlags for a private set number, runs cleanmgr with
-// that set, then removes the flag again so no setting is left behind.
-async function diskCleanup(handler) {
-  const key = `HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VolumeCaches\\${handler}`;
-  if (!(await registry.queryKey(key)).ok) return { ok: false, detail: 'This Disk Cleanup option is not available on this PC' };
-  const set = await registry.setValue(key, 'StateFlags0177', 'REG_DWORD', '2');
-  if (!set.ok) return { ok: false, detail: set.stderr.trim() || 'Needs administrator rights' };
-  try {
-    const r = await sys.exec('cleanmgr.exe', ['/sagerun:177']);
-    return { ok: r.ok, detail: r.ok ? 'Done by Windows Disk Cleanup' : `Disk Cleanup exited with code ${r.code}` };
-  } finally {
-    await registry.deleteValue(key, 'StateFlags0177');
-  }
-}
-
-const folderBytes = async (p) => ((await sys.exists(p)) ? (await sys.folderSize(p, 2000000, 20000)).bytes : 0);
-
+// Permanent Windows cleanup is suspended while exact native admission and
+// recovery are qualified. The former fixed Disk Cleanup selection number
+// could overlap an existing selection. No system tools or registry writes run.
+const systemUnavailable = 'Unavailable: permanent Windows cleanup requires separate safety qualification.';
 export const SYSTEM_CATEGORIES = [
-  {
-    id: 'winsxs',
-    label: 'Outdated WinSxS libraries',
-    detail: "Superseded Windows components kept after updates. Removed with Windows' DISM tool; updates installed so far can no longer be uninstalled.",
-    measure: async () => ({ present: true, bytes: null, note: 'Size is reported after cleaning' }),
-    clean: async () => {
-      const r = await sys.exec('Dism.exe', ['/Online', '/Cleanup-Image', '/StartComponentCleanup']);
-      return { ok: r.ok, detail: r.ok ? 'Done by Windows DISM' : (String(r.stdout || r.stderr).trim().split(/\r?\n/).pop() || `DISM exited with code ${r.code}`) };
-    },
-  },
-  {
-    id: 'windowsold',
-    label: 'Previous Windows installation',
-    detail: 'Windows.old, kept after a Windows upgrade. Once removed, you can no longer go back to the previous version of Windows.',
-    measure: async () => {
-      const p = `${drive()}\\Windows.old`;
-      return (await sys.exists(p)) ? { present: true, bytes: await folderBytes(p) } : { present: false };
-    },
-    clean: () => diskCleanup('Previous Installations'),
-  },
-  {
-    id: 'updatecleanup',
-    label: 'Windows Update clean-up',
-    detail: 'Older versions of updates that newer ones replaced. Removed by Windows Disk Cleanup.',
-    measure: async () => ({ present: true, bytes: null, note: 'Size is reported after cleaning' }),
-    clean: () => diskCleanup('Update Cleanup'),
-  },
-  {
-    id: 'retaildemo',
-    label: 'Windows demo content',
-    detail: 'Store demo-mode content shipped with some PCs.',
-    measure: async () => {
-      const p = env('ProgramData') && path.join(env('ProgramData'), 'Microsoft', 'Windows', 'RetailDemo');
-      const bytes = p ? await folderBytes(p) : 0;
-      return bytes ? { present: true, bytes } : { present: false };
-    },
-    clean: () => diskCleanup('RetailDemo Offline Content'),
-  },
-  {
-    id: 'restorepoints',
-    label: 'Older system restore points',
-    detail: 'Every restore point except the newest one. The newest is kept so you can still go back to it.',
-    measure: async () => {
-      const [s] = await runPSJson(
-        `$c = @(Get-CimInstance Win32_ShadowCopy -ErrorAction Stop | Where-Object { $_.ClientAccessible })
-         $u = (Get-CimInstance Win32_ShadowStorage -ErrorAction SilentlyContinue | Measure-Object -Property UsedSpace -Sum).Sum
-         [pscustomobject]@{ count = $c.Count; used = [int64]$u } | ConvertTo-Json -Compress`
-      ).catch(() => [null]);
-      if (!s || s.count < 2) return { present: false };
-      return { present: true, bytes: Math.round((s.used * (s.count - 1)) / s.count), note: `${s.count - 1} of ${s.count} restore points` };
-    },
-    clean: async () => {
-      const out = await runPS(
-        `$c = @(Get-CimInstance Win32_ShadowCopy -ErrorAction Stop | Where-Object { $_.ClientAccessible } | Sort-Object InstallDate)
-         if ($c.Count -lt 2) { 'NONE'; return }
-         $n = 0
-         foreach ($s in $c[0..($c.Count - 2)]) { & vssadmin.exe delete shadows "/shadow=$($s.ID)" /quiet | Out-Null; if ($LASTEXITCODE -eq 0) { $n++ } }
-         "$n of $($c.Count - 1)"`
-      ).catch((e) => `ERR ${e.message}`);
-      return /^ERR/.test(out) ? { ok: false, detail: out.slice(4).trim() } : { ok: true, detail: out.trim() === 'NONE' ? 'Nothing to remove' : `Removed ${out.trim()} older restore points; the newest was kept` };
-    },
-  },
+  { id: 'winsxs', label: 'Outdated WinSxS libraries' },
+  { id: 'windowsold', label: 'Previous Windows installation' },
+  { id: 'updatecleanup', label: 'Windows Update clean-up' },
+  { id: 'retaildemo', label: 'Windows demo content' },
+  { id: 'restorepoints', label: 'Older system restore points' },
 ];
 
-// Measures every Windows clean-up option: [{ id, label, detail, system: true, admin: true, present, bytes, note }].
 export async function scanSystem() {
-  return Promise.all(
-    SYSTEM_CATEGORIES.map(async (c) => {
-      const m = await c.measure().catch(() => ({ present: false }));
-      return { id: c.id, label: c.label, detail: c.detail, system: true, admin: true, items: [], present: !!m.present, bytes: m.bytes ?? null, note: m.note || '' };
-    })
-  );
+  return SYSTEM_CATEGORIES.map(c => ({ ...c, detail: systemUnavailable, system: true, admin: true, items: [], present: false, unavailable: true, bytes: null, note: systemUnavailable }));
 }
 
-// Runs the chosen Windows clean-up options one by one: [{ id, label, ok, detail, freed }].
-// `shouldStop` is polled between options; options not yet run are reported as cancelled.
 export async function cleanSystem(ids, shouldStop) {
-  const results = [];
-  for (const c of SYSTEM_CATEGORIES.filter((x) => ids.includes(x.id))) {
-    if (shouldStop && shouldStop()) {
-      results.push({ id: c.id, label: c.label, ok: false, detail: 'Cancelled', freed: 0 });
-      continue;
+  return SYSTEM_CATEGORIES.filter(c => ids.includes(c.id)).map(c => ({ id: c.id, label: c.label, ok: false, detail: shouldStop && shouldStop() ? 'Cancelled' : systemUnavailable, freed: 0 }));
+}
+// Containment policy: only named, ordinary immediate file leaves. Legacy
+// privacy/retained data options stay recognizable but cannot authorize removal.
+const unavailableIds = new Set(['wintemp', 'update', 'delivery', 'appdata', 'chrome-cookies', 'edge-cookies', 'firefox-cookies', 'firefox-cache']);
+const unavailableReason = 'Unavailable: this category needs a separately verified, safe cleanup method.';
+export const categoryUnavailable = id => unavailableIds.has(id);
+const sensitiveLeaf = /^(?:login data|web data|bookmarks|history|visited links|top sites|cookies|places\.sqlite|favicons\.sqlite|logins\.json|key[34]\.db|sessionstore(?:\.jsonlz4)?|siteSecurityService\.txt)(?:$|[-.])/i;
+
+function ordinaryPath(p) {
+  if (typeof p !== 'string' || !/^[a-z]:\\/i.test(p) || p.slice(2).includes(':') || /[/~<>"|?*\x00-\x1f]/.test(p)) return null;
+  const parts = p.slice(3).split('\\');
+  if (parts.some(part => !part || /[. ]$/.test(part) || /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])(?:\.|$)/i.test(part))) return null;
+  return p.toLowerCase();
+}
+
+const within = (p, parent) => p === parent || p.startsWith(parent + '\\');
+// Generic leftover/recording cleanup must not route around cleaner policy by
+// relabeling a profile as a file or directory. Both ancestor and descendant
+// intersections are blocked regardless of caller-supplied kind. This protects
+// known standard roots, not arbitrary relocated or portable browser profiles.
+function protectedProfileRoots() {
+  const home = homeDir();
+  const bases = [env('LOCALAPPDATA'), env('APPDATA'), ...(home ? ['Local', 'LocalLow', 'Roaming'].map(name => path.join(home, 'AppData', name)) : [])].filter(Boolean);
+  const profiles = [
+    'Google\\Chrome\\User Data', 'Google\\Chrome SxS\\User Data', 'Google\\Chrome Beta\\User Data', 'Google\\Chrome Dev\\User Data',
+    'Microsoft\\Edge\\User Data', 'Microsoft\\Edge SxS\\User Data', 'Microsoft\\Edge Beta\\User Data', 'Microsoft\\Edge Dev\\User Data',
+    'BraveSoftware\\Brave-Browser\\User Data', 'BraveSoftware\\Brave-Browser-Beta\\User Data', 'BraveSoftware\\Brave-Browser-Nightly\\User Data',
+    'Chromium\\User Data', 'Vivaldi\\User Data', 'Mozilla\\Firefox', 'Opera Software', 'Waterfox', 'LibreWolf',
+    'Moonchild Productions\\Pale Moon', 'Zen Browser', 'zen', 'Packages',
+  ];
+  return bases.flatMap(base => profiles.map(profile => ordinaryPath(path.join(base, profile)))).filter(Boolean);
+}
+
+export function protectedCleanupReason(p) {
+  const n = ordinaryPath(p);
+  if (!n) return 'Non-ordinary path or alias, skipped';
+  if (n.slice(3).split('\\').some(part => sensitiveLeaf.test(part))) return 'Protected browser data, skipped';
+  if (protectedProfileRoots().some(root => within(n, root) || within(root, n))) return 'Protected browser profile or retained app data; use only the reviewed cleaner cache route, skipped';
+  return null;
+}
+function safeRule(p) {
+  const n = ordinaryPath(p);
+  if (!n || sensitiveLeaf.test(path.basename(n))) return null;
+  const forbidden = [env('SystemRoot'), env('windir'), local('Packages'), sys.info?.dataDir].map(ordinaryPath).filter(Boolean);
+  if (forbidden.some(r => within(n, r)) || /^[a-z]:\\windows(?:\\|$)/i.test(n)) return null;
+  for (const c of CATEGORIES) {
+    if (categoryUnavailable(c.id)) continue;
+    for (const root of c.roots().map(ordinaryPath).filter(Boolean)) {
+      if (path.dirname(n) !== root) continue;
+      if (c.match && !c.match.test(path.basename(n))) continue;
+      return c;
     }
-    const before = await freeBytes();
-    const r = await c.clean().catch((e) => ({ ok: false, detail: String(e?.message || e) }));
-    const freed = Math.max(0, (await freeBytes()) - before);
-    results.push({ id: c.id, label: c.label, ok: r.ok, detail: r.detail, freed });
   }
-  return results;
+  return null;
 }
 
-// Package family names installed for this user, to tell leftover app data from live app data.
-export async function installedFamilies() {
-  const out = await runPS('@(Get-AppxPackage -ErrorAction SilentlyContinue | ForEach-Object { $_.PackageFamilyName }) -join "`n"');
-  const set = new Set(out.split(/\r?\n/).map((s) => s.trim().toLowerCase()).filter(Boolean));
-  if (!set.size) throw new Error('Could not read the installed apps');
-  return set;
+export function isJunkPath(p) { return !!safeRule(p); }
+
+// Shared by dry run and apply. A fresh stat cannot prove file identity across
+// the later native move; held identity and full scan receipts are subsequent gates.
+export async function checkJunkItem(item, now = Date.now()) {
+  const c = safeRule(item?.path);
+  if (!c || item.dir !== false) return { ok: false, detail: 'Unavailable or outside the permitted direct-file cleanup rule; skipped' };
+  const entries = await sys.readDir(path.dirname(item.path)).catch(() => null);
+  const matches = Array.isArray(entries) ? entries.filter(entry => typeof entry.name === 'string' && entry.name.toLowerCase() === path.basename(item.path).toLowerCase()) : [];
+  if (matches.length !== 1 || matches[0].file !== true || matches[0].dir !== false || matches[0].link !== false) return { ok: false, detail: 'Could not check a unique ordinary file leaf; skipped' };
+  const s = await sys.stat(item.path).catch(() => null);
+  if (!s || s.dir !== false || !Number.isFinite(s.modified) || s.modified <= 0 || !Number.isSafeInteger(s.size) || s.size < 0) return { ok: false, detail: 'Could not check the current regular file; skipped' };
+  if (c.minAge && now - s.modified < c.minAge) return { ok: false, detail: 'File is too recent; skipped' };
+  return { ok: true };
 }
 
-const allRoots = () =>
-  CATEGORIES.flatMap((c) => c.roots())
-    .filter(Boolean)
-    .map((r) => path.resolve(r).toLowerCase());
-const allFiles = () =>
-  CATEGORIES.flatMap((c) => (c.files ? c.files() : []))
-    .filter(Boolean)
-    .map((r) => path.resolve(r).toLowerCase());
-
-// Whether a path may be cleaned as junk: strictly inside one of the junk folders, or one of the known junk files.
-export function isJunkPath(p) {
-  if (!p || !/^[a-z]:\\/i.test(p) || /(^|\\)\.\.(\\|$)/.test(p)) return false;
-  const n = path.resolve(p).toLowerCase().replace(/\\+$/, '');
-  return allFiles().includes(n) || allRoots().some((r) => n.startsWith(r + '\\'));
-}
-
-// Lists what each category would clean: [{ id, label, detail, admin, bytes, items: [{ path, dir, bytes }] }].
+// Scan only the reviewed categories. Blocked categories are not enumerated.
+// Completeness/cancellation are handled in a separate native scan contract.
 export async function scan(now = Date.now()) {
-  const own = [sys.info.dataDir].filter(Boolean).map((d) => path.resolve(d).toLowerCase());
-  // App data is offered only for apps that are not installed; if that can't be read, none is offered.
-  const families = await installedFamilies().catch(() => null);
-  return Promise.all(
-    CATEGORIES.map(async (c) => {
-      const items = [];
-      if (c.orphanPackages && !families) return { id: c.id, label: c.label, detail: c.detail, admin: !!c.admin, bytes: 0, items };
-      for (const root of [...new Set(c.roots().filter(Boolean))]) {
-        for (const e of await sys.listJunk(root, 8000).catch(() => [])) {
-          if (c.match && !c.match.test(path.basename(e.path))) continue;
-          if (c.orphanPackages && (!e.dir || families.has(path.basename(e.path).toLowerCase()) || !/_[a-z0-9]{13}$/i.test(path.basename(e.path)))) continue;
-          if (c.minAge && now - e.newest < c.minAge) continue;
-          if (c.minBytes && e.bytes < c.minBytes) continue;
-          if (own.some((o) => e.path.toLowerCase().startsWith(o))) continue;
-          items.push({ path: e.path, dir: e.dir, bytes: e.bytes });
-        }
+  return Promise.all(CATEGORIES.map(async c => {
+    const items = [];
+    const unavailable = categoryUnavailable(c.id) || !c.roots().some(root => !!ordinaryPath(root));
+    const summary = { id: c.id, label: c.label, detail: unavailable ? (['appdata','chrome-cookies','edge-cookies','firefox-cookies'].includes(c.id) ? c.detail : unavailableReason) : c.detail, admin: !!c.admin, privacy: !!c.privacy, unavailable, bytes: 0, items };
+    if (unavailable) return summary;
+    for (const root of [...new Set(c.roots().filter(Boolean))]) {
+      if (!ordinaryPath(root)) continue;
+      for (const e of await sys.listJunk(root, 8000).catch(() => [])) {
+        if (e.dir !== false || safeRule(e.path)?.id !== c.id || !Number.isFinite(e.newest) || e.newest <= 0 || (c.minAge && now - e.newest < c.minAge)) continue;
+        if (!Number.isSafeInteger(e.bytes) || e.bytes < 0) continue;
+        items.push({ path: e.path, dir: false, bytes: e.bytes });
       }
-      for (const f of (c.files ? c.files() : []).filter(Boolean)) {
-        const s = await sys.stat(f).catch(() => null);
-        if (s && !s.dir) items.push({ path: f, dir: false, bytes: s.size });
-      }
-      return { id: c.id, label: c.label, detail: c.detail, admin: !!c.admin, privacy: !!c.privacy, bytes: items.reduce((n, i) => n + i.bytes, 0), items };
-    })
-  );
+    }
+    return { ...summary, bytes: items.reduce((n, i) => n + i.bytes, 0) };
+  }));
 }
 
-// Cleanup items for backups.removeItems from the chosen categories of a scan.
-export const cleanupItems = (categories) =>
-  categories.flatMap((c) => c.items.map((i) => ({ kind: 'junk', path: i.path, dir: i.dir, bytes: i.bytes, confidence: 'high', reason: c.label })));
+// Never turn a blocked category or directory into a deletion candidate.
+export const cleanupItems = (categories) => categories.flatMap(c => c.unavailable ? [] : c.items
+  .filter(i => i.dir === false && safeRule(i.path)?.id === c.id)
+  .map(i => ({ kind: 'junk', path: i.path, dir: false, bytes: i.bytes, confidence: 'high', reason: c.label })));

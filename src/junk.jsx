@@ -33,7 +33,7 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
         if (cancelRef.current) return; // a cancelled scan's late results are discarded
         setCats(c);
         // Everything found is selected, except what needs administrator rights when not elevated.
-        setChosen(new Set(c.filter((x) => x.items.length && !x.privacy && !(x.admin && admin === false)).map((x) => x.id)));
+        setChosen(new Set(c.filter((x) => x.items.length && !x.unavailable && !x.privacy && !(x.admin && admin === false)).map((x) => x.id)));
       })
       .catch((e) => {
         onError(e.message);
@@ -113,13 +113,13 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
           return (
             <div key={c.id}>
               <label className={`tweak junk-row ${chosen.has(c.id) ? 'on' : 'off'} ${c.items.length ? '' : 'empty'}`}>
-                <input type="checkbox" checked={chosen.has(c.id)} disabled={!c.items.length} onChange={() => toggle(c.id)} />
+                <input type="checkbox" checked={chosen.has(c.id)} disabled={c.unavailable || !c.items.length} onChange={() => toggle(c.id)} />
                 <span className="tweak-text">
                   <span className="tweak-title">{tx(c.label)}</span>
                   <span className="tweak-detail">{tx(c.detail)}</span>
                 </span>
                 <span className="tweak-tags">
-                  <span className="junk-size">{c.items.length ? formatBytes(c.bytes) : tx("Clean")}</span>
+                  <span className="junk-size">{c.unavailable ? tx("Unavailable") : c.items.length ? formatBytes(c.bytes) : tx("No eligible files")}</span>
                   {c.items.length > 0 && (
                     <button
                       className="link junk-count"
@@ -131,7 +131,7 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
                       {c.items.length.toLocaleString()}{tx(" item")}{c.items.length === 1 ? '' : tx("s")} {open === c.id ? '▴' : '▾'}
                     </button>
                   )}
-                  {c.admin && <span className={`fx fx-admin ${needsAdmin ? 'warn' : ''}`} title={needsAdmin ? tx("Restart as Administrator to clean this") : undefined}>{tx("Admin")}</span>}
+                  {c.admin && !c.unavailable && <span className={`fx fx-admin ${needsAdmin ? 'warn' : ''}`} title={needsAdmin ? tx("Restart as Administrator to clean this") : undefined}>{tx("Admin")}</span>}
                 </span>
               </label>
               {open === c.id && (
@@ -159,7 +159,7 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
         </div>
         {!system && <div className="list-empty">{tx("Checking Windows clean-up options…")}</div>}
         {(system || []).map((c) => {
-          const usable = c.present && admin !== false;
+          const usable = !c.unavailable && c.present && admin !== false;
           return (
             <label key={c.id} className={`tweak junk-row system ${chosenSys.has(c.id) ? 'on' : 'off'} ${usable ? '' : 'empty'}`}>
               <input
@@ -179,15 +179,15 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
                 <span className="tweak-detail">{tx(c.detail)}</span>
               </span>
               <span className="tweak-tags">
-                <span className="junk-size">{!c.present ? tx("Nothing to clean") : c.bytes != null ? formatBytes(c.bytes) : c.note}</span>
+                <span className="junk-size">{c.unavailable ? tx("Unavailable") : !c.present ? tx("Nothing to clean") : c.bytes != null ? formatBytes(c.bytes) : c.note}</span>
                 <span className="fx fx-permanent">{tx("Permanent")}</span>
-                <span className={`fx fx-admin ${admin === false ? 'warn' : ''}`} title={admin === false ? tx("Restart as Administrator to use this") : undefined}>{tx("Admin")}</span>
+                {!c.unavailable && <span className={`fx fx-admin ${admin === false ? 'warn' : ''}`} title={admin === false ? tx("Restart as Administrator to use this") : undefined}>{tx("Admin")}</span>}
               </span>
             </label>
           );
         })}
       </section>
-      <p className="footnote junk-note">{tx("Cleaned items go to the Recycle Bin, so you can undo a cleanup from Tools › Change History. Empty the Recycle Bin afterwards to free the space. Files in use are skipped.")}</p>
+      <p className="footnote junk-note">{tx("Recovery requires the exact Recycle Bin copy to remain available. Review Change History before emptying it. No whole folders or protected browser data are eligible.")}</p>
     </div>
   );
 }

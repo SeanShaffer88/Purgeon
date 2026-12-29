@@ -12,7 +12,7 @@ export async function createCoverageApiFixture() {
   const lease = recoveryLeaseFixture();
   let held = false;
   const host = {
-    info: { dataDir: root, env: { TEMP: 'C:\\CoverageApiTemp' } },
+    info: { dataDir: root, home: root, env: { TEMP: 'C:\\CoverageApiTemp', LOCALAPPDATA: root + '\\Local', APPDATA: root + '\\Roaming' } },
     makeDir: async () => {}, readDir: async () => [], stat: async path => control.stat?.(path) ?? null,
     listJunk: async () => [],
     readOptionalText: async path => files.get(path) ?? null,
@@ -40,6 +40,7 @@ export async function createCoverageApiFixture() {
       recycleIds.set(path, [...(recycleIds.get(path) || []), `$Ifixture${recycleIds.get(path)?.length || 0}`]);
     },
     runPS: async (script, input, _timeout, token) => {
+      if (script.includes('Checkpoint-Computer')) { calls.push(['restorePoint']); return JSON.stringify({ ok: true, created: 'fixture', sequenceNumber: 1 }); }
       if (script.includes('$programs = @()') && script.includes('$shared = @()')) {
         calls.push(['inventory']);
         return JSON.stringify(control.inventory || { complete: true, programs: [], shared: [] });
@@ -72,7 +73,7 @@ export async function createCoverageApiFixture() {
       }
       throw new Error('Unexpected PowerShell request in inert API fixture');
     },
-    exec: async () => { throw new Error('Unexpected native executable request'); },
+    exec: async () => { calls.push(['exec']); throw new Error('Unexpected native executable request'); },
   };
   const reset = async () => {
     await log.flushNow();

@@ -407,32 +407,9 @@ From there, **Uninstall** and **Analyze Leftovers** are one click away.
 
 ## Cleaner
 
-![Junk files by category](docs/screenshots/junk.png)
+The cleaner is deliberately constrained while its safety and recovery contracts are being strengthened. It scans only when requested. It offers individual direct files in named, known cleanup locations, not whole folders or arbitrary descendants. The local AppData Temp directory is used rather than trusting a custom TEMP path. Recent temporary files are kept. Chrome and Edge cache locations are limited to the known default profiles; browser credential, history, bookmark and other raw privacy databases are not eligible. Firefox cache cleaning, retained Store app data, direct Windows-root cleanup and permanent Windows cleanup are unavailable pending separate safety qualification.
 
-**Cleaner** (`Ctrl+8`) finds files that Windows and programs recreate when needed, with their sizes. Nothing is scanned until you press **Scan for junk files** — opening the view never starts a scan by itself, and cleaning always asks for confirmation first:
-- temporary files (yours and Windows'), keeping anything used in the last day;
-- crash dumps and Windows error reports;
-- the Explorer thumbnail cache and DirectX shader caches;
-- downloaded Windows Update files and the Delivery Optimization cache;
-- data folders of Microsoft Store apps that are no longer installed (checked again right before removal).
-
-**Privacy traces** are offered too, but never selected for you: the recent-files list, jump lists, and the icon cache. Only the shortcuts and caches are removed, never the files they point to.
-
-**How cleaning works**
-- Cleaned items go to the Recycle Bin, so a clean-up can be undone.
-- Files in use are skipped, and the registry is never touched.
-- Only the contents of these known folders are ever cleaned.
-
-![Windows clean-up options](docs/screenshots/junk-windows.png)
-
-**Windows clean-up** uses Windows' own tools for:
-- outdated WinSxS libraries (DISM);
-- the previous Windows installation (Windows.old);
-- Windows Update clean-up;
-- Windows demo content;
-- older system restore points (the newest is always kept).
-
-These are permanent. They are never selected for you, need administrator rights, and have their own confirmation.
+Recent-file shortcuts, jump lists and icon-cache options remain explicit, unselected choices. Jump lists may include pinned entries. Review the exact candidate list before confirming. A fresh file-type, name, location and age check is shared by preview and apply; this does not yet establish held-file identity, complete scan status or protection against every concurrent filesystem change. The native Recycle Bin operation applies its own protected-path and reparse checks. Recovery depends on the exact copy remaining available; it is not a guarantee that every change can be undone. The cleaner no longer invokes permanent Windows cleanup tools or writes shared Disk Cleanup flags. Older saved category IDs remain recognized but unavailable categories cannot authorize removal through maintenance or the cleaner. Generic leftover and recorded-file cleanup also refuses intersections with known standard browser profile and retained Store package roots, including their enclosing directories; relabeling an item as a file or directory cannot authorize cleaning those paths. Exact protected-profile cache leaves can only be considered by the dedicated cleaner rule, not by the generic cleanup route. This lexical containment does not identify arbitrary relocated or portable browser profiles, prove held-file identity or safe hardlink behavior, or establish a complete immutable selection receipt. Those are required before broader safety claims. A wholly refused file cleanup and disabled permanent Windows cleanup do not create a system restore point.
 
 ## Browser clean-up
 
