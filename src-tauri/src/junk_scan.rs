@@ -327,6 +327,17 @@ fn root_state(path: &Path) -> Result<(), (Status, &'static str)> {
     }
     Ok(())
 }
+fn same_mapping<T>(
+    expected: &str,
+    observed: Option<&str>,
+    result: Result<T, (Status, &'static str)>,
+) -> Result<T, (Status, &'static str)> {
+    if observed != Some(expected) {
+        Err((Status::Partial, "rootChanged"))
+    } else {
+        result
+    }
+}
 #[cfg(test)]
 fn scan(root: String, max_ms: u64, canceled: impl Fn() -> bool) -> Scan {
     scan_bounded(root, max_ms, MAX_ENTRIES, canceled)
@@ -352,7 +363,9 @@ fn scan_bounded(
     if canceled() {
         return result.stop(Status::Canceled, "canceled");
     }
-    if let Err((status, reason)) = observed_root {
+    if let Err((status, reason)) =
+        same_mapping(&mapping, drive_mapping(&root).as_deref(), observed_root)
+    {
         return result.stop(status, reason);
     }
     if canceled() {
@@ -367,6 +380,9 @@ fn scan_bounded(
     let root_iter = fs::read_dir(&path);
     if canceled() {
         return result.stop(Status::Canceled, "canceled");
+    }
+    if drive_mapping(&root).as_deref() != Some(mapping.as_str()) {
+        return result.stop(Status::Partial, "rootChanged");
     }
     let mut iter = match root_iter {
         Ok(iter) => iter,
@@ -664,5 +680,25 @@ mod tests {
         assert_eq!(ordinary_attributes(0x10), Ok(()));
         assert_eq!(ordinary_attributes(0x410), Err(StatError::Reparse));
         assert_eq!(ordinary_attributes(0x400), Err(StatError::Reparse));
+    }
+    #[test]
+    fn early_missing_or_failed_root_cannot_survive_changed_drive_mapping() {
+        let volume = r"\device\harddiskvolume1";
+        let other = r"\device\harddiskvolume2";
+        let missing = Err::<(), _>((Status::Missing, "missingRoot"));
+        let denied = Err::<(), _>((Status::Failed, "accessDenied"));
+        assert_eq!(same_mapping(volume, Some(volume), missing), missing);
+        assert_eq!(
+            same_mapping(volume, Some(other), missing),
+            Err((Status::Partial, "rootChanged"))
+        );
+        assert_eq!(
+            same_mapping(volume, None, denied),
+            Err((Status::Partial, "rootChanged"))
+        );
+        assert_eq!(
+            same_mapping(volume, Some(other), Ok(())),
+            Err((Status::Partial, "rootChanged"))
+        );
     }
 }
