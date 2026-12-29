@@ -429,10 +429,11 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
     results.push(row);
   };
   let stopped = false;
+  let cancelledByUser = false;
   let checkpointFailed = false;
   const stopNow = () => {
     if (manifest.inFlight) stopped = true;
-    if (!stopped && shouldStop && shouldStop()) stopped = true;
+    if (!stopped && shouldStop && shouldStop()) { stopped = true; cancelledByUser = true; }
     return stopped;
   };
   const save = async () => {
@@ -673,7 +674,7 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
       await record({ kind: item.kind, path: item.path, recycled: true, ...recovery });
       log(item, true, recovery.recycleId ? 'Moved to Recycle Bin; exact recovery copy recorded' : 'Moved to Recycle Bin; exact recovery copy could not be confirmed', { ...recovery, uncertain: !recovery.recycleId });
     } catch (e) {
-      log(item, false, checkpointFailed ? String(e?.message || e) : `Could not move to Recycle Bin: ${e?.message || e}`);
+      log(item, false, checkpointFailed ? String(e?.message || e) : `Could not move to Recycle Bin: ${e?.message || e}`, { uncertain: checkpointFailed || !!manifest.inFlight });
     }
   }
 
@@ -705,25 +706,25 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
       await record({ ...entry, ...recovery });
       log(item, true, recovery.recycleId ? 'Moved to Recycle Bin; exact recovery copy recorded' : 'Moved to Recycle Bin; exact recovery copy could not be confirmed', { ...recovery, uncertain: !recovery.recycleId });
     }
-    catch (e) { log(item, false, String(e?.message || e)); }
+    catch (e) { log(item, false, String(e?.message || e), { uncertain: checkpointFailed || !!manifest.inFlight }); }
   }
 
-  if (stopped) for (const item of items) if (!seen.has(item)) log(item, false, checkpointFailed ? 'Left in place — cleanup stopped because recovery information could not be saved' : 'Left in place — the removal was cancelled');
+  if (stopped) for (const item of items) if (!seen.has(item)) log(item, false, checkpointFailed ? 'Left in place — cleanup stopped because recovery information could not be saved' : manifest.inFlight ? 'Left in place — an earlier removal outcome needs review' : 'Left in place — the removal was cancelled');
   if (checkpointFailed || manifest.inFlight) {
-    return { backupId: id, results, summary: summarizeResults(results), cancelled: stopped, interrupted: true, recoveryRequired: true };
+    return { backupId: id, results, summary: summarizeResults(results), cancelled: cancelledByUser, interrupted: true, recoveryRequired: true };
   }
   // Keep a backup only when something was actually removed.
   if (!manifest.entries.length) {
     await sys.removePath(dir);
     await sys.removePath(pendingFile());
-    return { backupId: null, results, summary: summarizeResults(results), cancelled: stopped };
+    return { backupId: null, results, summary: summarizeResults(results), cancelled: cancelledByUser };
   }
   await seal(dir, manifest);
   // Prove the new package can be restored before calling it done. Best
   // effort: a failed proof never fails the removal itself.
   await verifyPackage(id).catch(() => {});
   await sys.removePath(pendingFile());
-  return { backupId: id, results, summary: summarizeResults(results), cancelled: stopped };
+  return { backupId: id, results, summary: summarizeResults(results), cancelled: cancelledByUser };
 }
 
 // Recovery is fail-closed: unreadable evidence is never treated as an empty backup.

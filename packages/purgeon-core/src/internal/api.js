@@ -1,4 +1,5 @@
 import { claim } from './ownership.js';
+import { summarizeResults } from './result-summary.js';
 // Canonical channel dispatcher used by the application and guarded feature facades.
 import { sys } from './sys.js';
 import * as path from './winpath.js';
@@ -844,8 +845,13 @@ const recorders = {
     undo: { channel: 'startup:set', arg: { entry: { ...entry, enabled: enable }, enable: !enable } },
   }),
   'items:remove': ({ title }, result) => {
-    const done = result.results.filter((r) => r.ok && !/already gone/i.test(r.detail || '')).length;
-    return done && result.backupId ? { type: 'Removal', title: `Removed ${plural(done, 'item')}: ${title}`, detail: `Backup ${result.backupId}`, undo: { channel: 'backups:restore', arg: result.backupId } } : null;
+    if (result.interrupted || result.recoveryRequired || !result.backupId) return null;
+    const { removed, uncertain } = summarizeResults(result.results);
+    if (uncertain) return {
+      type: 'Removal review', title: `Removal needs review: ${title}`,
+      detail: `${removed} confirmed; ${uncertain} uncertain. Recovery package ${result.backupId}`,
+    };
+    return removed ? { type: 'Removal', title: `Removed ${plural(removed, 'item')}: ${title}`, detail: `Backup ${result.backupId}`, undo: { channel: 'backups:restore', arg: result.backupId } } : null;
   },
   'program:runUninstaller': (program, result) => ({
     type: 'Uninstall',

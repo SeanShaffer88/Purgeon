@@ -1,3 +1,4 @@
+import { removalOutcome } from './removal-outcome.js';
 import { optionalDialog } from './optional-dialog.jsx';
 import { tx } from './backend/i18n.js';
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -1204,20 +1205,20 @@ const [reducedMotion, setReducedMotion] = useState(false);
     }
     setBusy({ message: tx("Backing up and removing selected items…"), canCancel: true, onCancel: () => api.invoke('items:removeCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ }) });
     try {
-      const { results, backupId, queueRetirementUnconfirmed } = queueRevision === undefined
+      const response = queueRevision === undefined
         ? await api.invoke('items:remove', { title, items, owners })
         : await api.invoke('queue:removeLeftovers', { revision: queueRevision, items });
-      if (backupId && owners.length) api.invoke('archive:attachBackup', { keys: owners, backupId }).catch(() => { /* Best effort: bookkeeping; the reported result stands. */ });
+      const { results, note, complete, attachBackup, offerUndo } = removalOutcome(response);
+      const { backupId } = response;
+      if (attachBackup && owners.length) api.invoke('archive:attachBackup', { keys: owners, backupId }).catch(() => { /* Best effort: bookkeeping; the reported result stands. */ });
       setModal({
         type: 'results',
         title: tx("Removal Report"),
         results,
-        note: queueRetirementUnconfirmed
-          ? tx("The removal report is available, but the queue update was not confirmed. Reopen the queue and review remaining items before trying again.")
-          : tx("Recovery records were saved. Undo can restore supported changes while their backup payloads and Recycle Bin copies remain available."),
-        ...(backupId && { onUndo: () => undoRemoval(backupId) }),
+        note: tx(note),
+        ...(offerUndo && { onUndo: () => undoRemoval(backupId) }),
       });
-      return true;
+      return complete;
     } catch (e) {
       setError(e.message);
       return false;
@@ -1459,7 +1460,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
         detail: `${categories.map((c) => `• ${tx(c.label)}: ${formatBytes(c.bytes)}`).join('\n')}\n\nSelected logical file size: ${formatBytes(bytes)}; actual space recovered may differ. Purgeon will attempt to move eligible files to the Recycle Bin. Recovery is available only if Purgeon records the exact Recycle Bin copy and it remains available. Check Tools > Change History for the result.`,
       });
       if (!ok) return;
-      await removeWithBackup(`Junk files (${categories.map((c) => c.label).join(', ')})`, items);
+      if (!(await removeWithBackup(`Junk files (${categories.map((c) => c.label).join(', ')})`, items))) return;
     }
     if (!system.length) return;
     // Windows' own clean-ups are permanent, so they get their own, explicit confirmation.

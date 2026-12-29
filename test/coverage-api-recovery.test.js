@@ -327,3 +327,18 @@ test('a stale saved-plan row matching protected data is blocked by fresh review'
   assert.ok(f.present.has(target.path));
   assert.equal(mutations().length, 0);
 });
+
+test('sealed report with unconfirmed Recycle Bin identity has review history, no successful removal or Undo claim', async () => {
+  const selected = item('uncertain-identity'); seed(selected);
+  f.control.recycleListing = () => JSON.stringify({ complete: true, records: [] });
+  const result = await remove([selected]);
+  assert.equal(result.summary.removed, 0);
+  assert.equal(result.summary.uncertain, 1);
+  assert.equal(f.manifest(result.backupId).entries[0].recycleIdentityUncertain, true);
+  const entries = await history.list();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].type, 'Removal review');
+  assert.match(entries[0].title, /needs review/);
+  assert.match(entries[0].detail, /0 confirmed; 1 uncertain/);
+  assert.equal(entries[0].undo, null);
+});
