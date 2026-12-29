@@ -30,11 +30,13 @@ pub(crate) fn begin() -> Result<u64, &'static str> {
     if state.is_some() {
         return Err("scanBusy");
     }
-    let id = NEXT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < SAFE_INT).then_some(n + 1)
-        })
-        .map_err(|_| "scanIdExhausted")?;
+    // All allocation is under BATCH's mutex; begin is the sole NEXT writer.
+    // Keep the token representable in JavaScript and refuse before wrap.
+    let id = NEXT.load(Ordering::Relaxed);
+    if id >= SAFE_INT {
+        return Err("scanIdExhausted");
+    }
+    NEXT.store(id + 1, Ordering::Relaxed);
     *state = Some(Batch {
         id,
         canceled: Arc::new(AtomicBool::new(false)),
