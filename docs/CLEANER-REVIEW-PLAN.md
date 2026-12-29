@@ -19,7 +19,11 @@ pretend otherwise or use caller-provided revisions as native evidence.
   complete P0-B candidates alone, after backend scope and rule checks; this module
   does not prove scan completeness. Each ordinary display row has exactly
   `categoryId`, `path`, `bytes`, `newest`. A new observation clears the old scan and
-  review even if malformed. Duplicate case-insensitive paths, over-limit inputs
+  review even if malformed. The highest observed valid own data scan ID is
+  retained before full validation, including malformed newer observations, so
+  delayed older completions cannot revive the inventory. Invalid, inherited,
+  accessor or non-enumerable IDs cannot advance this high-water mark. Recovery
+  requires a genuinely newer valid scan. Duplicate case-insensitive paths, over-limit inputs
   and ambiguous metadata are refused. IDs are issued here rather than accepted
   from renderer paths. Every row is frozen and sorted by category and path.
 - `projectSelection({ scanId, selectedIds, visibleIds })` produces an immutable
@@ -35,6 +39,9 @@ pretend otherwise or use caller-provided revisions as native evidence.
   SHA-256 covers the token and all ordered review fields. It is not a signature.
 - `discardReview()` invalidates pending and active preparation. `cancelReview`
   cancels only an exact active token. An older token cannot cancel a newer review.
+  During pending preparation no active token exists: selection changes, close,
+  Back and Cancel must call discardReview() explicitly rather than waiting for
+  a token; stale preparation completion is refused.
   `invalidateScan()` also clears the current candidate inventory. Changing policy
   clears scan and review; a malformed new policy also fails closed. The adapter
   must invoke these on user selection change, rescan, policy or settings change,

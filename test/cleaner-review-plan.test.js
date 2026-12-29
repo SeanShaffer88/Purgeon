@@ -84,8 +84,8 @@ test('strict policy validation rejects unknowns, unsafe coercion, old digest and
   assert.throws(() => f.store.replaceScan({ scanId: 3, policy, candidates: rows }), /stale/);
   assert.throws(() => f.store.projectSelection({ scanId: 3, selectedIds: [], visibleIds: f.ids }), /missing/);
   assert.throws(() => f.store.replaceScan({ scanId: 4, policy: { ...policy, exclusionRevision: 'c'.repeat(64) }, candidates: rows }), /stale policy/);
-  const newer = f.store.replaceScan({ scanId: 4, policy, candidates: rows });
-  assert.throws(() => f.store.projectSelection({ scanId: 4, selectedIds: f.ids, visibleIds: [] }), /unknown/);
+  const newer = f.store.replaceScan({ scanId: 5, policy, candidates: rows });
+  assert.throws(() => f.store.projectSelection({ scanId: 5, selectedIds: f.ids, visibleIds: [] }), /unknown/);
   assert.notDeepEqual(newer.rows.map(x => x.id), f.ids);
 });
 test('policy change invalidates pending and reviewed state; unchanged policy does not', async () => {
@@ -95,8 +95,8 @@ test('policy change invalidates pending and reviewed state; unchanged policy doe
   f.store.updatePolicy(next); await assert.rejects(pending, /changed/);
   assert.throws(() => f.acknowledge(r), /missing/);
   assert.throws(() => f.store.replaceScan({ scanId: 4, policy, candidates: rows }), /stale policy/);
-  const s = f.store.replaceScan({ scanId: 4, policy: next, candidates: rows });
-  const b = await f.store.prepareReview({ scanId: 4, selectedIds: [s.rows[0].id] });
+  const s = f.store.replaceScan({ scanId: 5, policy: next, candidates: rows });
+  const b = await f.store.prepareReview({ scanId: 5, selectedIds: [s.rows[0].id] });
   assert.equal(b.policy.exclusionRevision, next.exclusionRevision);
   assert.throws(() => f.store.updatePolicy(null), /invalid policy/); assert.throws(() => f.acknowledge(b), /missing/);
 });
@@ -150,4 +150,39 @@ test('nonfinite or backward clock refuses; unchanged display filter does not wid
   f.time(9); assert.throws(() => f.acknowledge(review), /clock/);
   const g = fixture(); g.time(Infinity); await assert.rejects(g.prepare([g.ids[0]]), /clock/);
   g.time(10); const r = await g.prepare([g.ids[1]]); assert.equal(g.acknowledge(r).executionAuthorized, false);
+});
+
+test('malformed newer observation advances high-water mark and older completion cannot revive', async () => {
+  const f = fixture(); const pending = f.prepare([f.ids[0]]);
+  assert.throws(() => f.store.replaceScan({ scanId: 8, policy, candidates: [{ ...rows[0], malformed: true }] }), /invalid candidate/);
+  await assert.rejects(pending, /changed/);
+  assert.throws(() => f.store.replaceScan({ scanId: 7, policy, candidates: rows }), /stale/);
+  assert.throws(() => f.store.replaceScan({ scanId: 8, policy, candidates: rows }), /stale/);
+  assert.throws(() => f.store.replaceScan({ scanId: 10, policy, candidates: rows, extra: true }), /invalid scan observation/);
+  assert.throws(() => f.store.replaceScan({ scanId: 9, policy, candidates: rows }), /stale/);
+  const next = f.store.replaceScan({ scanId: 11, policy, candidates: rows });
+  assert.equal(next.scanId, 11);
+  assert.equal((await f.store.prepareReview({ scanId: 11, selectedIds: [next.rows[0].id] })).scanId, 11);
+});
+
+test('malformed, inherited, accessor and nonenumerable IDs cannot poison the scan high-water mark', () => {
+  const f = fixture(); let accessed = false;
+  for (const value of [null, {}, { scanId: Infinity }, { scanId: Number.MAX_SAFE_INTEGER + 1 }, { scanId: '1000' }, Object.create({ scanId: 999 }), { get scanId() { accessed = true; return 999; } }, Object.defineProperty({}, 'scanId', { value: 999 })]) {
+    assert.throws(() => f.store.replaceScan(value), /invalid or stale scan/);
+  }
+  assert.equal(accessed, false);
+  assert.equal(f.store.replaceScan({ scanId: 4, policy, candidates: rows }).scanId, 4);
+});
+
+test('selection change, close or cancel discard pending preparation explicitly; token cancel only after review exists', async () => {
+  for (const action of ['selection change', 'close', 'cancel']) {
+    const f = fixture(); const old = await f.prepare([f.ids[0]]);
+    const pending = f.prepare([f.ids[1]]);
+    assert.equal(f.store.cancelReview({ token: old.token }), false, `${action}: no active review token while preparing`);
+    f.store.discardReview();
+    await assert.rejects(pending, /changed/, action);
+    assert.throws(() => f.acknowledge(old), /absent/);
+    const fresh = await f.prepare([f.ids[2]]);
+    assert.equal(f.store.cancelReview({ token: fresh.token }), true);
+  }
 });

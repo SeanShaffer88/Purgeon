@@ -84,12 +84,18 @@ export function createCleanerReviewStore({ policy, now = () => performance.now()
   function replaceScan(value) {
     // A new observation invalidates previous authority even if the new result is malformed.
     invalidateScan();
-    if (!fields(value, ['scanId', 'policy', 'candidates']) || !positive(value.scanId) || value.scanId <= lastScanId) refuse('invalid or stale scan');
+    // Advance the high-water mark from an own plain-data ID before validating
+    // the rest of the observation. A newer malformed completion must not allow
+    // an older completion to become current. Invalid IDs never advance it.
+    const descriptor = value && Object.getPrototypeOf(value) === Object.prototype ? Object.getOwnPropertyDescriptor(value, 'scanId') : null;
+    const observedId = descriptor?.enumerable && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+    if (!positive(observedId) || observedId <= lastScanId) refuse('invalid or stale scan');
+    lastScanId = observedId;
+    if (!fields(value, ['scanId', 'policy', 'candidates'])) refuse('invalid scan observation');
     if (!equalPolicy(currentPolicy, policyCopy(value.policy))) refuse('stale policy');
     validateCandidates(value.candidates);
     const prefix = nextNonce();
     const rows = freezeRows([...value.candidates].sort(order).map((row, index) => ({ ...row, id: `${value.scanId}-${prefix}-${index}` })));
-    lastScanId = value.scanId;
     current = { scanId: value.scanId, rows, byId: new Map(rows.map(row => [row.id, row])) };
     return Object.freeze({ scanId: current.scanId, policy: currentPolicy, rows, reviewOnly: true });
   }
