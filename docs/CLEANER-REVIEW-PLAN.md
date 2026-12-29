@@ -1,0 +1,88 @@
+# Cleaner immutable review plan (P0-C domain candidate)
+
+This module is a tested, **review-only** domain contract. It does not change the
+existing Cleaner, scan, API, user interface, CLI, scheduled maintenance, recovery,
+Recycle Bin or native command behavior. It neither scans nor removes files. A
+review token, digest, or acknowledged review is not cleanup authorization.
+
+## Contract
+
+`createCleanerReviewStore({ policy })` constructs a private process-local store.
+The future trusted adapter provides `policy` as exact lowercase SHA-256 revision
+strings for the actual rules (`ruleRevision`) and exclusions (`exclusionRevision`).
+The module binds these revisions but does not read, compute or enforce the real
+policy. There is no current Cleaner custom exclusion setting. The adapter must not
+pretend otherwise or use caller-provided revisions as native evidence.
+
+- `replaceScan({ scanId, policy, candidates })` accepts only a strictly newer
+  positive scan ID and the current policy. The future adapter must supply the
+  complete P0-B candidates alone, after backend scope and rule checks; this module
+  does not prove scan completeness. Each ordinary display row has exactly
+  `categoryId`, `path`, `bytes`, `newest`. A new observation clears the old scan and
+  review even if malformed. Duplicate case-insensitive paths, over-limit inputs
+  and ambiguous metadata are refused. IDs are issued here rather than accepted
+  from renderer paths. Every row is frozen and sorted by category and path.
+- `projectSelection({ scanId, selectedIds, visibleIds })` produces an immutable
+  exact selected list, independently filtered visible list, selected count,
+  logical bytes and hidden selected count. Empty selection is permitted for
+  display. The review list is never truncated to a visible subset. This is a
+  pure projection; the future selection-control handler must call `discardReview`
+  on selection changes (including before an asynchronous prepare returns).
+- `prepareReview({ scanId, selectedIds })` requires at least one explicit unique
+  ID from the current scan. No path, size, count, action, file or native receipt
+  may be substituted. It supersedes a previous review and returns a single frozen
+  snapshot with exact rows, policy, SHA-256 digest, token, and monotonic expiry.
+  SHA-256 covers the token and all ordered review fields. It is not a signature.
+- `discardReview()` invalidates pending and active preparation. `cancelReview`
+  cancels only an exact active token. An older token cannot cancel a newer review.
+  `invalidateScan()` also clears the current candidate inventory. Changing policy
+  clears scan and review; a malformed new policy also fails closed. The adapter
+  must invoke these on user selection change, rescan, policy or settings change,
+  back/cancel, unmount, account/context change, and session close.
+- `acknowledgeReview({ scanId, token, reviewDigest })` accepts only the exact
+  current unexpired review. It consumes that state; replay fails. The returned
+  receipt says `status: reviewed`, `reviewOnly: true`, `executionAuthorized:
+  false`. It grants no right to call a removal API and carries no operation paths.
+
+The limits are 8,192 candidates, 2,048 characters per display path, 2 Mi characters
+of aggregate display paths, and 128 explicit selected items per review. Selected
+logical byte totals must fit a safe integer. TTL is two minutes of monotonic time
+starting when prepare begins. An invalid or backwards clock fails closed. A new
+review replaces the previous one, and a late asynchronous digest cannot revive a
+stale/cancelled review. The default cryptographic nonce is generated locally by
+Web Crypto; testing may inject a deterministic nonce and monotonic clock. The
+module keeps only the current scan and active review; it is not durable saved-plan
+storage or a persistent replay journal. It is not a hostile-renderer security
+boundary.
+
+## Next integration boundaries
+
+1. Adapt the latest complete P0-B scan through trusted core/native code, not a
+   renderer-submitted inventory. Independently compute the actual rule/exclusion
+   policy revision and require fresh policy/scan state. Integrate an explicit
+   selected-file review UI with every selected row reachable, visible selected and
+   hidden selected counts, no remember-away prompt, and deliberate Back/Cancel.
+2. Coordinate with the narrow Recycle Bin lane. The native boundary must prove
+   fresh file and parent identities, reject aliases/reparse/remote paths and
+   multi-link uncertainty, bind the exact user-approved selection and consume
+   authority once under the existing recovery lock. No generic elevated/raw path
+   operation or permanent-delete fallback. These source tests are not evidence
+   of same-object native movement or usable Recycle Bin recovery.
+3. Review raw Cleaner apply, equivalent generic file/dir relabeling, public core
+   routes, and maintenance/CLI bypasses. Until such integration and native tests
+   exist, this change intentionally does not claim Cleaner execution is gated.
+   Acknowledging this domain review must never be used as execution admission.
+   Saved cleanup JSON remains display/recomparison only.
+
+## Verification
+
+Run `node --test test/cleaner-review-plan.test.js` from the checkout. Synthetic
+cases cover exact ordered selection, hidden rows and no default selection,
+immutability, independent SHA-256, duplicate/unknown IDs, stale scan and policy,
+malformed fields/accessors, oversized selection and byte totals, changed policy,
+cancel and asynchronous supersession, expiration, bad clocks, replay and false
+execution authority. No file scan, system access or deletion is exercised.
+
+The existing P0-B qualification and complete project release/coverage gates
+remain mandatory. Focused Node checks do not replace those gates, browser or
+native acceptance, or the independent full-project coverage baseline review.
