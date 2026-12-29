@@ -1,3 +1,4 @@
+import { junkScanFixture } from './junk-scan-fixture.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseCliArgs } from '../src/cli-args.js';
@@ -309,7 +310,7 @@ test('--maintenance preview prints the shared safety summary and JSON result wit
     },
     readOptionalText: async (target) => files.get(target) ?? null,
     stat: async (target) => files.has(target) ? { modified: 1, dir: false, size: files.get(target).length } : null,
-    listJunk: async () => [],
+    ...junkScanFixture(async () => []),
     print: async (text) => { output.push(text); },
     quit: async (code) => { exits.push(code); },
   });

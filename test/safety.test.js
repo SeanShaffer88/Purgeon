@@ -342,7 +342,7 @@ test('junk scan keeps recently used temporary files and all whole folders', asyn
   fs.utimesSync(path.join(old, 'a.bin'), past, past);
   fs.utimesSync(old, past, past);
   fs.utimesSync(leaf, past, past);
-  const cats = await withEnv({ TEMP: temp, SystemRoot: path.join(temp, 'nowin'), LOCALAPPDATA: local, ProgramData: path.join(temp, 'nodata') }, () => junk.scan());
+  const cats = await withEnv({ TEMP: temp, SystemRoot: path.join(temp, 'nowin'), LOCALAPPDATA: local, ProgramData: path.join(temp, 'nodata') }, () => junk.scan(Date.now(), { categoryIds: ['usertemp'] }));
   const t = cats.find((c) => c.id === 'usertemp');
   assert.deepEqual(t.items.map((i) => path.basename(i.path)), ['old.tmp']);
   assert.equal(t.bytes, 1000);

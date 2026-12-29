@@ -399,7 +399,7 @@ async function run(args) {
     const settings = await settingsApi.readSettings();
     if (flag(args, '--preview')) {
       const out = await maintenance.preview(settings.maintenance || {}, settings);
-      if (j) return wrap(true, out);
+      if (j) return wrap(out.scanComplete !== false, out);
       const summary = out.summary;
       const lines = [
         'Maintenance preview — nothing changed.',
@@ -407,10 +407,10 @@ async function run(args) {
         `Would recycle ${summary.wouldRecycle}; permanently prune ${summary.wouldPrune}; already gone ${summary.alreadyGone}; skipped ${summary.skipped}; failed ${summary.failed}; uncertain ${summary.uncertain}.`,
         ...out.results.map((row) => `  ${row.kind} ${row.name || row.path} — ${row.reason || 'reason not recorded'} — ${row.recovery?.detail || 'recovery unknown'} — ${row.detail}`),
       ];
-      return wrap(true, `${lines.join('\r\n')}\r\n`);
+      return wrap(out.scanComplete !== false, `${lines.join('\r\n')}\r\n`);
     }
     const out = await maintenance.run(settings.maintenance || {}, settings);
-    return wrap(true, `${out.lines.join('\r\n')}\r\nReport: ${out.report}\r\n`);
+    return wrap(out.scanComplete !== false, `${out.lines.join('\r\n')}\r\nReport: ${out.report}\r\n`);
   }
   if (cmd === '--autostart') {
     const v = String(option(args, '--autostart') || '').toLowerCase();
@@ -673,7 +673,8 @@ async function run(args) {
       }
     }
     await sys.writeText(output, body);
-    return wrap(true, `Exported ${type} to ${output} (${format}).\r\n`);
+    const complete = type !== 'junk' || !data.some(junk.scanIncomplete);
+    return wrap(complete, `${complete ? 'Exported' : 'Incomplete scan exported'} ${type} to ${output} (${format}).\r\n`);
   }
   if (cmd === '--uninstall') {
     const name = option(args, '--uninstall');

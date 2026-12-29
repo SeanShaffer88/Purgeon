@@ -184,16 +184,19 @@ test('a cancelled verify is not recorded as a verdict on the package', async () 
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('the scan-cancel flag empties folder scans (Cleaner Cancel)', async () => {
+test('Cleaner cancellation is scoped and never returns eligible partial rows', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'purgeon-junkscan-'));
   fs.writeFileSync(path.join(root, 'a.tmp'), 'x');
   fs.writeFileSync(path.join(root, 'b.tmp'), 'y');
   const sysHere = createNodeSys();
-  await sysHere.beginScans();
-  assert.equal((await sysHere.listJunk(root)).length, 2, 'a fresh scan lists the folder');
-  await sysHere.cancelScans();
-  assert.equal((await sysHere.listJunk(root)).length, 0, 'after cancel, scans return nothing further');
-  await sysHere.beginScans();
-  assert.equal((await sysHere.listJunk(root)).length, 2, 'beginning a new scan clears the flag');
+  const first = await sysHere.beginScans();
+  assert.equal((await sysHere.listJunk(root, 8000, first)).entries.length, 2);
+  assert.equal(await sysHere.cancelScans(first), true);
+  assert.equal((await sysHere.listJunk(root, 8000, first)).status, 'canceled');
+  assert.equal(await sysHere.finishScans(first), true);
+  const second = await sysHere.beginScans();
+  assert.equal(await sysHere.cancelScans(first), false);
+  assert.equal((await sysHere.listJunk(root, 8000, second)).entries.length, 2);
+  assert.equal(await sysHere.finishScans(second), true);
   fs.rmSync(root, { recursive: true, force: true });
 });

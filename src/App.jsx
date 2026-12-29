@@ -1451,7 +1451,7 @@ const [reducedMotion, setReducedMotion] = useState(false);
       const ok = await api.invoke('dialog:confirm', {
         confirmId: 'cleanJunk',
         message: `Clean ${formatBytes(bytes)} of junk files?`,
-        detail: `${categories.map((c) => `• ${tx(c.label)}: ${formatBytes(c.bytes)}`).join('\n')}\n\n${items.length.toLocaleString()} items go to the Recycle Bin. You can undo this from Tools › Change History until the Recycle Bin is emptied.`,
+        detail: `${categories.map((c) => `• ${tx(c.label)}: ${formatBytes(c.bytes)}`).join('\n')}\n\n${items.length.toLocaleString()} items go to the Recycle Bin. Recovery is available only if Purgeon records the exact Recycle Bin copy and it remains available. Check Tools > Change History for the result.`,
       });
       if (!ok) return;
       await removeWithBackup(`Junk files (${categories.map((c) => c.label).join(', ')})`, items);

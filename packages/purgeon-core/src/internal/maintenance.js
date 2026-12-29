@@ -39,32 +39,42 @@ export async function run(settings, limits = {}) {
   const m = { ...DEFAULTS, ...settings };
   const lines = [`Purgeon maintenance, ${new Date().toLocaleString()}`, ''];
   const operationResults = [];
-  let snapshotFailed = false;
-  if (m.snapshot) {
-    const meta = await snapshots.take(`Weekly maintenance ${new Date().toISOString().slice(0, 10)}`, 'quick').catch((e) => ({ error: e.message }));
-    lines.push(meta.error ? `Snapshot failed: ${meta.error}` : meta.cancelled ? 'Snapshot cancelled.' : `Snapshot taken: ${meta.name}`);
-    snapshotFailed = !!meta.error || meta.cancelled === true;
+  const wanted = (m.junk || []).filter(id => junk.CATEGORIES.some(c => c.id === id));
+  const scanned = wanted.length ? await junk.scan(Date.now(), { categoryIds: wanted }) : [];
+  const unavailable = scanned.filter(c => c.unavailable);
+  if (unavailable.length) lines.push("Junk categories unavailable: " + unavailable.map(c => c.label).join(", ") + ".");
+  const incomplete = scanned.filter(junk.scanIncomplete);
+  const cats = incomplete.length ? [] : scanned.filter(c => !c.unavailable && c.status === 'complete' && c.items.length);
+  const count = cats.reduce((n, c) => n + c.items.length, 0);
+  let scanComplete = incomplete.length === 0;
+  let blocked = !scanComplete;
+  const blockScan = detail => {
+    lines.push(detail + ". Junk removal and backup pruning skipped.");
+    operationResults.push({ kind: 'junk', path: 'Cleaner scan', ok: false, uncertain: true, detail });
+    blocked = true;
+    scanComplete = false;
+  };
+  if (blocked) blockScan("Cleaner scan incomplete: " + incomplete.map(c => c.label + " (" + c.status + ")").join(", "));
+  else if (junk.cleanupItems(cats).length !== count) blockScan("Cleaner scan changed before maintenance");
+  if (m.snapshot && !blocked) {
+    const meta = await snapshots.take("Weekly maintenance " + new Date().toISOString().slice(0, 10), 'quick').catch(e => ({ error: e.message }));
+    lines.push(meta.error ? "Snapshot failed: " + meta.error : meta.cancelled ? 'Snapshot cancelled.' : "Snapshot taken: " + meta.name);
+    blocked = !!meta.error || meta.cancelled === true;
+    if (blocked) lines.push('Cleanup and backup pruning skipped because the requested snapshot failed.');
   }
-  if (snapshotFailed) {
-    lines.push('Cleanup and backup pruning skipped because the requested snapshot failed.');
-  } else {
-    const wanted = (m.junk || []).filter((id) => junk.CATEGORIES.some((c) => c.id === id));
-    if (wanted.length) {
-      const scanned = (await junk.scan()).filter(c => wanted.includes(c.id));
-      const unavailable = scanned.filter(c => c.unavailable);
-      if (unavailable.length) lines.push(`Junk categories unavailable: ${unavailable.map(c => c.label).join(', ')}.`);
-      const cats = scanned.filter(c => !c.unavailable && c.items.length);
-      if (cats.length) {
-        const bytes = cats.reduce((n, c) => n + c.bytes, 0);
-        const title = `Weekly maintenance junk (${cats.map((c) => c.label).join(', ')})`;
-        const { backupId, results: cleanupResults, summary: cleanupSummary } = await backups.removeItems({ title, items: junk.cleanupItems(cats) });
-        operationResults.push(...cleanupResults);
-        lines.push(`Junk files: removed ${cleanupSummary?.removed ?? cleanupResults.filter((r) => r.ok && !/already gone/i.test(r.detail)).length}, already gone ${cleanupSummary?.alreadyGone ?? 0}, skipped ${cleanupSummary?.skipped ?? 0}, failed ${cleanupSummary?.failed ?? 0}, uncertain ${cleanupSummary?.uncertain ?? 0} (about ${fmt(bytes)} selected).`);
-        if (backupId) await history.record({ type: 'Removal', title: `Removed items: ${title}`, detail: `Recovery Package ${backupId}`, undo: { channel: 'backups:restore', arg: backupId } });
-      } else lines.push('Junk files: no eligible files found.');
-    }
-  }
-  if (m.health) {
+  if (!blocked && wanted.length) {
+    const items = junk.cleanupItems(cats);
+    if (items.length !== count) blockScan("Cleaner scan changed before cleanup");
+    else if (items.length) {
+      const bytes = cats.reduce((n, c) => n + c.bytes, 0);
+      const title = "Weekly maintenance junk (" + cats.map(c => c.label).join(", ") + ")";
+      const { backupId, results: cleanupResults, summary: cleanupSummary } = await backups.removeItems({ title, items });
+      operationResults.push(...cleanupResults);
+      if (cleanupResults.some(row => !row.ok)) { blocked = true; scanComplete = false; lines.push('Backup pruning skipped because some junk files could not be rechecked or removed.'); }
+      lines.push("Junk files: removed " + (cleanupSummary?.removed ?? cleanupResults.filter(r => r.ok && !/already gone/i.test(r.detail)).length) + ", already gone " + (cleanupSummary?.alreadyGone ?? 0) + ", skipped " + (cleanupSummary?.skipped ?? 0) + ", failed " + (cleanupSummary?.failed ?? 0) + ", uncertain " + (cleanupSummary?.uncertain ?? 0) + " (about " + fmt(bytes) + " selected).");
+      if (backupId) await history.record({ type: 'Removal', title: "Removed items: " + title, detail: "Recovery Package " + backupId, undo: { channel: 'backups:restore', arg: backupId } });
+    } else lines.push(scanned.some(c => c.status === 'complete') ? 'Junk files: no eligible files found in completed categories.' : 'Junk files: no selected folders were available.');
+  }  if (m.health) {
     const { runChecks } = await import('./health.js');
     const { list: startupList } = await import('./startup.js');
     const startupCount = await startupList().then((l) => l.length).catch(() => null);
@@ -74,7 +84,7 @@ export async function run(settings, limits = {}) {
       for (const c of health.checks.filter((x) => x.status === 'warn' || x.status === 'fail')) lines.push(`  - ${c.label}: ${c.detail}`);
     } else lines.push('Health check: could not run.');
   }
-  if (!snapshotFailed) {
+  if (!blocked) {
     const pruneLimits = { maxDays: Number(limits.backupMaxDays) || 0, maxMB: Number(limits.backupMaxMB) || 0 };
     try {
       const plan = await backups.planPrune(pruneLimits);
@@ -95,7 +105,7 @@ export async function run(settings, limits = {}) {
   const report = path.join(dir, `${new Date().toISOString().slice(0, 10)}.txt`);
   await sys.writeText(report, lines.join('\r\n') + '\r\n');
   await history.record({ type: 'Maintenance', title: 'Weekly maintenance ran', detail: lines.slice(2).join(' ') || 'Nothing to do' });
-  return { report, lines, results: operationResults, summary };
+  return { report, lines, results: operationResults, summary, scanComplete };
 }
 
 // Read-only preview for the selected weekly maintenance settings. It never snapshots,
@@ -103,17 +113,23 @@ export async function run(settings, limits = {}) {
 export async function preview(settings, limits = {}) {
   const m = { ...DEFAULTS, ...settings };
   const wanted = new Set((m.junk || []).filter((id) => junk.CATEGORIES.some((category) => category.id === id)));
-  const scanned = (await junk.scan()).filter(category => wanted.has(category.id));
+  const scanned = await junk.scan(Date.now(), { categoryIds: [...wanted] });
   const unavailableCategories = scanned.filter(c => c.unavailable).map(c => ({ id: c.id, label: c.label, detail: c.detail }));
-  const categories = scanned.filter(category => !category.unavailable && category.items.length);
-  const junkPlan = categories.length
-    ? await backups.planRemoval({ items: junk.cleanupItems(categories) })
+  const incomplete = scanned.filter(junk.scanIncomplete);
+  const categories = incomplete.length ? [] : scanned.filter(category => !category.unavailable && category.status === 'complete' && category.items.length);
+  const items = junk.cleanupItems(categories);
+  const stale = items.length !== categories.reduce((n, c) => n + c.items.length, 0);
+  const junkPlan = !stale && categories.length
+    ? await backups.planRemoval({ items })
     : { results: [], summary: summarizeResults([], true) };
-  const prunePlan = await backups.planPrune({
+  const recheckFailed = junkPlan.results.some(row => !row.ok);
+  const prunePlan = incomplete.length || stale || recheckFailed ? { results: [], summary: summarizeResults([], true) } : await backups.planPrune({
     maxDays: Number(limits.backupMaxDays) || 0,
     maxMB: Number(limits.backupMaxMB) || 0,
   });
   const results = [
+    ...incomplete.map(c => ({ kind: 'junk', path: c.label, ok: false, uncertain: true, detail: 'Cleaner scan incomplete (' + c.status + '); no cleanup or backup pruning planned.' })),
+    ...(stale ? [{ kind: 'junk', path: 'Cleaner scan', ok: false, uncertain: true, detail: 'Cleaner scan changed; no cleanup or backup pruning planned.' }] : []),
     ...junkPlan.results,
     ...prunePlan.results,
   ];
@@ -121,7 +137,9 @@ export async function preview(settings, limits = {}) {
   return {
     readOnly: true,
     unavailableCategories,
-    snapshot: m.snapshot ? { selected: true, detail: 'Would take a Quick snapshot before cleanup.' } : { selected: false, detail: 'No snapshot selected.' },
+    scanComplete: incomplete.length === 0 && !stale && !recheckFailed,
+    scanCategories: scanned.map(({ id, status, roots }) => ({ id, status, roots })),
+    snapshot: m.snapshot ? { selected: true, detail: incomplete.length || stale || recheckFailed ? 'Snapshot held because Cleaner scan is incomplete.' : 'Would take a Quick snapshot before cleanup.' } : { selected: false, detail: 'No snapshot selected.' },
     summary: {
       ...summary,
       wouldRecycle: junkPlan.summary?.wouldRemove || 0,

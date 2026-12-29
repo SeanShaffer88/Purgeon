@@ -1,3 +1,4 @@
+import { junkScanFixture } from './junk-scan-fixture.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setSys } from '../src/backend/sys.js';
@@ -12,7 +13,7 @@ const old = Date.now() - 3 * 86400000;
 let systemCalls = 0;
 const item = (p, dir = false) => ({ path: p, dir, bytes: 10, newest: old });
 const entries = new Map([[temp, [item(`${temp}\\old.tmp`), item(`${temp}\\folder`, true)]], [cache, [item(`${cache}\\data_0`), item(`${cache}\\Login Data`)]], [profile, [item(`${profile}\\Login Data`), item(`${profile}\\Web Data`)]]]);
-setSys({ info: { dataDir: `${root}\\PurgeonData`, env: { TEMP: `${root}\\Documents`, LOCALAPPDATA: local, SystemRoot: 'C:\\Windows', USERPROFILE: root } }, listJunk: async (p) => entries.get(p) || [], readDir: async p => (entries.get(p) || []).map(e => ({ name: e.path.split('\\').pop(), file: !e.dir, dir: e.dir, link: false })), stat: async () => ({ dir: false, size: 10, modified: old }), runPS: async () => { systemCalls++; throw new Error('unexpected command'); }, exec: async () => { systemCalls++; throw new Error('unexpected command'); } });
+setSys({ info: { dataDir: `${root}\\PurgeonData`, env: { TEMP: `${root}\\Documents`, LOCALAPPDATA: local, SystemRoot: 'C:\\Windows', USERPROFILE: root } }, ...junkScanFixture(async p => entries.get(p) || []), readDir: async p => (entries.get(p) || []).map(e => ({ name: e.path.split('\\').pop(), file: !e.dir, dir: e.dir, link: false })), stat: async () => ({ dir: false, size: 10, modified: old }), runPS: async () => { systemCalls++; throw new Error('unexpected command'); }, exec: async () => { systemCalls++; throw new Error('unexpected command'); } });
 
 test('cleaner path admission is exact, rejects sensitive data and aliases', () => {
   assert.equal(isJunkPath(`${temp}\\old.tmp`), true);
@@ -33,7 +34,14 @@ test('scan and cleanup selection keep browser privacy, whole folders and retaine
 });
 
 test('fresh admission rejects forged directories and sensitive names even with an eligible looking stat', async () => {
-  assert.equal((await checkJunkItem({ path: `${temp}\\old.tmp`, dir: false })).ok, true);
+  const categories = await scan();
+  const valid = cleanupItems(categories).find(i => i.path === `${temp}\\old.tmp`);
+  assert.ok(valid);
+  assert.equal((await checkJunkItem(valid)).ok, true);
+  assert.equal((await checkJunkItem({ path: valid.path, dir: false })).ok, false);
+  const previous = valid;
+  await scan();
+  assert.equal((await checkJunkItem(previous)).ok, false);
   assert.equal((await checkJunkItem({ path: `${temp}\\old.tmp`, dir: true })).ok, false);
   assert.equal((await checkJunkItem({ path: `${profile}\\Login Data`, dir: false })).ok, false);
   assert.equal((await checkJunkItem({ path: `${local}\\Packages\\SomeFamily_0123456789abc`, dir: false })).ok, false);

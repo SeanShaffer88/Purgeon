@@ -1,3 +1,4 @@
+import { junkScanFixture } from './junk-scan-fixture.js';
 import assert from 'node:assert/strict';
 import { registerRuntime, initializeRuntime } from '../packages/purgeon-core/src/public-runtime.js';
 import * as log from '../src/backend/log.js';
@@ -14,7 +15,7 @@ export async function createCoverageApiFixture() {
   const host = {
     info: { dataDir: root, home: root, env: { TEMP: 'C:\\CoverageApiTemp', LOCALAPPDATA: root + '\\Local', APPDATA: root + '\\Roaming' } },
     makeDir: async () => {}, readDir: async () => [], stat: async path => control.stat?.(path) ?? null,
-    listJunk: async () => [],
+    ...junkScanFixture(async () => []),
     readOptionalText: async path => files.get(path) ?? null,
     readText: async path => { assert.ok(files.has(path), `Missing virtual file ${path}`); return files.get(path); },
     writeTextAtomic: async (path, text) => {

@@ -20,6 +20,7 @@ mod driver_advisor;
 mod driver_inventory;
 mod driver_native;
 mod eventlogs_native;
+mod junk_scan;
 mod launch_args;
 mod native_operations;
 mod pe_worker;
@@ -1478,91 +1479,51 @@ async fn move_many_to_trash(paths: Vec<String>) -> Vec<String> {
     .unwrap_or_default()
 }
 
-#[derive(Serialize)]
-struct JunkEntry {
-    path: String,
-    dir: bool,
-    bytes: u64,
-    /// Newest modification time inside the entry (ms since 1970), so recently used folders are left alone.
-    newest: f64,
+/// Exclusive process-local Cleaner batch; stale cancellation cannot affect a new batch.
+#[tauri::command]
+fn begin_scans() -> Result<u64, String> {
+    junk_scan::begin().map_err(str::to_string)
 }
 
-static SCANS_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Starts a batch of folder scans: clears the scan-cancel flag. The junk
-/// scan fires many list_junk calls in parallel, so the flag is batch-scoped
-/// (cleared when a scan begins, set by cancel_scans) rather than per call.
 #[tauri::command]
-fn begin_scans() {
-    SCANS_CANCELLED.store(false, std::sync::atomic::Ordering::SeqCst);
+fn cancel_scans(scan_id: u64) -> bool {
+    junk_scan::cancel(scan_id)
 }
 
-/// Asks in-progress folder scans (list_junk walks) to stop and return what
-/// they have measured so far.
 #[tauri::command]
-fn cancel_scans() {
-    SCANS_CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
+fn finish_scans(scan_id: u64) -> bool {
+    junk_scan::finish(scan_id)
 }
 
-/// The items directly inside a junk folder, each with its total size and newest modification time.
+/// Bounded ordinary immediate file leaves, with explicit scan completeness.
 #[tauri::command]
-async fn list_junk(root: String, max_ms: u64) -> Vec<JunkEntry> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let start = Instant::now();
-        let Ok(rd) = fs::read_dir(&root) else {
-            return vec![];
-        };
-        let mut out = Vec::new();
-        for e in rd.flatten() {
-            if SCANS_CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            let Ok(t) = e.file_type() else { continue };
-            if t.is_symlink() {
-                continue;
-            }
-            let modified = |m: &fs::Metadata| millis(m.modified());
-            let Ok(meta) = e.metadata() else { continue };
-            let (mut bytes, mut newest) =
-                (if t.is_file() { meta.len() } else { 0 }, modified(&meta));
-            if t.is_dir() {
-                let mut stack = vec![e.path()];
-                while let Some(dir) = stack.pop() {
-                    if start.elapsed() > Duration::from_millis(max_ms)
-                        || SCANS_CANCELLED.load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        break;
-                    }
-                    let Ok(rd) = fs::read_dir(&dir) else { continue };
-                    for c in rd.flatten() {
-                        let (Ok(ct), Ok(cm)) = (c.file_type(), c.metadata()) else {
-                            continue;
-                        };
-                        if ct.is_symlink() {
-                            continue;
-                        }
-                        newest = newest.max(modified(&cm));
-                        if ct.is_dir() {
-                            stack.push(c.path());
-                        } else {
-                            bytes += cm.len();
-                        }
-                    }
-                }
-            }
-            out.push(JunkEntry {
-                path: e.path().display().to_string(),
-                dir: t.is_dir(),
-                bytes,
-                newest,
-            });
+async fn list_junk(root: String, max_ms: u64, scan_id: u64, max_entries: usize) -> junk_scan::Scan {
+    let mut result = match junk_scan::claim(scan_id, max_entries) {
+        Ok(claim) => {
+            let failed_root = root.clone();
+            tauri::async_runtime::spawn_blocking(move || claim.scan(root, max_ms))
+                .await
+                .unwrap_or_else(|_| {
+                    junk_scan::Scan::new(
+                        failed_root,
+                        junk_scan::Status::Failed,
+                        Some("workerFailed"),
+                    )
+                })
         }
-        out
-    })
-    .await
-    .unwrap_or_default()
+        Err(reason) => junk_scan::Scan::new(
+            root,
+            if reason == "batchEntryBudget" {
+                junk_scan::Status::Partial
+            } else {
+                junk_scan::Status::Failed
+            },
+            Some(reason),
+        ),
+    };
+    result.scan_id = scan_id;
+    result
 }
-
 /// Starts live installation tracking (administrator only).
 #[tauri::command]
 async fn track_start() -> Result<(), String> {
@@ -2870,6 +2831,7 @@ pub fn run() {
             cancel_erase,
             begin_scans,
             cancel_scans,
+            finish_scans,
             snapshot_subtree,
             sys_info,
             current_user_sid,
