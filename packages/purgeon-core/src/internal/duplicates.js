@@ -72,7 +72,6 @@ export const scan = (roots, shouldStop) => serialize(() => scanFiles(roots, shou
 async function scanFiles(roots, shouldStop) {
   const cleanRoots = [...new Set((roots || []).filter((r) => r && !isProtected(r)))];
   if (!cleanRoots.length) return { groups: [], scanned: 0, truncated: false, error: 'Choose a folder to scan. Protected locations (Windows, Program Files, your profile folders) are not scanned.' };
-  await sys.beginScans?.().catch(() => {});
   const entries = await sys.walk(cleanRoots, 40, 40);
   const files = [];
   const seen = new Set();

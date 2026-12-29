@@ -162,41 +162,150 @@ function safeRule(p) {
 
 export function isJunkPath(p) { return !!safeRule(p); }
 
-// Shared by dry run and apply. A fresh stat cannot prove file identity across
-// the later native move; held identity and full scan receipts are subsequent gates.
+const rootKeys = ['schema', 'root', 'scanId', 'status', 'reason', 'visited', 'entries'];
+const rowKeys = ['path', 'dir', 'bytes', 'newest'];
+const exactKeys = (value, keys) => value != null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const scanStates = new Set(['complete', 'missing', 'partial', 'canceled', 'failed']);
+const scanReasons = {
+  missing: new Set(['missingRoot']),
+  canceled: new Set(['canceled']),
+  partial: new Set(['timeBudget', 'entryBudget', 'entryReadFailed', 'invalidName', 'ambiguousName', 'metadataFailed', 'reparseEntry', 'unsupportedEntry', 'modifiedUnavailable', 'sizeBudget', 'rootChanged']),
+  failed: new Set(['invalidRoot', 'reparseRoot', 'notDirectory', 'accessDenied', 'rootReadFailed', 'workerFailed', 'scanBusy', 'staleScan', 'scanStateFailed']),
+};const failRoot = (root, scanId, reason = 'unexpectedResponse', status = 'failed') => ({ schema: 1, root, scanId, status, reason, visited: 0, entries: [] });
+const safeId = value => Number.isSafeInteger(value) && value > 0;
+const sameLeaf = (a, b) => a.path === b.path && a.dir === false && b.dir === false && a.bytes === b.bytes && a.newest === b.newest;
+
+export function validateRootScan(value, root, scanId) {
+  if (!exactKeys(value, rootKeys) || value.schema !== 1 || value.root !== root || value.scanId !== scanId || !safeId(scanId)
+      || !scanStates.has(value.status) || !Number.isSafeInteger(value.visited) || value.visited < 0 || value.visited > 4096 || !Array.isArray(value.entries)
+      || value.entries.length > value.visited || (value.status === 'complete' ? value.reason !== null : !scanReasons[value.status]?.has(value.reason) || value.entries.length !== 0)) return failRoot(root, scanId);
+  const seen = new Set();
+  let bytes = 0;
+  for (const e of value.entries) {
+    const normal = ordinaryPath(e?.path);
+    if (!exactKeys(e, rowKeys) || !normal || path.dirname(normal) !== ordinaryPath(root) || seen.has(normal) || e.dir !== false || !Number.isSafeInteger(e.bytes) || e.bytes < 0 || !Number.isSafeInteger(e.newest) || e.newest <= 0 || !Number.isSafeInteger(bytes + e.bytes)) return failRoot(root, scanId);
+    seen.add(normal);
+    bytes += e.bytes;
+  }
+  return { schema: 1, root, scanId, status: value.status, reason: value.reason, visited: value.visited,
+    entries: value.entries.map(e => ({ path: e.path, dir: false, bytes: e.bytes, newest: e.newest })) };
+}
+
+async function readRoot(root, scanId, maxMs) {
+  try { return validateRootScan(await sys.listJunk(root, maxMs, scanId), root, scanId); }
+  catch { return failRoot(root, scanId, 'workerFailed'); }
+}
+
+let current = null;
+let generation = 0;
+let pending = Promise.resolve();
+export function invalidateScan(scanId) {
+  if (current?.scanId === scanId) current = null;
+}
+
+// Shared by dry run and apply. The scan membership is process-local, and the
+// second full root observation compares exact size/time. Neither is a held file
+// identity across the later native move; that remains a separate gate.
 export async function checkJunkItem(item, now = Date.now()) {
   const c = safeRule(item?.path);
-  if (!c || item.dir !== false) return { ok: false, detail: 'Unavailable or outside the permitted direct-file cleanup rule; skipped' };
-  const entries = await sys.readDir(path.dirname(item.path)).catch(() => null);
-  const matches = Array.isArray(entries) ? entries.filter(entry => typeof entry.name === 'string' && entry.name.toLowerCase() === path.basename(item.path).toLowerCase()) : [];
-  if (matches.length !== 1 || matches[0].file !== true || matches[0].dir !== false || matches[0].link !== false) return { ok: false, detail: 'Could not check a unique ordinary file leaf; skipped' };
-  const s = await sys.stat(item.path).catch(() => null);
-  if (!s || s.dir !== false || !Number.isFinite(s.modified) || s.modified <= 0 || !Number.isSafeInteger(s.size) || s.size < 0) return { ok: false, detail: 'Could not check the current regular file; skipped' };
-  if (c.minAge && now - s.modified < c.minAge) return { ok: false, detail: 'File is too recent; skipped' };
-  return { ok: true };
+  const approved = current;
+  const expected = approved?.items.get(ordinaryPath(item?.path));
+  if (!c || item.dir !== false || !approved || item.scanId !== approved.scanId || !expected || !sameLeaf(expected, item)) return { ok: false, detail: 'Run a complete current Cleaner scan and review the exact file; skipped' };
+  let scanId;
+  try {
+    scanId = await sys.beginScans();
+    if (!safeId(scanId)) throw new Error('scan unavailable');
+    const observed = await readRoot(path.dirname(item.path), scanId, 8000);
+    if (observed.status !== 'complete' || current !== approved || !observed.entries.some(e => sameLeaf(e, expected))) return { ok: false, detail: 'Cleaner scan is incomplete or file changed; skipped' };
+    if (c.minAge && now - expected.newest < c.minAge) return { ok: false, detail: 'File is too recent; skipped' };
+    if (await sys.finishScans(scanId) !== true) return { ok: false, detail: 'Could not close the scan; skipped' };
+    scanId = undefined;
+    return current === approved ? { ok: true } : { ok: false, detail: 'Cleaner scan changed; skipped' };
+  } catch { return { ok: false, detail: 'Fresh Cleaner scan failed; skipped' }; }
+  finally { if (safeId(scanId)) await sys.finishScans(scanId).catch(() => {}); }
 }
 
-// Scan only the reviewed categories. Blocked categories are not enumerated.
-// Completeness/cancellation are handled in a separate native scan contract.
-export async function scan(now = Date.now()) {
-  return Promise.all(CATEGORIES.map(async c => {
-    const items = [];
-    const unavailable = categoryUnavailable(c.id) || !c.roots().some(root => !!ordinaryPath(root));
-    const summary = { id: c.id, label: c.label, detail: unavailable ? (['appdata','chrome-cookies','edge-cookies','firefox-cookies'].includes(c.id) ? c.detail : unavailableReason) : c.detail, admin: !!c.admin, privacy: !!c.privacy, unavailable, bytes: 0, items };
-    if (unavailable) return summary;
-    for (const root of [...new Set(c.roots().filter(Boolean))]) {
-      if (!ordinaryPath(root)) continue;
-      for (const e of await sys.listJunk(root, 8000).catch(() => [])) {
-        if (e.dir !== false || safeRule(e.path)?.id !== c.id || !Number.isFinite(e.newest) || e.newest <= 0 || (c.minAge && now - e.newest < c.minAge)) continue;
-        if (!Number.isSafeInteger(e.bytes) || e.bytes < 0) continue;
-        items.push({ path: e.path, dir: false, bytes: e.bytes });
+function categoryState(roots) {
+  if (roots.some(r => r.status === 'canceled')) return 'canceled';
+  if (roots.some(r => r.status === 'partial')) return 'partial';
+  if (roots.some(r => r.status === 'failed')) return roots.some(r => r.status === 'complete' || r.status === 'missing') ? 'partial' : 'failed';
+  return roots.every(r => r.status === 'missing') ? 'missing' : 'complete';
+}
+
+export const scanIncomplete = category => !category.unavailable && !['complete', 'missing'].includes(category.status);
+
+// One process-local latest scan, with serialized native batches. Starting a new
+// request immediately invalidates prior candidates; a deferred old result can
+// never publish current eligibility.
+export function scan(now = Date.now(), options = {}) {
+  const run = ++generation;
+  current = null;
+  const stopped = () => generation !== run || options.shouldStop?.() === true;
+  const execute = async () => {
+    const wanted = options.categoryIds ? new Set(options.categoryIds) : null;
+    const categories = CATEGORIES.filter(c => !wanted || wanted.has(c.id));
+    const result = [];
+    const rootCache = new Map();
+    const start = performance.now();
+    let remainingEntries = 8192;
+    let scanId, finished = false;
+    try {
+      if (!stopped() && categories.some(c => !categoryUnavailable(c.id) && c.roots().some(root => ordinaryPath(root)))) {
+        try { scanId = await sys.beginScans(); } catch { /* unavailable below */ }
+        if (safeId(scanId)) options.onToken?.(scanId);
       }
-    }
-    return { ...summary, bytes: items.reduce((n, i) => n + i.bytes, 0) };
-  }));
+      for (const c of categories) {
+        const declaredRoots = c.roots();
+        const roots = [...new Set(declaredRoots.filter(Boolean))];
+        const unavailable = categoryUnavailable(c.id) || !roots.some(root => ordinaryPath(root));
+        const summary = { id: c.id, label: c.label, detail: unavailable ? unavailableReason : c.detail,
+          admin: !!c.admin, privacy: !!c.privacy, unavailable, status: 'unavailable', scanId: safeId(scanId) ? scanId : null, roots: [], bytes: null, items: [] };
+        if (unavailable) { result.push(summary); continue; }
+        const observations = declaredRoots.some(root => !root) ? [failRoot(null, scanId, 'missingEnvironment')] : [];
+        for (const root of roots) {
+          if (!ordinaryPath(root)) observations.push(failRoot(root, scanId, 'invalidRoot'));
+          else if (stopped()) observations.push(failRoot(root, scanId, 'canceled', 'canceled'));
+          else if (!safeId(scanId)) observations.push(failRoot(root, scanId, 'scanBusy'));
+          else if (remainingEntries <= 0 && !rootCache.has(root)) observations.push(failRoot(root, scanId, 'batchEntryBudget', 'partial'));
+          else if (performance.now() - start >= 8000) observations.push(failRoot(root, scanId, 'timeBudget', 'partial'));
+          else {
+            if (!rootCache.has(root)) {
+              const observed = await readRoot(root, scanId, Math.max(1, Math.floor(8000 - (performance.now() - start))));
+              if (observed.visited > remainingEntries) {
+                remainingEntries = 0;
+                rootCache.set(root, failRoot(root, scanId, 'batchEntryBudget', 'partial'));
+              } else {
+                remainingEntries -= observed.visited;
+                rootCache.set(root, observed);
+              }
+            }
+            observations.push(rootCache.get(root));
+          }
+        }
+        const status = stopped() ? 'canceled' : categoryState(observations);
+        const items = status === 'complete' ? observations.flatMap(r => r.entries).filter(e =>
+          safeRule(e.path)?.id === c.id && (!c.minAge || now - e.newest >= c.minAge)) : [];
+        const bytes = items.reduce((n, i) => n + i.bytes, 0);
+        result.push({ ...summary, status: Number.isSafeInteger(bytes) ? status : 'partial',
+          roots: observations.map(({ root, status, reason, visited }) => ({ root, status, reason, visited })),
+          items: Number.isSafeInteger(bytes) ? items : [], bytes: status === 'complete' && Number.isSafeInteger(bytes) ? bytes : null });
+      }
+      if (safeId(scanId)) {
+        if (stopped()) await sys.cancelScans(scanId).catch(() => {});
+        finished = await sys.finishScans(scanId).catch(() => false) === true;
+      }
+    } finally { if (safeId(scanId) && !finished) await sys.finishScans(scanId).catch(() => {}); }
+    if (stopped() || (!finished && safeId(scanId))) return result.map(c => c.unavailable ? c : { ...c, status: stopped() ? 'canceled' : 'failed', bytes: null, items: [] });
+    if (safeId(scanId) && finished) current = { scanId, items: new Map(result.filter(c => c.status === 'complete').flatMap(c => c.items.map(i => [ordinaryPath(i.path), { ...i }]))) };
+    return result;
+  };
+  const work = pending.then(execute);
+  pending = work.catch(() => {});
+  return work;
 }
 
-// Never turn a blocked category or directory into a deletion candidate.
-export const cleanupItems = (categories) => categories.flatMap(c => c.unavailable ? [] : c.items
-  .filter(i => i.dir === false && safeRule(i.path)?.id === c.id)
-  .map(i => ({ kind: 'junk', path: i.path, dir: false, bytes: i.bytes, confidence: 'high', reason: c.label })));
+// Renderer claims alone do not grant admission; fresh backend preflight also
+// checks membership and source metadata.
+export const cleanupItems = categories => (categories || []).flatMap(c => c.unavailable || c.status !== 'complete' || current?.scanId !== c.scanId || !Array.isArray(c.items) ? [] : c.items
+  .filter(i => safeRule(i.path)?.id === c.id && current.items.has(ordinaryPath(i.path)) && sameLeaf(i, current.items.get(ordinaryPath(i.path))))
+  .map(i => ({ kind: 'junk', path: i.path, dir: false, bytes: i.bytes, newest: i.newest, scanId: c.scanId, confidence: 'high', reason: c.label })));

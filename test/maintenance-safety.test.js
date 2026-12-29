@@ -1,3 +1,4 @@
+import { junkScanFixture } from './junk-scan-fixture.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setSys } from '../src/backend/sys.js';
@@ -30,7 +31,7 @@ function host({ failSnapshot = false, cancelSnapshot = false, listJunk = async (
     writeText: async (path, text) => { calls.push(['write', path]); files.set(path, text); },
     exists: async () => true,
     stat: async () => ({ modified: 1, dir: false, size: 10 }),
-    listJunk: async (path) => { calls.push(['junk', path]); return listJunk(path); },
+    ...junkScanFixture(async path => { calls.push(['junk', path]); return listJunk(path); }),
     takeSnapshot: async () => { calls.push(['snapshot']); if (failSnapshot) throw new Error('snapshot unavailable'); return cancelSnapshot ? { cancelled: true } : {}; },
     trash: async () => { calls.push(['trash']); throw new Error('unexpected trash'); },
     removePath: async (path) => {
@@ -60,7 +61,7 @@ test('failed requested snapshot skips junk cleanup and backup pruning', async ()
   await prepare();
   const result = await maintenance.run({ snapshot: true, junk: ['usertemp'] }, { backupMaxDays: 1 });
   assert.ok(result.lines.some((line) => /Cleanup and backup pruning skipped because the requested snapshot failed/.test(line)));
-  assert.equal(f.calls.some(([kind]) => kind === 'junk'), false);
+  assert.equal(f.calls.some(([kind]) => kind === 'junk'), true, 'read-only Cleaner preflight runs before snapshot');
   assert.equal(f.calls.some(([kind, path]) => kind === 'readDir' && path === f.backupRoot), false);
   assert.equal(f.calls.some(([kind]) => kind === 'trash' || kind === 'remove'), false);
 });
@@ -70,14 +71,15 @@ test('cancelled requested snapshot also skips cleanup and pruning', async () => 
   await prepare();
   const result = await maintenance.run({ snapshot: true, junk: ['usertemp'] }, { backupMaxDays: 1 });
   assert.ok(result.lines.some((line) => /Cleanup and backup pruning skipped/.test(line)));
-  assert.equal(f.calls.some(([kind]) => kind === 'junk' || kind === 'trash' || kind === 'remove'), false);
+  assert.equal(f.calls.some(([kind]) => kind === 'trash' || kind === 'remove'), false);
 });
 
 test('maintenance preview shows selected junk and recovery without side effects', async () => {
   const temp = 'C:\\MaintenanceSafety\\Temp\\old.tmp';
+  const newest = Date.now() - 3 * 86400000;
   const f = host({
     listJunk: async (root) => root === 'C:\\MaintenanceSafety\\Temp'
-      ? [{ path: temp, dir: false, bytes: 12, newest: Date.now() - 3 * 86400000 }]
+      ? [{ path: temp, dir: false, bytes: 12, newest }]
       : [],
   });
   await prepare();
@@ -153,4 +155,19 @@ test('legacy browser, Store-data and protected Windows categories stay unavailab
   assert.ok(applied.lines.some(line => line.includes('Junk categories unavailable:')));
   assert.equal(f.calls.some(([kind]) => kind === 'trash'), false);
   assert.equal(applied.summary.removed, 0);
+});
+
+test('incomplete selected scan prevents snapshot, junk removal and backup pruning', async () => {
+  const f = host({ listJunk: async () => ({ status: 'partial', reason: 'entryBudget', visited: 4096, entries: [] }) });
+  await prepare();
+  const preview = await maintenance.preview({ snapshot: true, junk: ['usertemp'] }, { backupMaxDays: 1 });
+  assert.equal(preview.scanComplete, false);
+  assert.equal(preview.summary.wouldRecycle, 0);
+  assert.equal(preview.summary.wouldPrune, 0);
+  assert.match(preview.snapshot.detail, /held/);
+  const run = await maintenance.run({ snapshot: true, junk: ['usertemp'] }, { backupMaxDays: 1 });
+  assert.equal(run.scanComplete, false);
+  assert.ok(run.lines.some(line => /Junk removal and backup pruning skipped/.test(line)));
+  assert.equal(f.calls.some(([kind]) => ['snapshot', 'trash', 'remove'].includes(kind)), false);
+  assert.equal(f.calls.some(([kind, path]) => kind === 'readDir' && path === f.backupRoot), false);
 });

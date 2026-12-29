@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { recoveryLeaseFixture } from './recovery-lease-fixture.js';
+import { junkScanFixture } from './junk-scan-fixture.js';
 
 // Like the Rust core, without a PSModulePath inherited from PowerShell 7.
 const { PSModulePath, ...childEnv } = process.env;
@@ -49,6 +50,7 @@ function folderSize(dir, maxEntries, maxMs) {
 export function createNodeSys(dataDir = path.join(os.tmpdir(), 'purgeon-test-data')) {
   return {
     ...recoveryLeaseFixture(),
+    ...junkScanFixture(listJunk),
     info: { env: { ...process.env }, home: os.homedir(), dataDir, exe: process.execPath },
     // Scheduler APIs are always fake here; tests must never enumerate/mutate
     // the host scheduler. Dedicated task tests supply explicit fixture behavior.
@@ -143,8 +145,6 @@ export function createNodeSys(dataDir = path.join(os.tmpdir(), 'purgeon-test-dat
       fs.unlinkSync(p);
     },
     cancelErase: async () => {},
-    beginScans: async () => { scansCancelled = false; },
-    cancelScans: async () => { scansCancelled = true; },
     writeTextAtomic: async (p, s) => {
       fs.mkdirSync(path.dirname(p), { recursive: true });
       const tmp = `${p}.tmp-${process.pid}`;
@@ -194,42 +194,33 @@ export function createNodeSys(dataDir = path.join(os.tmpdir(), 'purgeon-test-dat
       return out;
     },
     folderSize: async (p, maxEntries, maxMs) => folderSize(p, maxEntries, maxMs),
-    listJunk: async (root) => listJunk(root),
     sha256Files: async (paths) => paths.map((p) => { try { return createHash('sha256').update(fs.readFileSync(p)).digest('hex'); } catch { return ''; } }),
     appendText: async (p, s) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.appendFileSync(p, s); },
     quit: async () => {},
   };
 }
 
-// Mirrors the native scan-cancel flag (begin_scans/cancel_scans in lib.rs).
-let scansCancelled = false;
-export const __scansCancelled = () => scansCancelled;
-
-// Items directly inside a folder with their total size and newest modification time (like list_junk in lib.rs).
+// Read only direct regular leaves in the synthetic test filesystem.
 function listJunk(root) {
-  let entries = [];
+  const failed = (status, reason, visited = 0) => ({ status, reason, visited, entries: [] });
+  let rows;
   try {
-    entries = fs.readdirSync(root, { withFileTypes: true });
-  } catch {
-    return [];
+    if (fs.lstatSync(root).isSymbolicLink()) return failed('failed', 'reparseRoot');
+    rows = fs.readdirSync(root, { withFileTypes: true });
+  } catch (e) {
+    return failed(e.code === 'ENOENT' ? 'missing' : 'failed', e.code === 'ENOENT' ? 'missingRoot' : 'rootReadFailed');
   }
-  return entries
-    .filter((e) => !e.isSymbolicLink() && !scansCancelled)
-    .map((e) => {
-      const full = path.join(root, e.name);
-      let bytes = 0;
-      let newest = fs.statSync(full).mtimeMs;
-      const visit = (p) => {
-        for (const c of fs.readdirSync(p, { withFileTypes: true })) {
-          const cp = path.join(p, c.name);
-          const s = fs.statSync(cp);
-          newest = Math.max(newest, s.mtimeMs);
-          if (c.isDirectory()) visit(cp);
-          else bytes += s.size;
-        }
-      };
-      if (e.isDirectory()) visit(full);
-      else bytes = fs.statSync(full).size;
-      return { path: full, dir: e.isDirectory(), bytes, newest };
-    });
+  if (rows.length > 4096) return failed('partial', 'entryBudget', 4096);
+  const entries = [];
+  for (const row of rows) {
+    const full = path.join(root, row.name);
+    try {
+      const meta = fs.lstatSync(full);
+      if (meta.isSymbolicLink()) return failed('partial', 'reparseEntry', rows.length);
+      if (meta.isDirectory()) continue;
+      if (!meta.isFile()) return failed('partial', 'unsupportedEntry', rows.length);
+      entries.push({ path: full, dir: false, bytes: meta.size, newest: Math.trunc(meta.mtimeMs) });
+    } catch { return failed('partial', 'metadataFailed', rows.length); }
+  }
+  return { status: 'complete', reason: null, visited: rows.length, entries };
 }

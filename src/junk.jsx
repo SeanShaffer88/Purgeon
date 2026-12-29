@@ -17,43 +17,58 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
   const [chosenSys, setChosenSys] = useState(new Set());
   const [scanRun, setScanRun] = useState(0);
   const [scanCancelled, setScanCancelled] = useState(false);
-  const cancelRef = useRef(false);
+  const [scanError, setScanError] = useState(false);
+  const activeRun = useRef(null);
 
   // Scans only ever start from the Scan button (scanRun stays 0 until then);
   // selecting this view never scans by itself.
   useEffect(() => {
     if (scanRun === 0) return;
+    const run = { requestId: crypto.randomUUID(), canceled: false };
+    activeRun.current = run;
+    const live = () => activeRun.current === run && !run.canceled;
     setScanCancelled(false);
-    cancelRef.current = false;
+    setScanError(false);
     setCats(null);
     setSystem(null);
-    api
-      .invoke('junk:scan')
+    setChosen(new Set());
+    setChosenSys(new Set());
+    setOpen(null);
+    api.invoke('junk:scan', { requestId: run.requestId })
       .then((c) => {
-        if (cancelRef.current) return; // a cancelled scan's late results are discarded
+        if (!live()) return;
         setCats(c);
-        // Everything found is selected, except what needs administrator rights when not elevated.
-        setChosen(new Set(c.filter((x) => x.items.length && !x.unavailable && !x.privacy && !(x.admin && admin === false)).map((x) => x.id)));
+        setChosen(new Set(c.filter(x => x.status === 'complete' && x.items.length && !x.unavailable && !x.privacy && !(x.admin && admin === false)).map(x => x.id)));
       })
       .catch((e) => {
+        if (!live()) return;
         onError(e.message);
+        setScanError(true);
         setCats([]);
       });
-    api
-      .invoke('junk:scanSystem')
-      .then(setSystem)
-      .catch(() => setSystem([]));
+    api.invoke('junk:scanSystem')
+      .then(c => { if (live()) setSystem(c); })
+      .catch(() => { if (live()) setSystem([]); });
+    return () => {
+      run.canceled = true;
+      api.invoke('junk:scanCancel', { requestId: run.requestId }).catch(() => {});
+      if (activeRun.current === run) activeRun.current = null;
+    };
   }, [scanRun]);
 
   const cancelScan = () => {
-    cancelRef.current = true;
-    api.invoke('junk:scanCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ });
+    const run = activeRun.current;
+    if (run) {
+      run.canceled = true;
+      api.invoke('junk:scanCancel', { requestId: run.requestId }).catch(() => {});
+    }
     setScanCancelled(true);
     setCats([]);
     setSystem([]);
+    setChosen(new Set());
+    setChosenSys(new Set());
   };
-
-  const picked = (cats || []).filter((c) => chosen.has(c.id));
+  const picked = (cats || []).filter((c) => c.status === 'complete' && !c.unavailable && chosen.has(c.id));
   const total = picked.reduce((n, c) => n + c.bytes, 0);
   const count = picked.reduce((n, c) => n + c.items.length, 0);
   const sysPicked = (system || []).filter((c) => chosenSys.has(c.id));
@@ -61,7 +76,8 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
   useEffect(() => {
     if (scanRun === 0) return onStatus('Cleaner');
     if (!cats) return onStatus('Scanning for junk files');
-    const all = cats.reduce((n, c) => n + c.bytes, 0);
+    const all = cats.reduce((n, c) => n + (c.bytes ?? 0), 0);
+    if (!cats.length || cats.some(c => !c.unavailable && !['complete', 'missing'].includes(c.status))) return onStatus('Cleaner scan incomplete - unverified categories cannot be cleaned');
     onStatus(`${formatBytes(all)} of junk files found, ${formatBytes(total)} selected`);
   }, [cats, total, scanRun]);
 
@@ -77,7 +93,12 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
       return n;
     });
 
-  if (scanCancelled) return (
+  if (scanError) return (
+    <div className="list-empty-actionable">
+      <div>{tx("Cleaner scan failed. Nothing was cleaned.")}</div>
+      <button className="btn" onClick={() => setScanRun(n => n + 1)}>{tx("Scan Again")}</button>
+    </div>
+  );  if (scanCancelled) return (
     <div className="list-empty-actionable">
       <div>{tx("Scan cancelled — nothing was cleaned.")}</div>
       <button className="btn" onClick={() => setScanRun((n) => n + 1)}>{tx("Scan Again")}</button>
@@ -101,7 +122,8 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
       <div className="debloat-bar">
         <span className="legend">{tx("Temporary files, crash dumps, error reports and caches that Windows and programs recreate when needed. The registry is not touched.")}</span>
         <span className="debloat-actions">
-          <button className="restart-explorer" disabled={!count && !sysPicked.length} onClick={() => onClean(cleanupItems(picked), picked, total, sysPicked)}>{tx("Clean ")}{count ? `${formatBytes(total)}` : tx("Selected")}
+          <button className="btn" onClick={() => setScanRun(n => n + 1)}>{tx("Scan Again")}</button>
+          <button className="restart-explorer" disabled={!count && !sysPicked.length} onClick={() => { const items = cleanupItems(picked); if (items.length !== count) { onError("Cleaner scan changed. Scan again before cleaning."); return; } onClean(items, picked, total, sysPicked); }}>{tx("Clean ")}{count ? `${formatBytes(total)}` : tx("Selected")}
             {sysPicked.length ? tx(" + {p0} Windows clean-up{p1}", { p0: (sysPicked.length), p1: (sysPicked.length === 1 ? '' : 's') }) : ''}
           </button>
         </span>
@@ -113,13 +135,13 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
           return (
             <div key={c.id}>
               <label className={`tweak junk-row ${chosen.has(c.id) ? 'on' : 'off'} ${c.items.length ? '' : 'empty'}`}>
-                <input type="checkbox" checked={chosen.has(c.id)} disabled={c.unavailable || !c.items.length} onChange={() => toggle(c.id)} />
+                <input type="checkbox" checked={chosen.has(c.id)} disabled={c.unavailable || c.status !== 'complete' || !c.items.length} onChange={() => toggle(c.id)} />
                 <span className="tweak-text">
                   <span className="tweak-title">{tx(c.label)}</span>
                   <span className="tweak-detail">{tx(c.detail)}</span>
                 </span>
                 <span className="tweak-tags">
-                  <span className="junk-size">{c.unavailable ? tx("Unavailable") : c.items.length ? formatBytes(c.bytes) : tx("No eligible files")}</span>
+                  <span className="junk-size">{c.unavailable ? tx("Unavailable") : c.status === "missing" ? tx("Folder not found") : c.status === "partial" ? tx("Incomplete scan") : c.status === "canceled" ? tx("Cancelled") : c.status !== "complete" ? tx("Scan failed") : c.items.length ? formatBytes(c.bytes) : tx("No eligible files")}</span>
                   {c.items.length > 0 && (
                     <button
                       className="link junk-count"

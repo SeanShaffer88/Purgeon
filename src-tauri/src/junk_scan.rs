@@ -1,0 +1,508 @@
+//! Cleaner-specific direct-file scan. Results describe the selected root only.
+//! No recursive reads, mutations, or claim of held identity across later actions.
+use serde::Serialize;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+const MAX_ENTRIES: usize = 4096;
+const MAX_MS: u64 = 8000;
+const SAFE_INT: u64 = (1 << 53) - 1;
+
+struct Batch {
+    id: u64,
+    canceled: Arc<AtomicBool>,
+    in_flight: bool,
+    finish_requested: bool,
+}
+static BATCH: Mutex<Option<Batch>> = Mutex::new(None);
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn begin() -> Result<u64, &'static str> {
+    let mut state = BATCH.lock().map_err(|_| "scanStateFailed")?;
+    if state.is_some() {
+        return Err("scanBusy");
+    }
+    let id = NEXT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < SAFE_INT).then_some(n + 1)
+        })
+        .map_err(|_| "scanIdExhausted")?;
+    *state = Some(Batch {
+        id,
+        canceled: Arc::new(AtomicBool::new(false)),
+        in_flight: false,
+        finish_requested: false,
+    });
+    Ok(id)
+}
+
+pub(crate) fn cancel(id: u64) -> bool {
+    let Ok(state) = BATCH.lock() else {
+        return false;
+    };
+    let Some(batch) = state.as_ref().filter(|batch| batch.id == id) else {
+        return false;
+    };
+    batch.canceled.store(true, Ordering::SeqCst);
+    true
+}
+
+pub(crate) fn finish(id: u64) -> bool {
+    let Ok(mut state) = BATCH.lock() else {
+        return false;
+    };
+    let Some(batch) = state.as_mut().filter(|batch| batch.id == id) else {
+        return false;
+    };
+    if batch.in_flight {
+        batch.finish_requested = true;
+        batch.canceled.store(true, Ordering::SeqCst);
+    } else {
+        *state = None;
+    }
+    true
+}
+
+pub(crate) struct Claim {
+    id: u64,
+    canceled: Arc<AtomicBool>,
+}
+impl Claim {
+    pub(crate) fn canceled(&self) -> bool {
+        self.canceled.load(Ordering::SeqCst)
+    }
+}
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Ok(mut state) = BATCH.lock() {
+            if let Some(batch) = state.as_mut().filter(|batch| batch.id == self.id) {
+                batch.in_flight = false;
+                if batch.finish_requested {
+                    *state = None;
+                }
+            }
+        }
+    }
+}
+pub(crate) fn claim(id: u64) -> Result<Claim, &'static str> {
+    let mut state = BATCH.lock().map_err(|_| "scanStateFailed")?;
+    let batch = state
+        .as_mut()
+        .filter(|batch| batch.id == id && !batch.finish_requested)
+        .ok_or("staleScan")?;
+    if batch.in_flight {
+        return Err("scanBusy");
+    }
+    batch.in_flight = true;
+    Ok(Claim {
+        id,
+        canceled: Arc::clone(&batch.canceled),
+    })
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Status {
+    Complete,
+    Missing,
+    Partial,
+    Canceled,
+    Failed,
+}
+#[derive(Debug, Serialize)]
+pub(crate) struct Entry {
+    pub(crate) path: String,
+    pub(crate) dir: bool,
+    pub(crate) bytes: u64,
+    pub(crate) newest: u64,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Scan {
+    pub(crate) schema: u8,
+    pub(crate) scan_id: u64,
+    pub(crate) root: String,
+    pub(crate) status: Status,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) visited: usize,
+    pub(crate) entries: Vec<Entry>,
+}
+impl Scan {
+    pub(crate) fn new(root: String, status: Status, reason: Option<&'static str>) -> Self {
+        Self {
+            schema: 1,
+            scan_id: 0,
+            root,
+            status,
+            reason,
+            visited: 0,
+            entries: Vec::new(),
+        }
+    }
+    fn stop(mut self, status: Status, reason: &'static str) -> Self {
+        self.status = status;
+        self.reason = Some(reason);
+        self.entries.clear();
+        self
+    }
+}
+
+fn ordinary_component(component: &str) -> bool {
+    let base = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !component.is_empty()
+        && !component.ends_with(['.', ' '])
+        && !component
+            .chars()
+            .any(|c| c.is_control() || "/~<>\":|?*".contains(c))
+        && !["con", "prn", "aux", "nul", "conin$", "conout$"].contains(&base.as_str())
+        && !((base.starts_with("com") || base.starts_with("lpt"))
+            && base.chars().count() == 4
+            && base
+                .chars()
+                .last()
+                .is_some_and(|c| "0123456789¹²³".contains(c)))
+}
+
+fn ordinary_root(root: &str) -> bool {
+    let bytes = root.as_bytes();
+    if bytes.len() < 4
+        || bytes.len() > 1024
+        || !bytes[0].is_ascii_alphabetic()
+        || &bytes[1..3] != b":\\"
+        || !root[3..].split('\\').all(ordinary_component)
+    {
+        return false;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    let drive: Vec<u16> = root[..3].encode_utf16().chain(Some(0)).collect();
+    // Fixed drive roots only. Refuse remote, removable and device spellings.
+    unsafe { GetDriveTypeW(drive.as_ptr()) == 3 }
+}
+
+fn reparse(meta: &fs::Metadata) -> bool {
+    meta.file_attributes() & 0x400 != 0
+}
+
+// Check every component from the drive root out before reading the directory.
+// This is a point-in-time observation, not a held-handle race protection.
+fn root_state(path: &Path) -> Result<(), (Status, &'static str)> {
+    let ancestors: Vec<_> = path.ancestors().collect();
+    for ancestor in ancestors.into_iter().rev() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) if reparse(&meta) => return Err((Status::Failed, "reparseRoot")),
+            Ok(meta) if !meta.is_dir() => return Err((Status::Failed, "notDirectory")),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err((Status::Missing, "missingRoot"))
+            }
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                return Err((Status::Failed, "accessDenied"))
+            }
+            Err(_) => return Err((Status::Failed, "rootReadFailed")),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn scan(root: String, max_ms: u64, canceled: impl Fn() -> bool) -> Scan {
+    scan_bounded(root, max_ms, MAX_ENTRIES, canceled)
+}
+
+fn scan_bounded(
+    root: String,
+    max_ms: u64,
+    max_entries: usize,
+    canceled: impl Fn() -> bool,
+) -> Scan {
+    let start = Instant::now();
+    let budget = Duration::from_millis(max_ms.clamp(1, MAX_MS));
+    let mut result = Scan::new(root.clone(), Status::Complete, None);
+    if canceled() {
+        return result.stop(Status::Canceled, "canceled");
+    }
+    if !ordinary_root(&root) {
+        return result.stop(Status::Failed, "invalidRoot");
+    }
+    let path = PathBuf::from(&root);
+    let observed_root = root_state(&path);
+    if canceled() {
+        return result.stop(Status::Canceled, "canceled");
+    }
+    if let Err((status, reason)) = observed_root {
+        return result.stop(status, reason);
+    }
+    if canceled() {
+        return result.stop(Status::Canceled, "canceled");
+    }
+    if start.elapsed() >= budget {
+        return result.stop(Status::Partial, "timeBudget");
+    }
+    let root_iter = fs::read_dir(&path);
+    if canceled() {
+        return result.stop(Status::Canceled, "canceled");
+    }
+    let mut iter = match root_iter {
+        Ok(iter) => iter,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            return result.stop(Status::Failed, "accessDenied")
+        }
+        Err(_) => return result.stop(Status::Failed, "rootReadFailed"),
+    };
+    let mut total = 0u64;
+    let mut names = std::collections::HashSet::new();
+    loop {
+        if canceled() {
+            return result.stop(Status::Canceled, "canceled");
+        }
+        if start.elapsed() >= budget {
+            return result.stop(Status::Partial, "timeBudget");
+        }
+        let Some(row) = iter.next() else {
+            break;
+        };
+        if canceled() {
+            return result.stop(Status::Canceled, "canceled");
+        }
+        if start.elapsed() >= budget {
+            return result.stop(Status::Partial, "timeBudget");
+        }
+        if result.visited >= max_entries {
+            return result.stop(Status::Partial, "entryBudget");
+        }
+        result.visited += 1;
+        let entry = match row {
+            Ok(entry) => entry,
+            Err(_) => return result.stop(Status::Partial, "entryReadFailed"),
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return result.stop(Status::Partial, "invalidName");
+        };
+        if !ordinary_component(name) || name.len() > 1024 {
+            return result.stop(Status::Partial, "invalidName");
+        }
+        if !names.insert(name.to_lowercase()) {
+            return result.stop(Status::Partial, "ambiguousName");
+        }
+        let observed = fs::symlink_metadata(entry.path());
+        if canceled() {
+            return result.stop(Status::Canceled, "canceled");
+        }
+        if start.elapsed() >= budget {
+            return result.stop(Status::Partial, "timeBudget");
+        }
+        let meta = match observed {
+            Ok(meta) => meta,
+            Err(_) => return result.stop(Status::Partial, "metadataFailed"),
+        };
+        if reparse(&meta) {
+            return result.stop(Status::Partial, "reparseEntry");
+        }
+        // Direct-file-only scope. Ordinary directories are deliberately unvisited.
+        if meta.is_dir() {
+            continue;
+        }
+        if !meta.is_file() {
+            return result.stop(Status::Partial, "unsupportedEntry");
+        }
+        let newest = match meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        {
+            Some(t) if t.as_millis() > 0 && t.as_millis() <= u128::from(SAFE_INT) => {
+                t.as_millis() as u64
+            }
+            _ => return result.stop(Status::Partial, "modifiedUnavailable"),
+        };
+        let Some(sum) = total.checked_add(meta.len()).filter(|sum| *sum <= SAFE_INT) else {
+            return result.stop(Status::Partial, "sizeBudget");
+        };
+        total = sum;
+        let path = format!("{root}\\{name}");
+        result.entries.push(Entry {
+            path,
+            dir: false,
+            bytes: meta.len(),
+            newest,
+        });
+    }
+    if canceled() {
+        return result.stop(Status::Canceled, "canceled");
+    }
+    if start.elapsed() >= budget {
+        return result.stop(Status::Partial, "timeBudget");
+    }
+    if root_state(&path).is_err() {
+        return result.stop(Status::Partial, "rootChanged");
+    }
+    if canceled() {
+        return result.stop(Status::Canceled, "canceled");
+    }
+    if start.elapsed() >= budget {
+        return result.stop(Status::Partial, "timeBudget");
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "purgeon-cleaner-scan-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+        fn root(&self) -> String {
+            self.0.to_str().unwrap().to_string()
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    #[test]
+    fn direct_files_only_empty_and_missing_distinct() {
+        let s = Scratch::new();
+        let empty = scan(s.root(), MAX_MS, || false);
+        assert_eq!(empty.status, Status::Complete);
+        assert!(empty.entries.is_empty());
+        let missing = scan(
+            s.0.join("missing").to_str().unwrap().to_string(),
+            MAX_MS,
+            || false,
+        );
+        assert_eq!(missing.status, Status::Missing);
+        fs::write(s.0.join("file.tmp"), b"abc").unwrap();
+        fs::create_dir(s.0.join("folder")).unwrap();
+        fs::write(
+            s.0.join("folder").join("unvisited"),
+            b"outside direct scope",
+        )
+        .unwrap();
+        let result = scan(s.root(), MAX_MS, || false);
+        assert_eq!(result.status, Status::Complete);
+        assert_eq!(result.visited, 2);
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].bytes, 3);
+        assert!(!result.entries[0].dir);
+    }
+    #[test]
+    fn flat_budget_and_cancellation_discard_rows() {
+        let s = Scratch::new();
+        fs::write(s.0.join("one"), b"x").unwrap();
+        let exact = scan_bounded(s.root(), MAX_MS, 1, || false);
+        assert_eq!(exact.status, Status::Complete);
+        fs::write(s.0.join("two"), b"y").unwrap();
+        let clipped = scan_bounded(s.root(), MAX_MS, 1, || false);
+        assert_eq!(clipped.status, Status::Partial);
+        assert_eq!(clipped.reason, Some("entryBudget"));
+        assert!(clipped.entries.is_empty());
+        let polls = std::cell::Cell::new(0);
+        let stopped = scan(s.root(), MAX_MS, || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 4
+        });
+        assert_eq!(stopped.status, Status::Canceled);
+        assert!(stopped.entries.is_empty());
+    }
+    #[test]
+    fn malformed_or_non_directory_root_refuses() {
+        let s = Scratch::new();
+        fs::write(s.0.join("file"), b"x").unwrap();
+        for root in [
+            "relative",
+            r"\\server\share",
+            r"\\?\C:\x",
+            r"C:\x:stream",
+            r"C:\x\..\y",
+            r"C:\CON",
+            r"C:\x.",
+        ] {
+            assert_eq!(scan(root.into(), MAX_MS, || false).status, Status::Failed);
+        }
+        assert_eq!(
+            scan(
+                s.0.join("file").to_str().unwrap().to_string(),
+                MAX_MS,
+                || false
+            )
+            .status,
+            Status::Failed
+        );
+    }
+    #[test]
+    fn native_batch_ownership_cancellation_and_busy_are_exact() {
+        let first = begin().unwrap();
+        let claim1 = claim(first).unwrap();
+        assert!(begin().is_err());
+        assert!(claim(first).is_err());
+        assert!(!cancel(first + 1));
+        assert!(!claim1.canceled());
+        assert!(cancel(first));
+        assert!(claim1.canceled());
+        assert!(finish(first));
+        assert!(begin().is_err(), "claimed worker still owns the slot");
+        drop(claim1);
+        let second = begin().unwrap();
+        assert_ne!(first, second);
+        assert!(!cancel(first));
+        let claim2 = claim(second).unwrap();
+        assert!(!claim2.canceled());
+        drop(claim2);
+        assert!(finish(second));
+    }
+    #[test]
+    fn real_scratch_junction_root_ancestor_and_child_refuse() {
+        let outside = Scratch::new();
+        let inside = Scratch::new();
+        fs::write(outside.0.join("sentinel"), b"untouched").unwrap();
+        fs::create_dir(outside.0.join("nested")).unwrap();
+        fs::write(inside.0.join("valid"), b"valid").unwrap();
+        let junction = inside.0.join("junction");
+        let made = std::process::Command::new(crate::windows_tools::command("cmd.exe"))
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside.0)
+            .output()
+            .unwrap();
+        assert!(
+            made.status.success(),
+            "scratch junction fixture could not be created"
+        );
+        let as_root = scan(junction.to_str().unwrap().into(), MAX_MS, || false);
+        let as_ancestor = scan(
+            junction.join("nested").to_str().unwrap().into(),
+            MAX_MS,
+            || false,
+        );
+        let as_child = scan(inside.root(), MAX_MS, || false);
+        fs::remove_dir(&junction).unwrap();
+        assert_eq!(as_root.status, Status::Failed);
+        assert_eq!(as_ancestor.status, Status::Failed);
+        assert_eq!(as_child.status, Status::Partial);
+        assert_eq!(as_child.reason, Some("reparseEntry"));
+        assert!(as_child.entries.is_empty());
+        assert_eq!(fs::read(outside.0.join("sentinel")).unwrap(), b"untouched");
+    }
+}

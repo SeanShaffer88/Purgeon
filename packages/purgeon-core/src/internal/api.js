@@ -101,6 +101,7 @@ let confirmUI = null;
 // Cancellation for the long operations the window can cancel: each run gets a
 // fresh stop flag, the matching cancel request flips it, and the operation
 // polls it between steps.
+let cleanerRun = null;
 const opStops = { measure: null, removeItems: null, cleanSystem: null, diskMap: null, diskScan: null, eraseRun: null, orphanScan: null, restoreRun: null, gamesLoad: null, graphLoad: null, verifyRun: null, healthRun: null };
 const newStop = (name) => (opStops[name] = { stopped: false });
 const stopOp = (name) => {
@@ -350,12 +351,31 @@ const handlers = {
   'snapshots:compare': ({ before, after }) => snapshots.compare(before, after),
   'snapshots:cancel': () => (sys.cancelSnapshot ? sys.cancelSnapshot() : undefined),
   'snapshots:cleanupItems': ({ before, selected }) => snapshots.cleanupItems(before, selected),
-  'junk:scan': async () => {
-    await sys.beginScans().catch(() => { /* Best effort: scan coordination; the scan reports its own errors. */ });
-    return junk.scan();
+  'junk:scan': async (arg = {}) => {
+    const requestId = arg?.requestId ?? crypto.randomUUID();
+    if (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(requestId)) throw new Error('Invalid Cleaner scan request');
+    const previous = cleanerRun;
+    const run = { requestId, canceled: false, token: null };
+    cleanerRun = run;
+    if (previous) {
+      previous.canceled = true;
+      if (previous.token) {
+        junk.invalidateScan(previous.token);
+        sys.cancelScans(previous.token).catch(() => {});
+      }
+    }    return junk.scan(Date.now(), {
+      shouldStop: () => run.canceled || cleanerRun !== run,
+      onToken: token => { run.token = token; },
+    });
   },
-  'junk:scanCancel': () => sys.cancelScans(),
-  'junk:scanSystem': () => junk.scanSystem(),
+  'junk:scanCancel': async ({ requestId } = {}) => {
+    const run = cleanerRun;
+    if (!run || run.requestId !== requestId) return false;
+    run.canceled = true;
+    if (!run.token) return true;
+    junk.invalidateScan(run.token);
+    return sys.cancelScans(run.token);
+  },  'junk:scanSystem': () => junk.scanSystem(),
   'junk:cleanSystem': async (ids) => {
     // Permanent Windows cleanup is unavailable; no restore point or native work.
     const rp = { created: false, skipped: true };
