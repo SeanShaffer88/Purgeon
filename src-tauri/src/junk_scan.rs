@@ -507,12 +507,30 @@ mod tests {
     struct Scratch(PathBuf);
     impl Scratch {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
+            // CI's inherited TEMP may be an 8.3 spelling or cross a reparse
+            // point. The scanner must reject those in production. Use only a
+            // fresh, ordinary checkout-owned fixture, never an inherited user
+            // folder, and verify its path before creating any test data.
+            let manifest = env!("CARGO_MANIFEST_DIR").replace('/', "\\");
+            let mapping = drive_mapping(&manifest).expect("ordinary fixture drive mapping");
+            let parent = PathBuf::from(&manifest);
+            assert_eq!(root_state(&parent), Ok(()), "ordinary fixture ancestors");
+            let canonical = fs::canonicalize(&parent).expect("canonical fixture parent");
+            let text = canonical.to_str().expect("Unicode fixture parent");
+            let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+            assert!(
+                text.eq_ignore_ascii_case(&manifest),
+                "fixture parent aliases are refused"
+            );
+            assert_eq!(drive_mapping(text).as_deref(), Some(mapping.as_str()));
+            assert_eq!(root_state(Path::new(text)), Ok(()));
+            assert_eq!(drive_mapping(text).as_deref(), Some(mapping.as_str()));
+            let root = PathBuf::from(text).join(format!(
                 "purgeon-cleaner-scan-{}-{}",
                 std::process::id(),
                 SERIAL.fetch_add(1, Ordering::Relaxed)
             ));
-            fs::create_dir(&root).unwrap();
+            fs::create_dir(&root).expect("fresh synthetic fixture directory");
             Self(root)
         }
         fn root(&self) -> String {
@@ -528,14 +546,24 @@ mod tests {
     fn direct_files_only_empty_and_missing_distinct() {
         let s = Scratch::new();
         let empty = scan(s.root(), MAX_MS, || false);
-        assert_eq!(empty.status, Status::Complete);
+        assert_eq!(
+            empty.status,
+            Status::Complete,
+            "scan reason: {:?}",
+            empty.reason
+        );
         assert!(empty.entries.is_empty());
         let missing = scan(
             s.0.join("missing").to_str().unwrap().to_string(),
             MAX_MS,
             || false,
         );
-        assert_eq!(missing.status, Status::Missing);
+        assert_eq!(
+            missing.status,
+            Status::Missing,
+            "scan reason: {:?}",
+            missing.reason
+        );
         fs::write(s.0.join("file.tmp"), b"abc").unwrap();
         fs::create_dir(s.0.join("folder")).unwrap();
         fs::write(
@@ -544,7 +572,12 @@ mod tests {
         )
         .unwrap();
         let result = scan(s.root(), MAX_MS, || false);
-        assert_eq!(result.status, Status::Complete);
+        assert_eq!(
+            result.status,
+            Status::Complete,
+            "scan reason: {:?}",
+            result.reason
+        );
         assert_eq!(result.visited, 2);
         assert_eq!(result.entries.len(), 1);
         assert_eq!(result.entries[0].bytes, 3);
@@ -555,11 +588,21 @@ mod tests {
         let s = Scratch::new();
         fs::write(s.0.join("one"), b"x").unwrap();
         let exact = scan_bounded(s.root(), MAX_MS, 1, || false);
-        assert_eq!(exact.status, Status::Complete);
+        assert_eq!(
+            exact.status,
+            Status::Complete,
+            "scan reason: {:?}",
+            exact.reason
+        );
         assert!(!exact.lookahead);
         fs::write(s.0.join("two"), b"y").unwrap();
         let clipped = scan_bounded(s.root(), MAX_MS, 1, || false);
-        assert_eq!(clipped.status, Status::Partial);
+        assert_eq!(
+            clipped.status,
+            Status::Partial,
+            "scan reason: {:?}",
+            clipped.reason
+        );
         assert_eq!(clipped.reason, Some("entryBudget"));
         assert_eq!(clipped.visited, 1);
         assert!(clipped.lookahead);
@@ -569,7 +612,12 @@ mod tests {
             polls.set(polls.get() + 1);
             polls.get() >= 4
         });
-        assert_eq!(stopped.status, Status::Canceled);
+        assert_eq!(
+            stopped.status,
+            Status::Canceled,
+            "scan reason: {:?}",
+            stopped.reason
+        );
         assert!(stopped.entries.is_empty());
     }
     #[test]
@@ -657,9 +705,26 @@ mod tests {
         );
         let as_child = scan(inside.root(), MAX_MS, || false);
         fs::remove_dir(&junction).unwrap();
-        assert_eq!(as_root.status, Status::Failed);
-        assert_eq!(as_ancestor.status, Status::Failed);
-        assert_eq!(as_child.status, Status::Partial);
+        assert_eq!(
+            as_root.status,
+            Status::Failed,
+            "scan reason: {:?}",
+            as_root.reason
+        );
+        assert_eq!(
+            as_ancestor.status,
+            Status::Failed,
+            "scan reason: {:?}",
+            as_ancestor.reason
+        );
+        assert_eq!(
+            as_child.status,
+            Status::Partial,
+            "scan reason: {:?}",
+            as_child.reason
+        );
+        assert_eq!(as_root.reason, Some("reparseRoot"));
+        assert_eq!(as_ancestor.reason, Some("reparseRoot"));
         assert_eq!(as_child.reason, Some("reparseEntry"));
         assert!(as_child.entries.is_empty());
         assert_eq!(fs::read(outside.0.join("sentinel")).unwrap(), b"untouched");
