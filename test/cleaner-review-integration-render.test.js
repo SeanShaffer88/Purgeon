@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { rolldown } from 'rolldown';
 import React from 'react';
+import * as workspace from '../src/cleaner-workspace.js';
 import * as jsxRuntime from 'react/jsx-runtime';
 import { renderToStaticMarkup } from 'react-dom/server';
 const entry = 'fixture:junk.jsx';
@@ -17,6 +18,7 @@ Function('require', 'module', 'exports', 'window', output)(id => {
   if (id === 'react/jsx-runtime') return jsxRuntime;
   if (id === './backend/i18n.js') return { tx: (text, params = {}) => text.replace(/\{(p\d+)\}/g, (placeholder, key) => params[key] ?? placeholder) };
   if (id === './backend/junk.js') return { cleanupItems() { throw new Error('Fixture cannot clean'); } };
+  if (id === './cleaner-workspace.js') return workspace;
   if (id === './format.js') return { formatBytes: String };
   if (id === './core-dialog.jsx') return { Dialog: ({ title, children, buttons }) => React.createElement('section', { role: 'dialog', 'aria-label': title }, children, buttons) };
   if (id === './cleaner-review-panel.jsx') return { CleanerReviewPanel: () => React.createElement('div', null, 'Review-only panel seam') };

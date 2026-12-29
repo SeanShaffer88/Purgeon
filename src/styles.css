@@ -1191,3 +1191,32 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 @media (prefers-reduced-motion: reduce) {
   .view-chip, .security-software *, .progress-bar { animation: none; transition: none; }
 }
+/* Trust-first Cleaner: explicit review, flat list, separate legacy actions. */
+.cleaner-workspace { display: flex; flex-direction: column; gap: 8px; padding: 12px; min-width: 0; }
+.cleaner-heading { border-bottom: 1px solid var(--border-strong); padding: 0 0 8px; }
+.cleaner-heading h2 { font-size: 1.5em; margin: 0 0 4px; }
+.cleaner-heading p { margin: 0 0 8px; color: var(--muted); }
+.cleaner-metrics { display: flex; flex-wrap: wrap; gap: 8px 24px; }
+.cleaner-metrics b { font-size: 1.25em; font-variant-numeric: tabular-nums; }
+.cleaner-body { display: flex; align-items: flex-start; gap: 12px; min-width: 0; flex-wrap: wrap; }
+.cleaner-table-region { flex: 3 1 460px; min-width: 0; max-width: 100%; }
+.cleaner-tools { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 0 8px; }
+.cleaner-category-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.cleaner-category-table th, .cleaner-category-table td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border-strong); overflow-wrap: anywhere; vertical-align: middle; }
+.cleaner-category-table th { background: var(--raised); }
+.cleaner-category-table th:first-child { width: 44%; }
+.cleaner-category-table th:nth-child(2) { width: 23%; }
+.cleaner-detail-button { background: none; border: 0; text-align: left; color: var(--text); padding: 4px; max-width: 100%; overflow-wrap: anywhere; cursor: pointer; }
+.cleaner-category-table .cleaner-inspected { background: var(--accent-sel); }
+.cleaner-number { font-variant-numeric: tabular-nums; }
+.cleaner-inspector { flex: 1 1 232px; min-width: 0; border-inline-start: 1px solid var(--border-strong); padding: 0 8px 8px 12px; overflow-wrap: anywhere; }
+.cleaner-inspector h3 { margin: 0 0 8px; }
+.cleaner-inspector h4 { margin: 12px 0 4px; }
+.cleaner-inspector p { margin: 0 0 8px; }
+.cleaner-status-strip { display: flex; flex-wrap: wrap; gap: 8px 16px; border-block: 1px solid var(--border-strong); padding: 8px 0; color: var(--muted); }
+.cleaner-advanced { border: 1px solid var(--border-strong); padding: 8px; }
+.cleaner-advanced summary { cursor: pointer; }
+.cleaner-workspace :focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
+.cleaner-path-list { max-height: 240px; overflow-y: auto; overflow-wrap: anywhere; }
+.cleaner-path-list p { padding: 4px 0; border-bottom: 1px solid var(--border-strong); }
