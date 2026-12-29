@@ -20,10 +20,12 @@ a bounded reason code, visited count and entries. Status means:
   access denied, invalid path, worker failure or unmatched scan token).
 
 Ordinary subdirectories are intentionally outside the direct-file scope, not
-a claim that their contents are empty. A root that is not available is shown
-separately from a completed empty root. Categories containing both completed
-and missing roots can be complete; an unknown, denied or incomplete root blocks
-that category. Incomplete roots do not contribute to a displayed eligible total.
+a claim that their contents are empty. An enabled category with missing or
+malformed environment roots fails; only intentionally disabled categories
+are unavailable. A root that is not available is shown separately from a
+completed empty root. Categories containing both completed and missing roots
+can be complete; an unknown, denied or incomplete root blocks that category.
+Incomplete roots do not contribute to a displayed eligible total.
 
 A single native Cleaner job token is issued per running batch. Both cancel and
 finish require the same token. A second native batch refuses while the first
@@ -32,16 +34,23 @@ success, failure and system-option replies after rescan, cancellation or
 unmount. Restart is serialized; an old cancel cannot clear a new job. The
 native token is process-local, not an authorization credential.
 
-The scanner accepts fixed local drive-letter roots without traversal, aliases,
-alternate streams, reparse points or remote roots. It checks ancestors before
-reading the root and checks child metadata without following reparse points.
+The scanner accepts fixed local drive-letter roots whose DOS mapping is an
+ordinary HarddiskVolume number, without traversal, aliases, alternate streams,
+reparse points or remote roots. It checks Windows attributes before metadata
+(including non-name-surrogate reparse points), checks ancestors before
+reading the root and rechecks the volume mapping before and after enumeration.
 The scan stops at 4,096 inspected entries or 8 seconds per root (whichever
 comes first). A whole Cleaner request stops adding roots after 8 seconds or
-8,192 inspected entries. A single already-running Windows filesystem call
-cannot be forcibly interrupted by this cooperative deadline. Native return
-size is bounded; incomplete rows are discarded. File bytes are logical length,
-not an estimate of physical disk space recovered.
-
+8,192 iterator rows, including one metadata-free lookahead for each root that
+needs it. The native job reserves the remaining capacity before inspection and
+refunds only unused capacity on a completed observation. Thus an exact N-entry
+root can finish when the reserved lookahead yields no row, while N+1 is partial.
+A response records visited rows and whether an extra lookahead was fetched;
+a worker failure has unknown inspection count and consumes its full reservation.
+Reused root results do not charge the budget again. A single already-running
+Windows filesystem call cannot be forcibly interrupted by this cooperative
+deadline. Native return size is bounded; incomplete rows are discarded.
+File bytes are logical length, not an estimate of physical disk space recovered.
 Cleanup candidates require membership in the latest complete process-local
 scan and an exact file path, byte count and modification time. Planning,
 early refusal and apply use a second typed complete root observation before

@@ -8,7 +8,7 @@ import { assertAppAccess } from './ownership.js';
 // exists(p) / readText(p) / writeText(p, s) / makeDir(p) / removePath(p) / trash(p)
 // walk(roots, maxDirDepth, maxFileDepth) -> ['D<path>' | 'F<path>']
 // folderSize(p, maxEntries, maxMs) -> { bytes, entries, truncated }
-// beginScans() -> exclusive token; listJunk(root, maxMs, scanId) -> typed root result;
+// beginScans() -> exclusive token; listJunk(root, maxMs, scanId, maxEntries) -> typed root result;
 // cancelScans(scanId), finishScans(scanId) -> matching-token boolean.
 // info: { env, home, dataDir, exe }
 // acquireRecoveryLease() -> opaque token; releaseRecoveryLease(token).

@@ -9,7 +9,7 @@ const temp = local + '\\Temp';
 const old = Date.now() - 3 * 86400000;
 const leaf = { path: temp + '\\valid.tmp', dir: false, bytes: 123, newest: old };
 const selected = { categoryIds: ['usertemp'] };
-const rootResult = (status, reason, entries = [], visited = entries.length) => ({ schema: 1, root: temp, scanId: 7, status, reason, visited, entries });
+const rootResult = (status, reason, entries = [], visited = entries.length) => ({ schema: 1, root: temp, scanId: 7, status, reason, visited, lookahead: false, entries });
 function fixture(reader) {
   setSys({
     info: { env: { LOCALAPPDATA: local, APPDATA: 'C:\\CleanerFixture\\Roaming', TEMP: temp, ProgramData: 'C:\\CleanerFixture\\ProgramData', SystemRoot: 'C:\\Windows' }, dataDir: 'C:\\CleanerFixture\\Data' },
@@ -108,4 +108,53 @@ test('cancel before native token completes never reads a folder', async () => {
   assert.equal(called, 0);
   assert.equal(cancelToken, 777);
   assert.equal(finishToken, 777);
+});
+
+test('enabled category with missing or malformed environment root fails without native work', async () => {
+  for (const env of [{}, { LOCALAPPDATA: 'relative' }, { LOCALAPPDATA: '\\\\server\\share' }]) {
+    let calls = 0;
+    setSys({ info: { env, dataDir: 'C:\\CleanerFixture\\Data' }, beginScans: async () => { calls++; throw new Error('must not begin'); } });
+    const cats = await scan(Date.now(), selected);
+    assert.equal(cats[0].unavailable, false);
+    assert.equal(cats[0].status, 'failed');
+    assert.equal(scanIncomplete(cats[0]), true);
+    assert.equal(calls, 0);
+  }
+});
+
+test('whole batch reserves lookahead, counts partial failures and cannot exceed 8192 row fetches', async () => {
+  const allowed = [
+    local + '\\D3DSCache',
+    local + '\\NVIDIA\\DXCache',
+    local + '\\AMD\\DxCache',
+  ];
+  const seen = [];
+  setSys({
+    info: { env: { LOCALAPPDATA: local }, dataDir: 'C:\\CleanerFixture\\Data' },
+    ...junkScanFixture((root, maxMs, scanId, maxEntries) => {
+      assert.ok(allowed.includes(root));
+      seen.push({ root, maxEntries });
+      return { status: 'partial', reason: 'entryBudget', visited: maxEntries, lookahead: true, entries: [] };
+    }),
+  });
+  const cats = await scan(Date.now(), { categoryIds: ['shaders'] });
+  assert.equal(cats[0].status, 'partial');
+  assert.deepEqual(seen.map(x => x.maxEntries), [4096, 4094]);
+  assert.equal(cats[0].roots.reduce((n, r) => n + r.budgetCharged, 0), 8192);
+  assert.equal(cats[0].roots[2].reason, 'batchEntryBudget');
+  assert.deepEqual(cleanupItems(cats), []);
+});
+
+test('worker failure has unknown inspection count and conservatively charges reservation', async () => {
+  const seen = [];
+  setSys({
+    info: { env: { LOCALAPPDATA: local }, dataDir: 'C:\\CleanerFixture\\Data' },
+    ...junkScanFixture((root, maxMs, scanId, maxEntries) => { seen.push(maxEntries); throw new Error('worker failed'); }),
+  });
+  const cats = await scan(Date.now(), { categoryIds: ['shaders'] });
+  assert.deepEqual(seen, [4096, 4094]);
+  assert.equal(cats[0].roots[0].visited, null);
+  assert.equal(cats[0].roots[0].budgetCharged, 4097);
+  assert.equal(cats[0].roots[1].budgetCharged, 4095);
+  assert.deepEqual(cleanupItems(cats), []);
 });

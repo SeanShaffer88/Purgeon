@@ -113,7 +113,7 @@ export async function createTauriSys() {
     finishScans: (scanId) => invoke('finish_scans', { scanId }),
     snapshotSubtree: (path, key) => invoke('snapshot_subtree', { path, key }),
     trashMany: (paths) => invoke('move_many_to_trash', { paths }),
-    listJunk: (root, maxMs, scanId) => invoke('list_junk', { root, maxMs, scanId }),
+    listJunk: (root, maxMs, scanId, maxEntries) => invoke('list_junk', { root, maxMs, scanId, maxEntries }),
     print: (text) => invoke('cli_print', { text }),
     trackStart: () => invoke('track_start'),
     trackLaunch: (file) => invoke('track_launch', { file }),

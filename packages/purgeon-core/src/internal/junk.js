@@ -162,22 +162,22 @@ function safeRule(p) {
 
 export function isJunkPath(p) { return !!safeRule(p); }
 
-const rootKeys = ['schema', 'root', 'scanId', 'status', 'reason', 'visited', 'entries'];
+const rootKeys = ['schema', 'root', 'scanId', 'status', 'reason', 'visited', 'lookahead', 'entries'];
 const rowKeys = ['path', 'dir', 'bytes', 'newest'];
 const exactKeys = (value, keys) => value != null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const scanStates = new Set(['complete', 'missing', 'partial', 'canceled', 'failed']);
 const scanReasons = {
   missing: new Set(['missingRoot']),
   canceled: new Set(['canceled']),
-  partial: new Set(['timeBudget', 'entryBudget', 'entryReadFailed', 'invalidName', 'ambiguousName', 'metadataFailed', 'reparseEntry', 'unsupportedEntry', 'modifiedUnavailable', 'sizeBudget', 'rootChanged']),
+  partial: new Set(['timeBudget', 'entryBudget', 'entryReadFailed', 'invalidName', 'ambiguousName', 'metadataFailed', 'reparseEntry', 'unsupportedEntry', 'modifiedUnavailable', 'sizeBudget', 'rootChanged', 'batchEntryBudget']),
   failed: new Set(['invalidRoot', 'reparseRoot', 'notDirectory', 'accessDenied', 'rootReadFailed', 'workerFailed', 'scanBusy', 'staleScan', 'scanStateFailed']),
-};const failRoot = (root, scanId, reason = 'unexpectedResponse', status = 'failed') => ({ schema: 1, root, scanId, status, reason, visited: 0, entries: [] });
+};const failRoot = (root, scanId, reason = 'unexpectedResponse', status = 'failed') => ({ schema: 1, root, scanId, status, reason, visited: 0, lookahead: false, entries: [] });
 const safeId = value => Number.isSafeInteger(value) && value > 0;
 const sameLeaf = (a, b) => a.path === b.path && a.dir === false && b.dir === false && a.bytes === b.bytes && a.newest === b.newest;
 
-export function validateRootScan(value, root, scanId) {
+export function validateRootScan(value, root, scanId, maxEntries = 4096) {
   if (!exactKeys(value, rootKeys) || value.schema !== 1 || value.root !== root || value.scanId !== scanId || !safeId(scanId)
-      || !scanStates.has(value.status) || !Number.isSafeInteger(value.visited) || value.visited < 0 || value.visited > 4096 || !Array.isArray(value.entries)
+      || !scanStates.has(value.status) || !Number.isSafeInteger(value.visited) || value.visited < 0 || value.visited > maxEntries || typeof value.lookahead !== 'boolean' || (value.lookahead && (value.visited !== maxEntries || !['partial', 'canceled'].includes(value.status))) || !Array.isArray(value.entries)
       || value.entries.length > value.visited || (value.status === 'complete' ? value.reason !== null : !scanReasons[value.status]?.has(value.reason) || value.entries.length !== 0)) return failRoot(root, scanId);
   const seen = new Set();
   let bytes = 0;
@@ -187,12 +187,12 @@ export function validateRootScan(value, root, scanId) {
     seen.add(normal);
     bytes += e.bytes;
   }
-  return { schema: 1, root, scanId, status: value.status, reason: value.reason, visited: value.visited,
+  return { schema: 1, root, scanId, status: value.status, reason: value.reason, visited: value.visited, lookahead: value.lookahead,
     entries: value.entries.map(e => ({ path: e.path, dir: false, bytes: e.bytes, newest: e.newest })) };
 }
 
-async function readRoot(root, scanId, maxMs) {
-  try { return validateRootScan(await sys.listJunk(root, maxMs, scanId), root, scanId); }
+async function readRoot(root, scanId, maxMs, maxEntries = 4096) {
+  try { return validateRootScan(await sys.listJunk(root, maxMs, scanId, maxEntries), root, scanId, maxEntries); }
   catch { return failRoot(root, scanId, 'workerFailed'); }
 }
 
@@ -257,11 +257,11 @@ export function scan(now = Date.now(), options = {}) {
       for (const c of categories) {
         const declaredRoots = c.roots();
         const roots = [...new Set(declaredRoots.filter(Boolean))];
-        const unavailable = categoryUnavailable(c.id) || !roots.some(root => ordinaryPath(root));
+        const unavailable = categoryUnavailable(c.id);
         const summary = { id: c.id, label: c.label, detail: unavailable ? unavailableReason : c.detail,
           admin: !!c.admin, privacy: !!c.privacy, unavailable, status: 'unavailable', scanId: safeId(scanId) ? scanId : null, roots: [], bytes: null, items: [] };
         if (unavailable) { result.push(summary); continue; }
-        const observations = declaredRoots.some(root => !root) ? [failRoot(null, scanId, 'missingEnvironment')] : [];
+        const observations = !declaredRoots.length || declaredRoots.some(root => !root) ? [failRoot(null, scanId, 'missingEnvironment')] : [];
         for (const root of roots) {
           if (!ordinaryPath(root)) observations.push(failRoot(root, scanId, 'invalidRoot'));
           else if (stopped()) observations.push(failRoot(root, scanId, 'canceled', 'canceled'));
@@ -269,17 +269,18 @@ export function scan(now = Date.now(), options = {}) {
           else if (remainingEntries <= 0 && !rootCache.has(root)) observations.push(failRoot(root, scanId, 'batchEntryBudget', 'partial'));
           else if (performance.now() - start >= 8000) observations.push(failRoot(root, scanId, 'timeBudget', 'partial'));
           else {
-            if (!rootCache.has(root)) {
-              const observed = await readRoot(root, scanId, Math.max(1, Math.floor(8000 - (performance.now() - start))));
-              if (observed.visited > remainingEntries) {
-                remainingEntries = 0;
-                rootCache.set(root, failRoot(root, scanId, 'batchEntryBudget', 'partial'));
-              } else {
-                remainingEntries -= observed.visited;
-                rootCache.set(root, observed);
-              }
+            const reused = rootCache.has(root);
+            if (!reused) {
+              // Reserve room for one metadata-free lookahead, including failures.
+              const maxEntries = Math.min(4096, remainingEntries - 1);
+              const observed = await readRoot(root, scanId, Math.max(1, Math.floor(8000 - (performance.now() - start))), maxEntries);
+              const unknown = ['workerFailed', 'unexpectedResponse'].includes(observed.reason);
+              const charge = unknown ? maxEntries + 1 : observed.visited + Number(observed.lookahead);
+              remainingEntries -= charge;
+              rootCache.set(root, { ...observed, inspectionUnknown: unknown, budgetCharged: charge });
             }
-            observations.push(rootCache.get(root));
+            const cached = rootCache.get(root);
+            observations.push({ ...cached, reused, budgetCharged: reused ? 0 : cached.budgetCharged });
           }
         }
         const status = stopped() ? 'canceled' : categoryState(observations);
@@ -287,7 +288,7 @@ export function scan(now = Date.now(), options = {}) {
           safeRule(e.path)?.id === c.id && (!c.minAge || now - e.newest >= c.minAge)) : [];
         const bytes = items.reduce((n, i) => n + i.bytes, 0);
         result.push({ ...summary, status: Number.isSafeInteger(bytes) ? status : 'partial',
-          roots: observations.map(({ root, status, reason, visited }) => ({ root, status, reason, visited })),
+          roots: observations.map(({ root, status, reason, visited, lookahead, inspectionUnknown, budgetCharged, reused }) => ({ root, status, reason, visited: inspectionUnknown ? null : visited, lookahead: inspectionUnknown ? null : lookahead, budgetCharged: budgetCharged ?? 0, reused: !!reused })),
           items: Number.isSafeInteger(bytes) ? items : [], bytes: status === 'complete' && Number.isSafeInteger(bytes) ? bytes : null });
       }
       if (safeId(scanId)) {

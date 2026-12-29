@@ -1497,19 +1497,29 @@ fn finish_scans(scan_id: u64) -> bool {
 
 /// Bounded ordinary immediate file leaves, with explicit scan completeness.
 #[tauri::command]
-async fn list_junk(root: String, max_ms: u64, scan_id: u64) -> junk_scan::Scan {
-    let mut result = match junk_scan::claim(scan_id) {
+async fn list_junk(root: String, max_ms: u64, scan_id: u64, max_entries: usize) -> junk_scan::Scan {
+    let mut result = match junk_scan::claim(scan_id, max_entries) {
         Ok(claim) => {
             let failed_root = root.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                junk_scan::scan(root, max_ms, || claim.canceled())
-            })
-            .await
-            .unwrap_or_else(|_| {
-                junk_scan::Scan::new(failed_root, junk_scan::Status::Failed, Some("workerFailed"))
-            })
+            tauri::async_runtime::spawn_blocking(move || claim.scan(root, max_ms))
+                .await
+                .unwrap_or_else(|_| {
+                    junk_scan::Scan::new(
+                        failed_root,
+                        junk_scan::Status::Failed,
+                        Some("workerFailed"),
+                    )
+                })
         }
-        Err(reason) => junk_scan::Scan::new(root, junk_scan::Status::Failed, Some(reason)),
+        Err(reason) => junk_scan::Scan::new(
+            root,
+            if reason == "batchEntryBudget" {
+                junk_scan::Status::Partial
+            } else {
+                junk_scan::Status::Failed
+            },
+            Some(reason),
+        ),
     };
     result.scan_id = scan_id;
     result

@@ -18,14 +18,17 @@ export function junkScanFixture(read) {
       active = null;
       return true;
     },
-    listJunk: async (root, maxMs, scanId) => {
-      const declined = (status, reason) => ({ schema: 1, root, scanId, status, reason, visited: 0, entries: [] });
+    listJunk: async (root, maxMs, scanId, maxEntries = 4096) => {
+      const declined = (status, reason) => ({ schema: 1, root, scanId, status, reason, visited: 0, lookahead: false, entries: [] });
       if (active?.id !== scanId) return declined('failed', 'staleScan');
       if (active.canceled) return declined('canceled', 'canceled');
-      const value = await read(root, maxMs, scanId);
+      const value = await read(root, maxMs, scanId, maxEntries);
       if (active?.id !== scanId || active.canceled) return declined('canceled', 'canceled');
-      if (Array.isArray(value)) return { schema: 1, root, scanId, status: 'complete', reason: null, visited: value.length, entries: value.filter(e => e.dir === false) };
-      return { schema: 1, root, scanId, ...value };
+      if (Array.isArray(value)) {
+        if (value.length > maxEntries) return { schema: 1, root, scanId, status: 'partial', reason: 'entryBudget', visited: maxEntries, lookahead: true, entries: [] };
+        return { schema: 1, root, scanId, status: 'complete', reason: null, visited: value.length, lookahead: false, entries: value.filter(e => e.dir === false) };
+      }
+      return { schema: 1, root, scanId, lookahead: false, ...value };
     },
   };
 }
