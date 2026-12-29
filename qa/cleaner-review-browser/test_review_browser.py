@@ -7,9 +7,42 @@ import hashlib
 import importlib.metadata
 import json
 import re
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+if not __debug__:
+    raise RuntimeError('Run the qualification harness without Python optimization')
+
+
+def admit_fixture_route(item, allowed):
+    assert set(item) == {'path', 'bytes', 'sha256'} and re.fullmatch(r'index\.html|styles\.css|fixture\.js|chunk-[a-zA-Z0-9_-]+\.js', item['path'])
+    route = '/' + item['path']
+    assert route not in allowed, 'duplicate fixture ledger route'
+    return route
+
+
+def self_test_ledger():
+    allowed = {}
+    first = {'path': 'fixture.js', 'bytes': 1, 'sha256': 'a' * 64}
+    route = admit_fixture_route(first, allowed)
+    assert route == '/fixture.js'
+    allowed[route] = b'a'
+    for duplicate in [first, dict(first, bytes=2, sha256='b' * 64)]:
+        try:
+            admit_fixture_route(duplicate, allowed)
+        except AssertionError as error:
+            assert str(error) == 'duplicate fixture ledger route'
+        else:
+            raise AssertionError('duplicate fixture ledger entry was accepted')
+    assert admit_fixture_route(dict(first, path='styles.css'), allowed) == '/styles.css'
+    print('PASS duplicate exact and conflicting ledger routes refused; distinct route accepted')
+
+
+if sys.argv[1:] == ['--self-test-ledger']:
+    self_test_ledger()
+    raise SystemExit(0)
+
 from playwright.sync_api import sync_playwright, expect
 
 parser = argparse.ArgumentParser()
@@ -30,12 +63,12 @@ ledger = json.loads(ledger_bytes)
 assert set(ledger) == {'lockSha256', 'files'} and 3 <= len(ledger['files']) <= 128
 allowed = {}
 for item in ledger['files']:
-    assert set(item) == {'path', 'bytes', 'sha256'} and re.fullmatch(r'index\.html|styles\.css|fixture\.js|chunk-[a-zA-Z0-9_-]+\.js', item['path'])
+    route = admit_fixture_route(item, allowed)
     path = args.bundle / item['path']
-    assert path.is_file() and not path.is_symlink() and path.resolve().parent == args.bundle and item['path'] not in allowed
+    assert path.is_file() and not path.is_symlink() and path.resolve().parent == args.bundle
     data = path.read_bytes()
     assert len(data) == item['bytes'] and sha(data) == item['sha256'] and len(data) <= 16 * 1024 * 1024
-    allowed['/' + item['path']] = data
+    allowed[route] = data
 assert {'/index.html', '/styles.css', '/fixture.js'} <= allowed.keys()
 args.evidence.mkdir()
 results = {'status': 'not_run', 'fixture_ledger_sha256': sha(ledger_bytes), 'chrome_sha256': args.chrome_sha256.lower(), 'playwright': '1.66.0', 'checks': [], 'captures': []}

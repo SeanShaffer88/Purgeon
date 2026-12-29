@@ -40,6 +40,16 @@ all other page requests, and closes the browser/profile. It writes a result JSON
 and synthetic viewport screenshots. This is not a host firewall guarantee. A
 changed browser pin or unsupported sandbox is a failure, not a reason to bypass.
 
+A pure duplicate-ledger regression requires only Python and does not import
+Playwright, read fixture files, build or launch a browser:
+
+```powershell
+python -I -B qa/cleaner-review-browser/test_review_browser.py --self-test-ledger
+```
+
+The full qualification harness refuses Python optimization (`-O`) because it
+uses assertions for admission and test checks.
+
 ## Intended checks
 
 - No scan or review on mount or candidate/category filter; synthetic scan only
