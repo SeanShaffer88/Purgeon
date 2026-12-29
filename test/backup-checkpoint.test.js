@@ -9,14 +9,19 @@ let sequence = 0;
 const checkpointPlans = new Map();
 let checkpointSeq = 0;
 const noState = { programs: [], shared: [] };
-const item = (name, kind = 'file') => ({ kind, path: `C:\\CheckpointTemp\\${name}` });
+const junkLocal = 'C:\\CheckpointLocal';
+const junkRoot = junkLocal + '\\Temp';
+const junkNames = ['first', 'second', 'later-junk'];
+const item = (name, kind = 'file') => kind === 'junk'
+  ? { kind, path: junkRoot + '\\' + name, dir: false }
+  : { kind, path: `C:\\CheckpointTemp\\${name}` };
 async function fixture({ failAt, persistent = false, committed = false, pendingFailure = false, pendingReadDenied = false, firewall = 'GONE' } = {}) {
   const root = `C:\\CheckpointFixture${++sequence}`, files = new Map(), calls = [];
   let manifestWrites = 0;
   setSys({
     ...recoveryLeaseFixture(),
-    info: { dataDir: root, env: { TEMP: 'C:\\CheckpointTemp' } },
-    makeDir: async (path) => { calls.push(['mkdir', path]); }, stat: async (path) => { calls.push(['stat', path]); return null; },
+    info: { dataDir: root, env: { TEMP: junkRoot, LOCALAPPDATA: junkLocal } },
+    makeDir: async (path) => { calls.push(['mkdir', path]); }, stat: async (path) => { calls.push(['stat', path]); return junkNames.some(name => path === junkRoot + '\\' + name) ? { dir: false, size: 10, modified: Date.now() - 3 * 86400000 } : null; },
     readOptionalText: async (path) => { if (pendingReadDenied && path.endsWith('pending.json')) throw Error('Pending read denied'); return files.get(path) ?? null; },
     readText: async (path) => { calls.push(['read', path]); if (!files.has(path)) throw Error('Missing fixture file'); return files.get(path); },
     secretGet: async () => '', secretKeys: async () => [],
@@ -34,7 +39,7 @@ async function fixture({ failAt, persistent = false, committed = false, pendingF
     },
     writeText: async (path, text) => { calls.push(['write', path, text]); files.set(path, text); },
     removePath: async (path) => { calls.push(['remove', path]); files.delete(path); },
-    exists: async () => true, readDir: async () => [], sha256Files: async () => [],
+    exists: async () => true, readDir: async (path) => path === junkRoot ? junkNames.map(name => ({ name, file: true, dir: false, link: false })) : [], sha256Files: async () => [],
     runPS: async (script) => { calls.push(['ps', script]); return firewall; },
     exec: async (path, args) => { calls.push(['exec', path, args]); return { ok: true, stdout: '', stderr: '' }; },
     // Typed registry operations dispatch at execute time; the calls log

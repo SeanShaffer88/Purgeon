@@ -542,7 +542,7 @@ test('live tracking results are translated, filtered and merged with snapshot fi
 test('removeItems applies the pre-delete check and refuses when it cannot run', { skip: process.platform !== 'win32' }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-guard-'));
   await backups.setRoot(root);
-  const target = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-guarded-'));
+  const target = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-guarded-')));
   const trashed = [];
   const state = { programs: [{ key: 'HKLM\\X\\Other', name: 'Other', location: target }], shared: [] };
   const r1 = await backups.removeItems({ title: 't', items: [{ kind: 'dir', path: target }], state, trashItem: async (p) => trashed.push(p) });
@@ -637,7 +637,7 @@ test('an interrupted removal can be rolled back or retained for review', { skip:
 test('files changed since the scan are skipped, and a dry run changes nothing', { skip: process.platform !== 'win32' }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-seen-'));
   await backups.setRoot(root);
-  const target = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-seen-target-'));
+  const target = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-seen-target-')));
   fs.writeFileSync(path.join(target, 'a.txt'), 'a');
   const seen = fs.statSync(target).mtimeMs - 60000; // the scan saw it a minute ago
   const plan = await backups.planRemoval({ items: [{ kind: 'dir', path: target, seen }, { kind: 'dir', path: path.join(target, 'missing') }, { kind: 'dir', path: 'C:\\Windows\\System32' }], state: noState });
