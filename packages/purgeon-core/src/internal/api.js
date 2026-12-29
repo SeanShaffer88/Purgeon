@@ -209,6 +209,8 @@ const handlers = {
       const blocked = policy.blockedBy(await policy.readPolicy(), 'force');
       if (blocked) throw new Error(blocked);
     }
+    const refused = await backups.preflightBlockedFileCleanup(items);
+    if (refused) return { ...refused, restorePoint: { created: false, skipped: true } };
     const rp = await maybeCreateRestorePoint('removal', `Purgeon: before removing ${title}`);
     const stop = newStop('removeItems');
     const result = await backups.removeItems({ title, items, owners, shouldStop: () => stop.stopped });
@@ -355,7 +357,8 @@ const handlers = {
   'junk:scanCancel': () => sys.cancelScans(),
   'junk:scanSystem': () => junk.scanSystem(),
   'junk:cleanSystem': async (ids) => {
-    const rp = await maybeCreateRestorePoint('junk-clean', 'Purgeon: before junk clean-up');
+    // Permanent Windows cleanup is unavailable; no restore point or native work.
+    const rp = { created: false, skipped: true };
     const stop = newStop('cleanSystem');
     const result = await junk.cleanSystem(ids, () => stop.stopped);
     // The result is an array; attach the restore point without breaking it

@@ -9,7 +9,7 @@ import { runPS, runPSJson, psq } from './shell.js';
 import { isProtected, isProtectedKey } from './paths.js';
 import { regSetValueRequest } from './snapshots.js';
 import * as registry from './registry.js';
-import { checkJunkItem } from './junk.js';
+import { checkJunkItem, protectedCleanupReason } from './junk.js';
 import { readState, guardReason } from './safety.js';
 import { readSettings, settingsFile } from './settings.js';
 import { isLegacyMsiDirectory, isMsiFile } from './installers.js';
@@ -313,6 +313,22 @@ const recoveryFor = (item) => {
   return { kind: 'none', detail: 'This operation has no supported undo.' };
 };
 
+// Read-only early refusal for an entirely blocked file request. If any row
+// is not covered here, the ordinary mutation/recovery path remains responsible.
+// Callers must return this result, not re-run a potentially changed request.
+export async function preflightBlockedFileCleanup(items) {
+  if (!Array.isArray(items) || !items.length) return null;
+  const results = [];
+  for (const item of items) {
+    if (!item || !['file', 'dir', 'junk'].includes(item.kind)) return null;
+    const detail = item.kind === 'junk' ? (await checkJunkItem(item)).detail : protectedCleanupReason(item.path);
+    if (!detail) return null;
+    const row = { ...item, ok: false, detail, recovery: recoveryFor(item) };
+    row.outcome = classifyResult(row);
+    results.push(row);
+  }
+  return { backupId: null, results, summary: summarizeResults(results), cancelled: false };
+}
 // What a removal would do, without changing anything: { results } like removeItems, where ok
 // means "would be removed or put back".
 async function planRemoval({ items, owners = [], state, includeImpact = false }) {
@@ -357,7 +373,9 @@ async function planRemoval({ items, owners = [], state, includeImpact = false })
   for (const item of items.filter((i) => i.kind === 'createkey')) log(item, true, (await registry.queryKey(item.path)).ok ? 'Already exists' : 'Would recreate the key');
   for (const item of items.filter((i) => i.kind === 'setvalue')) { const request = regSetValueRequest(item.path, item.name, item.valueType, item.data); log(item, !!request, request ? 'Would put back the earlier value' : 'This value type cannot be written back'); }
   for (const item of items.filter((i) => i.kind === 'dir' || i.kind === 'file')) {
-    if (isLegacyMsiDirectory(item)) log(item, false, legacyMsiDirectoryDetail);
+    const protectedReason = protectedCleanupReason(item.path);
+    if (protectedReason) log(item, false, protectedReason);
+    else if (isLegacyMsiDirectory(item)) log(item, false, legacyMsiDirectoryDetail);
     else if (isProtected(item.path)) log(item, false, 'Protected location, would be skipped');
     else if (!(await sys.exists(item.path))) log(item, true, 'Already gone');
     else if (isMsiFile(item) && !(await confirmedFile(item.path))) log(item, false, msiFileDetail);
@@ -604,6 +622,8 @@ async function removeItemsLocked(leaseToken, { title, items, owners = [], state,
 
   for (const item of items.filter((i) => i.kind === 'dir' || i.kind === 'file')) {
     if (stopNow()) break;
+    const protectedReason = protectedCleanupReason(item.path);
+    if (protectedReason) { log(item, false, protectedReason); continue; }
     if (isLegacyMsiDirectory(item)) {
       log(item, false, legacyMsiDirectoryDetail);
       continue;

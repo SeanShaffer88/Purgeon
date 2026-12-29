@@ -6,6 +6,7 @@ import * as history from '../packages/purgeon-core/src/features/history.js';
 import * as maintenance from '../packages/purgeon-core/src/features/maintenance.js';
 import { api } from '../src/backend/api.js';
 import { createCoverageApiFixture } from './coverage-api-fixture.js';
+import { reviewSavedCleanupPlan, serializeSavedCleanupPlan } from '../packages/purgeon-core/src/internal/saved-cleanup-plans.js';
 
 let f;
 before(async () => { f = await createCoverageApiFixture(); });
@@ -261,4 +262,68 @@ test('real invalid recovery handler and non-Error host failures release admissio
   assert.deepEqual(mutations(), []);
   delete f.control.write;
   assert.equal((await remove([selected])).results[0].ok, true);
+});
+
+test('disabled Windows cleanup is a no-op even with automatic restore points enabled', async () => {
+  f.files.set(f.root + '\\settings.json', JSON.stringify({ createRestorePoints: true }));
+  const result = await api.invoke('junk:cleanSystem', ['winsxs', 'windowsold', 'updatecleanup', 'retaildemo', 'restorepoints']);
+  assert.equal(result.length, 5);
+  assert.ok(result.every(row => !row.ok && row.freed === 0));
+  assert.deepEqual(result.restorePoint, { created: false, skipped: true });
+  assert.equal(f.calls.some(([kind]) => ['restorePoint', 'exec', 'trash'].includes(kind)), false);
+});
+
+test('generic file and dir cleanup cannot bypass protected profile scope via stale or forged items', async () => {
+  f.files.set(f.root + '\\settings.json', JSON.stringify({ createRestorePoints: true }));
+  const local = f.root + '\\Local';
+  const browser = local + '\\Google\\Chrome\\User Data';
+  const chosen = [
+    { kind: 'file', path: browser + '\\Default\\Login Data' },
+    { kind: 'file', path: browser + '\\Default\\Cache\\data_0' },
+    { kind: 'dir', path: browser + '\\Default\\Extensions' },
+    { kind: 'dir', path: local + '\\Google\\Chrome' },
+    { kind: 'file', path: local + '\\Google' },
+    { kind: 'dir', path: local + '\\Packages\\Test_0123456789abc' },
+    { kind: 'file', path: local + '\\Packages\\Test_0123456789abc\\LocalState\\data.db' },
+    { kind: 'dir', path: local + '\\Packages' },
+    { kind: 'file', path: f.root + '\\Roaming\\Mozilla\\Firefox\\Profiles\\profile\\places.sqlite' },
+    { kind: 'file', path: local + '\\Google\\Chrome\\User Data\\Default\\..\\Login Data' },
+    { kind: 'file', path: local + '\\GOOGLE~1\\payload' },
+    { kind: 'junk', dir: false, path: browser + '\\Default\\Web Data' },
+  ];
+  seed(...chosen);
+  const preview = await backups.plan({ items: chosen, owners: [] });
+  assert.equal(preview.results.length, chosen.length);
+  assert.ok(preview.results.every(row => !row.ok));
+  const result = await remove(chosen);
+  assert.equal(result.results.length, chosen.length);
+  assert.ok(result.results.every(row => !row.ok));
+  assert.equal(result.backupId, null);
+  assert.deepEqual(result.restorePoint, { created: false, skipped: true });
+  assert.equal(f.calls.some(([kind]) => ['restorePoint', 'exec', 'trash'].includes(kind)), false);
+  assert.ok(chosen.every(item => f.present.has(item.path)));
+});
+
+test('mixed cleanup only removes the legitimate non-profile leftover and seals recovery', async () => {
+  const selected = item('legitimate');
+  const profile = { kind: 'dir', path: f.root + '\\Local\\Google\\Chrome' };
+  const retained = { kind: 'file', path: f.root + '\\Local\\Packages\\Example_0123456789abc\\LocalState\\save.dat' };
+  seed(selected, profile, retained);
+  const result = await remove([selected, profile, retained]);
+  assert.equal(result.results.find(row => row.path === selected.path).ok, true);
+  assert.ok(result.results.filter(row => row.path !== selected.path).every(row => !row.ok));
+  assert.deepEqual(mutations(), [['trash', selected.path]]);
+  assert.deepEqual(f.manifest(result.backupId).entries.map(row => row.path), [selected.path]);
+  assert.ok(f.present.has(profile.path) && f.present.has(retained.path));
+});
+
+test('a stale saved-plan row matching protected data is blocked by fresh review', async () => {
+  const target = { kind: 'file', path: f.root + '\\Roaming\\Mozilla\\Firefox\\Profiles\\alpha\\places.sqlite' };
+  seed(target);
+  const old = JSON.parse(serializeSavedCleanupPlan({ title: 'old review', results: [{ ...target, ok: true, detail: 'Would move to the Recycle Bin' }] }));
+  const rows = await reviewSavedCleanupPlan(old, [target], { isAllowed: () => true, check: items => backups.plan({ items, owners: [] }) });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'blocked');
+  assert.ok(f.present.has(target.path));
+  assert.equal(mutations().length, 0);
 });

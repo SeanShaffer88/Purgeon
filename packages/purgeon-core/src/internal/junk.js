@@ -1,6 +1,6 @@
 // Conservative cleaner: known direct-file leaves only; permanent Windows cleanup is unavailable.
 // Recovery depends on the exact Recycle Bin copy remaining available; no blanket Undo promise.
-import { sys, env } from './sys.js';
+import { sys, env, homeDir } from './sys.js';
 import * as path from './winpath.js';
 
 const DAY = 24 * 3600 * 1000;
@@ -120,6 +120,30 @@ function ordinaryPath(p) {
 }
 
 const within = (p, parent) => p === parent || p.startsWith(parent + '\\');
+// Generic leftover/recording cleanup must not route around cleaner policy by
+// relabeling a profile as a file or directory. Both ancestor and descendant
+// intersections are blocked regardless of caller-supplied kind. This protects
+// known standard roots, not arbitrary relocated or portable browser profiles.
+function protectedProfileRoots() {
+  const home = homeDir();
+  const bases = [env('LOCALAPPDATA'), env('APPDATA'), ...(home ? ['Local', 'LocalLow', 'Roaming'].map(name => path.join(home, 'AppData', name)) : [])].filter(Boolean);
+  const profiles = [
+    'Google\\Chrome\\User Data', 'Google\\Chrome SxS\\User Data', 'Google\\Chrome Beta\\User Data', 'Google\\Chrome Dev\\User Data',
+    'Microsoft\\Edge\\User Data', 'Microsoft\\Edge SxS\\User Data', 'Microsoft\\Edge Beta\\User Data', 'Microsoft\\Edge Dev\\User Data',
+    'BraveSoftware\\Brave-Browser\\User Data', 'BraveSoftware\\Brave-Browser-Beta\\User Data', 'BraveSoftware\\Brave-Browser-Nightly\\User Data',
+    'Chromium\\User Data', 'Vivaldi\\User Data', 'Mozilla\\Firefox', 'Opera Software', 'Waterfox', 'LibreWolf',
+    'Moonchild Productions\\Pale Moon', 'Zen Browser', 'zen', 'Packages',
+  ];
+  return bases.flatMap(base => profiles.map(profile => ordinaryPath(path.join(base, profile)))).filter(Boolean);
+}
+
+export function protectedCleanupReason(p) {
+  const n = ordinaryPath(p);
+  if (!n) return 'Non-ordinary path or alias, skipped';
+  if (n.slice(3).split('\\').some(part => sensitiveLeaf.test(part))) return 'Protected browser data, skipped';
+  if (protectedProfileRoots().some(root => within(n, root) || within(root, n))) return 'Protected browser profile or retained app data; use only the reviewed cleaner cache route, skipped';
+  return null;
+}
 function safeRule(p) {
   const n = ordinaryPath(p);
   if (!n || sensitiveLeaf.test(path.basename(n))) return null;
