@@ -2,10 +2,37 @@ import { tx } from './backend/i18n.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { cleanupItems } from './backend/junk.js';
 import { formatBytes } from './format.js';
+import { Dialog } from './core-dialog.jsx';
+import { CleanerReviewPanel } from './cleaner-review-panel.jsx';
+import { createCleanerReviewController } from './cleaner-review-controller.js';
+import { createCleanerReviewClient } from './cleaner-review-client.js';
 
 export { formatBytes };
 
 const api = window.api;
+const reviewCategoryStatus = c => c.unavailable ? 'unavailable' : ['complete', 'missing', 'partial', 'canceled'].includes(c.status) ? c.status : 'failed';
+const categoryStatusText = { complete: 'Completed', missing: 'Folder not found', partial: 'Incomplete scan', failed: 'Scan failed', unavailable: 'Unavailable', canceled: 'Cancelled' };
+const categoryCountText = { complete: '{p0} completed', missing: '{p0} missing', partial: '{p0} incomplete', failed: '{p0} failed', unavailable: '{p0} unavailable', canceled: '{p0} cancelled' };
+export function CleanerReviewPreviewDialog({ categories, state, onClose }) {
+  const counts = Object.fromEntries(Object.keys(categoryCountText).map(key => [key, 0]));
+  for (const category of categories) counts[reviewCategoryStatus(category)]++;
+  const summary = Object.keys(counts).filter(key => counts[key]).map(key => tx(categoryCountText[key], { p0: counts[key] })).join(' · ');
+  return (
+    <Dialog title={tx('Cleaner review preview')} width={760} onClose={onClose} buttons={<button type="button" className="primary" data-safe-default onClick={onClose}>{tx('Close review preview')}</button>}>
+      <section aria-label={tx('Scan category status')} style={{ marginBottom: 12 }}>
+        <details>
+          <summary tabIndex={0} style={{ cursor: 'pointer', overflowWrap: 'anywhere' }}><b>{tx('Scan categories')}</b>: {summary || tx('No category results')}</summary>
+          <ul>{categories.map(c => <li key={c.id}>{tx(c.label)}: {tx(categoryStatusText[reviewCategoryStatus(c)])}</li>)}</ul>
+        </details>
+        <p className="muted" style={{ margin: '4px 0 0' }}>{tx('Only completed categories contribute files to this preview.')}</p>
+      </section>
+      {state.phase === 'loading' && <p role="status">{tx('Preparing the review-only file inventory.')}</p>}
+      {state.phase === 'failed' && <p role="alert">{tx('Could not open the current review. Close this preview and scan again. Nothing was cleaned.')}</p>}
+      {state.phase === 'ready' && <CleanerReviewPanel controller={state.controller} />}
+    </Dialog>
+  );
+}
+
 
 // Junk Files: scans the known junk folders and cleans the chosen categories to the Recycle Bin.
 export function JunkView({ filter, admin, onError, onStatus, onClean }) {
@@ -19,11 +46,43 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
   const [scanCancelled, setScanCancelled] = useState(false);
   const [scanError, setScanError] = useState(false);
   const activeRun = useRef(null);
+  const reviewSession = useRef(null);
+  const [reviewState, setReviewState] = useState(null);
+  const discardReviewSession = () => {
+    const session = reviewSession.current;
+    reviewSession.current = null;
+    if (!session) return;
+    if (session.client) session.client.cancelSession();
+    else api.invoke('junk:reviewCancel', session.scope).catch(() => {});
+  };
+  const closeReview = () => { discardReviewSession(); setReviewState(null); };
+  useEffect(() => () => discardReviewSession(), []);
+
+  const openReview = async () => {
+    const run = activeRun.current;
+    const complete = (cats || []).filter(c => !c.unavailable && c.status === 'complete' && c.items.length);
+    const scanId = complete[0]?.scanId;
+    if (!run || run.canceled || !Number.isSafeInteger(scanId) || complete.some(c => c.scanId !== scanId) || reviewSession.current) return;
+    const scope = { requestId: run.requestId, scanId, sessionId: crypto.randomUUID() };
+    const session = { scope, client: null };
+    reviewSession.current = session;
+    setReviewState({ phase: 'loading' });
+    try {
+      const inventory = await api.invoke('junk:reviewInventory', scope);
+      if (reviewSession.current !== session || activeRun.current !== run || run.canceled) return;
+      const client = createCleanerReviewClient({ invoke: api.invoke, scope, inventory });
+      session.client = client;
+      setReviewState({ phase: 'ready', controller: createCleanerReviewController({ store: client, scan: client.scan }) });
+    } catch {
+      if (reviewSession.current === session) { discardReviewSession(); setReviewState({ phase: 'failed' }); }
+    }
+  };
 
   // Scans only ever start from the Scan button (scanRun stays 0 until then);
   // selecting this view never scans by itself.
   useEffect(() => {
     if (scanRun === 0) return;
+    closeReview();
     const run = { requestId: crypto.randomUUID(), canceled: false };
     activeRun.current = run;
     const live = () => activeRun.current === run && !run.canceled;
@@ -50,6 +109,7 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
       .then(c => { if (live()) setSystem(c); })
       .catch(() => { if (live()) setSystem([]); });
     return () => {
+      if (activeRun.current === run) discardReviewSession();
       run.canceled = true;
       api.invoke('junk:scanCancel', { requestId: run.requestId }).catch(() => {});
       if (activeRun.current === run) activeRun.current = null;
@@ -57,6 +117,7 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
   }, [scanRun]);
 
   const cancelScan = () => {
+    closeReview();
     const run = activeRun.current;
     if (run) {
       run.canceled = true;
@@ -123,11 +184,14 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
         <span className="legend">{tx("Temporary files, crash dumps, error reports and caches that Windows and programs recreate when needed. The registry is not touched.")}</span>
         <span className="debloat-actions">
           <button className="btn" onClick={() => setScanRun(n => n + 1)}>{tx("Scan Again")}</button>
+          <button type="button" className="btn" disabled={!(cats || []).some(c => !c.unavailable && c.status === 'complete' && c.items.length) || !!reviewState} onClick={openReview}>{tx('Review files (preview)')}</button>
           <button className="restart-explorer" disabled={!count && !sysPicked.length} onClick={() => { const items = cleanupItems(picked); if (items.length !== count) { onError("Cleaner scan changed. Scan again before cleaning."); return; } onClean(items, picked, total, sysPicked); }}>{tx("Clean ")}{count ? `${formatBytes(total)}` : tx("Selected")}
             {sysPicked.length ? tx(" + {p0} Windows clean-up{p1}", { p0: (sysPicked.length), p1: (sysPicked.length === 1 ? '' : 's') }) : ''}
           </button>
         </span>
       </div>
+      <p className="muted">{tx('Review files is a read-only preview. The existing Clean action is separate and unchanged.')}</p>
+      {reviewState && <CleanerReviewPreviewDialog categories={cats || []} state={reviewState} onClose={closeReview} />}
       {shown.length === 0 && <div className="list-empty">{tx("No categories match.")}</div>}
       <section className="tweak-group">
         {shown.map((c) => {

@@ -22,6 +22,7 @@ import { traceStartup, traceTask } from './persistence-trace.js';
 import * as history from './history.js';
 import * as snapshots from './snapshots.js';
 import * as junk from './junk.js';
+import { createCleanerReviewService } from './cleaner-review-service.js';
 import * as groups from './groups.js';
 import * as installers from './installers.js';
 import * as safety from './safety.js';
@@ -102,6 +103,8 @@ let confirmUI = null;
 // fresh stop flag, the matching cancel request flips it, and the operation
 // polls it between steps.
 let cleanerRun = null;
+const cleanerReview = createCleanerReviewService({ capture: junk.captureCleanerReview,
+  currentScope: (requestId, scanId) => cleanerRun?.requestId === requestId && !cleanerRun.canceled && cleanerRun.token === scanId });
 const opStops = { measure: null, removeItems: null, cleanSystem: null, diskMap: null, diskScan: null, eraseRun: null, orphanScan: null, restoreRun: null, gamesLoad: null, graphLoad: null, verifyRun: null, healthRun: null };
 const newStop = (name) => (opStops[name] = { stopped: false });
 const stopOp = (name) => {
@@ -354,6 +357,7 @@ const handlers = {
   'junk:scan': async (arg = {}) => {
     const requestId = arg?.requestId ?? crypto.randomUUID();
     if (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(requestId)) throw new Error('Invalid Cleaner scan request');
+    cleanerReview.invalidate();
     const previous = cleanerRun;
     const run = { requestId, canceled: false, token: null };
     cleanerRun = run;
@@ -371,11 +375,18 @@ const handlers = {
   'junk:scanCancel': async ({ requestId } = {}) => {
     const run = cleanerRun;
     if (!run || run.requestId !== requestId) return false;
+    cleanerReview.invalidate();
     run.canceled = true;
     if (!run.token) return true;
     junk.invalidateScan(run.token);
     return sys.cancelScans(run.token);
-  },  'junk:scanSystem': () => junk.scanSystem(),
+  },
+  'junk:reviewInventory': request => cleanerReview.inventory(request),
+  'junk:reviewPrepare': request => cleanerReview.prepare(request),
+  'junk:reviewDiscard': request => cleanerReview.discard(request),
+  'junk:reviewCancel': request => cleanerReview.cancel(request),
+  'junk:reviewAcknowledge': request => cleanerReview.acknowledge(request),
+  'junk:scanSystem': () => junk.scanSystem(),
   'junk:cleanSystem': async (ids) => {
     // Permanent Windows cleanup is unavailable; no restore point or native work.
     const rp = { created: false, skipped: true };
@@ -1012,7 +1023,7 @@ backups:list backups:plan backups:forecast backups:interrupted backups:verifyPac
 log:open shared:components erase:pick erase:collect policy:get
 duplicates:pick duplicates:scan programs:duplicates selfhealth:check
 games:list graph:graph graph:program snapshots:list snapshots:compare
-junk:scan junk:scanSystem drivers:list drivers:advisor drivers:candidates drivers:recovery
+junk:scan junk:scanSystem junk:reviewInventory junk:reviewPrepare junk:reviewDiscard junk:reviewCancel junk:reviewAcknowledge drivers:list drivers:advisor drivers:candidates drivers:recovery
 programs:insights programs:sizeHistory files:signatures security:verifySignature
 owners:who owners:pick orphans:scan winget:available winget:upgrades winget:find
 archive:list running:bootImpact running:inbound maintenance:status maintenance:preview
