@@ -22,11 +22,10 @@ const module = { exports: {} };
 Function('require', 'module', 'exports', 'window', output)(id => {
   if (id === 'react') return React;
   if (id === 'react/jsx-runtime') return jsxRuntime;
-  if (id === './backend/i18n.js') return { tx: text => text };
   if (id.endsWith('/cleaner-review-plan.js')) return { REVIEW_LIMITS };
   throw new Error(`Unexpected fixture dependency ${id}`);
 }, module, module.exports, { api: { invoke() { throw new Error('No native operation'); } } });
-const render = controller => renderToStaticMarkup(React.createElement(module.exports.CleanerReviewPanel, { controller }));
+const render = (controller, translate) => renderToStaticMarkup(React.createElement(module.exports.CleanerReviewPanel, { controller, translate }));
 function fixture(count = 22) {
   const policy = { ruleRevision: 'a'.repeat(64), exclusionRevision: 'b'.repeat(64) };
   const store = createCleanerReviewStore({ policy, now: () => 10 });
@@ -70,4 +69,41 @@ test('cancelled review actual markup offers no approval and no removal action', 
   assert.match(render(f.controller), /Preparing the exact selected-file review/);
   f.controller.cancel(); await pending;
   const html = render(f.controller); assert.match(html, /Review cancelled\. Nothing was cleaned/); assert.doesNotMatch(html, /Mark review complete|Review selected files/);
+});
+
+test('translation adapter receives only literal templates; exact values are interpolated locally and may be reordered', () => {
+  const f = fixture(2); f.controller.toggle(f.scan.rows[0].id);
+  const received = [];
+  const html = render(f.controller, message => {
+    received.push(message);
+    if (message === 'Cleaner file review') return 'Fixture translation';
+    if (message === '{p0}–{p1} of {p2}') return '{p2} total; {p0} through {p1}';
+    if (message === 'Select file: {p0}') return '{p0} — select';
+    return message;
+  });
+  assert.match(html, /Fixture translation/);
+  assert.match(html, /2 total; 1 through 2/);
+  assert.match(html, /aria-label="C:\\Fixture\\000&amp;\.tmp — select"/);
+  assert.match(html, /1 selected files/);
+  assert.ok(received.includes('Select file: {p0}'));
+  assert.ok(received.every(message => !message.includes('C:\\Fixture') && !message.includes('000&.tmp')));
+});
+
+test('broken translation placeholders, blank/nonstring values or thrown adapter preserve exact source text', () => {
+  const f = fixture(1); f.controller.toggle(f.scan.rows[0].id);
+  const html = render(f.controller, message => {
+    if (message === 'Select file: {p0}') return 'select';
+    if (message === '{p0} selected files') return '{p0} {p0} selected';
+    if (message === '{p0} logical bytes') return 'wrong {p1}';
+    if (message === 'Cleaner file review') return '';
+    if (message === 'Logical size') return null;
+    if (message === 'Review selected files') throw new Error('Translation unavailable');
+    return message;
+  });
+  assert.match(html, /Cleaner file review/);
+  assert.match(html, /aria-label="Select file: C:\\Fixture\\000&amp;\.tmp"/);
+  assert.match(html, /1 selected files/);
+  assert.match(html, /1 logical bytes/);
+  assert.match(html, /Logical size/);
+  assert.match(html, /Review selected files/);
 });

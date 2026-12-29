@@ -131,3 +131,13 @@ Run `node --test test/cleaner-review-controller.test.js` and, with the project's
 locked dependencies installed, `node --test test/cleaner-review-panel-render.test.js`.
 No production imports or routing are added. Native qualification, actual
 controller lifecycle integration and the full release/coverage gates remain open.
+
+The isolated panel defaults to English literal templates without importing the
+application i18n/settings/native layers. A future integration may explicitly
+supply a trusted local `translate(message)` function as a panel prop. It receives
+literal templates only, never review paths, counts or other dynamic values. The
+panel interpolates values locally, permits reordered placeholders and falls back
+to the source template if translation is blank, unavailable, or loses, duplicates
+or changes a required placeholder. This is not a production translation or
+localization qualification. The real React static fixture does not replace or
+load the backend i18n module, and tests template-only receipt and fallback.
