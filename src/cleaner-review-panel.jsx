@@ -37,6 +37,7 @@ function Rows({ page, selectedIds, onToggle, tx }) {
 }
 const messages = {
   preparing: 'Preparing the exact selected-file review. Nothing is being cleaned.',
+  acknowledging: 'Recording the review only. Nothing is being cleaned.',
   acknowledged: 'Review marked complete. Nothing was cleaned and no cleanup permission was granted.',
   expired: 'This review expired. Prepare a fresh review before marking it complete.',
   failed: 'Could not prepare the review. Nothing was cleaned.',
@@ -55,7 +56,7 @@ export function CleanerReviewPanel({ controller, translate }) {
   return <section className="saved-plan" aria-labelledby={titleId}>
     <h3 id={titleId}>{tx('Cleaner file review')}</h3>
     <p className="impact-note">{tx('Review only. Cleanup is unavailable in this preview. No files will be moved or deleted.')}</p>
-    {(phase === 'selection' || phase === 'preparing' || phase === 'ready') && <p role="status">
+    {(phase === 'selection' || phase === 'preparing' || phase === 'ready' || phase === 'acknowledging') && <p role="status">
       <b>{tx('{p0} selected files', selectedCount)}</b> · {tx('{p0} logical bytes', selectedBytes.toLocaleString())} · {tx('{p0} selected files hidden by the filter', hiddenSelectedCount)}
     </p>}
     {phase === 'selection' && <>
@@ -71,8 +72,8 @@ export function CleanerReviewPanel({ controller, translate }) {
         <button type="button" className="primary" data-safe-default onClick={controller.cancel}>{tx('Cancel')}</button>
       </div>
     </>}
-    {phase === 'preparing' && <>
-      <p role="status">{tx(messages.preparing)}</p>
+    {(phase === 'preparing' || phase === 'acknowledging') && <>
+      <p role="status">{tx(messages[phase])}</p>
       <button type="button" className="primary" data-safe-default onClick={controller.cancel}>{tx('Cancel review')}</button>
     </>}
     {phase === 'ready' && <>
@@ -86,7 +87,7 @@ export function CleanerReviewPanel({ controller, translate }) {
         <button type="button" className="primary" data-safe-default onClick={controller.cancel}>{tx('Cancel review')}</button>
       </div>
     </>}
-    {Object.hasOwn(messages, phase) && phase !== 'preparing' && <>
+    {Object.hasOwn(messages, phase) && phase !== 'preparing' && phase !== 'acknowledging' && <>
       <p role={phase === 'failed' || phase === 'invalidated' || phase === 'expired' ? 'alert' : 'status'}>{tx(messages[phase])}</p>
       {phase !== 'invalidated' && <button type="button" onClick={controller.returnToSelection}>{tx('Back to selection')}</button>}
       {phase === 'invalidated' && <p className="muted">{tx('A new verified scan is needed before selection can continue.')}</p>}

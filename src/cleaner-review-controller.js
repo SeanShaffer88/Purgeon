@@ -86,11 +86,21 @@ export function createCleanerReviewController({ store, scan, now = () => perform
   function acknowledge() {
     if (!snapshot.canAcknowledge) return;
     if (currentTime() >= review.expiresAt) { expire(); return; }
+    const ticket = epoch;
+    const rejected = () => { if (epoch === ticket) { discard(); phase = 'invalidated'; publish(); } };
+    const accepted = result => {
+      if (epoch !== ticket) return;
+      if (result?.executionAuthorized !== false || result.reviewOnly !== true || result.status !== 'reviewed') { rejected(); return; }
+      discard(); receipt = result; phase = 'acknowledged'; publish();
+    };
     try {
       const result = owner.acknowledgeReview({ scanId: review.scanId, token: review.token, reviewDigest: review.reviewDigest });
-      if (result.executionAuthorized !== false || result.reviewOnly !== true || result.status !== 'reviewed') throw new Error('Not a review-only receipt');
-      discard(); receipt = result; phase = 'acknowledged'; publish();
-    } catch { discard(); phase = 'invalidated'; publish(); }
+      if (result && typeof result.then === 'function') {
+        phase = 'acknowledging'; publish();
+        return Promise.resolve(result).then(accepted, rejected);
+      }
+      accepted(result);
+    } catch { rejected(); }
   }
   function cancel() { discard(); phase = 'cancelled'; chosen = new Set(); publish(); }
   function subscribe(listener) {

@@ -182,3 +182,34 @@ create a new review session from that same scan. A fresh valid scan is required.
 Mixed complete/incomplete categories still review complete rows only; incomplete
 rows are never issued IDs. A delayed old interactive request cancellation cannot
 cancel a newer uniquely identified scan or review session.
+
+## Desktop preview mount (integration candidate)
+
+The explicitly requested **Review files (preview)** action in the existing Cleaner
+view opens the bounded review-only panel after a completed scan. It does not scan
+on view entry or filter changes. The existing Clean action is visibly separate
+and unchanged; this preview does not claim to gate it. The modal retains typed
+missing, incomplete, failed, canceled and unavailable category states and always
+has an explicit Close action. Existing modal isolation and safe default focus are
+used; keyboard traversal and focus restoration still require actual browser or
+native acceptance.
+
+The renderer client projects only issued inventory rows and sends selected IDs,
+not paths or sizes. It independently compares returned ordered rows, counts,
+logical bytes, policy, exact session/attempt and digest against the selection
+snapshot. A mismatched DTO is refused and the attempted review discarded. The
+acknowledgement may be asynchronous; it has a distinct waiting state and stale
+or canceled replies cannot restore a closed review. The backend shares the
+WebView monotonic clock in this implementation. A future native route must use
+its own clock and an explicit remaining-lifetime contract, not compare unrelated
+monotonic timestamps. The adapter sends best-effort exact scoped cancellation on
+session close or unmount; the backend also checks scope and expiry independently.
+
+Focused tests include the real private core handlers with a synthetic native
+scan adapter, policy loss, complete/partial selection, deferred cancellation,
+backend-issued client DTO tampering, and late acknowledgement. Actual React SSR
+checks the panel and the Cleaner preview modal's typed category states using
+inert dependencies; the existing shared modal and React lifecycle still need
+real interaction qualification. No file is moved, no native execute route is
+added and no generic operation is granted by the preview. The full release and
+coverage gates are not satisfied by these focused checks.
