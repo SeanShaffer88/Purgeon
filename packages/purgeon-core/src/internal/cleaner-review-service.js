@@ -67,7 +67,8 @@ export function createCleanerReviewService({ capture, currentScope }) {
       if (!live(session) || session.attempt !== attempt) invalid();
       return Object.freeze({ ...scope, reviewRequestId, ...review });
     } catch (error) {
-      if (active === session && session.attempt === attempt) { session.attempt = null; session.store.discardReview(); }
+      if (active === session && !live(session)) close();
+      else if (active === session && session.attempt === attempt) { session.attempt = null; session.store.discardReview(); }
       throw error;
     }
   }

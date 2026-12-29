@@ -329,13 +329,16 @@ export function scan(now = Date.now(), options = {}) {
 // This is complete scan membership only, not fresh native file identity.
 export function captureCleanerReview(scanId) {
   const observed = current;
-  const isCurrent = () => observed !== null && current === observed && observed.scanId === scanId
-    && observed.reviewPolicy !== null && readReviewPolicy() === observed.reviewPolicy;
+  const isCurrent = () => {
+    if (observed === null || current !== observed || observed.scanId !== scanId || observed.reviewPolicy === null) return false;
+    if (readReviewPolicy() !== observed.reviewPolicy) { observed.reviewPolicy = null; return false; }
+    return true;
+  };
   if (!safeId(scanId) || !isCurrent()) throw new Error('Current Cleaner review scan unavailable');
   const candidates = [];
   for (const item of observed.items.values()) {
     const rule = safeRule(item.path);
-    if (!rule || rule.id !== item.categoryId || (rule.minAge && Date.now() - item.newest < rule.minAge)) throw new Error('Cleaner review rules changed');
+    if (!rule || rule.id !== item.categoryId || (rule.minAge && Date.now() - item.newest < rule.minAge)) { observed.reviewPolicy = null; throw new Error('Cleaner review rules changed'); }
     candidates.push(Object.freeze({ categoryId: rule.id, path: item.path, bytes: item.bytes, newest: item.newest }));
   }
   return Object.freeze({ scanId, ruleProjection: observed.reviewPolicy, exclusionProjection: '{"schema":1,"customExclusions":false}',

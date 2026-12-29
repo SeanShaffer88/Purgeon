@@ -50,9 +50,9 @@ test('scope/current policy loss and mismatched confirmation cannot acknowledge o
   await assert.rejects(f.service.prepare({ ...b, selectedIds: [inv.rows[0].id] }), /stale/);
 });
 const temp = 'C:\\Fixture\\Local\\Temp';
-function host() {
-  setSys({ info: { env: { LOCALAPPDATA: 'C:\\Fixture\\Local', APPDATA: 'C:\\Fixture\\Roaming', ProgramData: 'C:\\Fixture\\ProgramData', SystemRoot: 'C:\\Windows' }, dataDir: 'C:\\Fixture\\Data' },
-    ...junkScanFixture(async root => root === temp ? [{ path: temp + '\\keep.tmp', bytes: 42, newest: leaf.newest, dir: false }] : { status: 'missing', reason: 'missingRoot', visited: 0, entries: [] }) });
+function host(local = 'C:\\Fixture\\Local', reader) {
+  setSys({ info: { env: { LOCALAPPDATA: local, APPDATA: 'C:\\Fixture\\Roaming', ProgramData: 'C:\\Fixture\\ProgramData', SystemRoot: 'C:\\Windows' }, dataDir: 'C:\\Fixture\\Data' },
+    ...junkScanFixture(async root => reader ? reader(root) : root === temp ? [{ path: temp + '\\keep.tmp', bytes: 42, newest: leaf.newest, dir: false }] : { status: 'missing', reason: 'missingRoot', visited: 0, entries: [] }) });
 }
 test('actual private handlers issue only complete private scan members and never use renderer-mutated scan rows', async () => {
   host(); const requestId = 'actual-1'; const cats = await __handlers['junk:scan']({ requestId });
@@ -76,4 +76,34 @@ test('actual scan cancellation rejects pending issue and old scope', async () =>
   const scanId = cats.find(c => c.id === 'usertemp').scanId; const context = { requestId, scanId, sessionId: 'cancelled-review' };
   const opening = __handlers['junk:reviewInventory'](context); await __handlers['junk:scanCancel']({ requestId }); await assert.rejects(opening, /stale/);
   await assert.rejects(__handlers['junk:reviewInventory'](context), /stale/);
+});
+
+test('mixed complete/partial observation admits only complete rows; observed policy loss cannot revive same scan', async () => {
+  host('C:\\Fixture\\Local', root => root === temp ? [{ path: temp + '\\keep.tmp', bytes: 42, newest: leaf.newest, dir: false }] : root.endsWith('CrashDumps') ? { status: 'partial', reason: 'entryReadFailed', visited: 1, entries: [] } : { status: 'missing', reason: 'missingRoot', visited: 0, entries: [] });
+  const requestId = 'actual-mixed'; const cats = await __handlers['junk:scan']({ requestId });
+  const complete = cats.find(c => c.id === 'usertemp'), partial = cats.find(c => c.id === 'dumps');
+  assert.equal(complete.status, 'complete'); assert.equal(partial.status, 'partial');
+  const context = { requestId, scanId: complete.scanId, sessionId: 'mixed' };
+  const inv = await __handlers['junk:reviewInventory'](context);
+  assert.deepEqual(inv.rows.map(row => row.categoryId), ['usertemp']);
+  host('C:\\Changed\\Local');
+  await assert.rejects(__handlers['junk:reviewPrepare']({ ...context, reviewRequestId: 'changed', selectedIds: [inv.rows[0].id] }), /stale/);
+  host();
+  await assert.rejects(__handlers['junk:reviewInventory']({ ...context, sessionId: 'new-session' }), /unavailable|stale/);
+  const fresh = await __handlers['junk:scan']({ requestId: 'actual-fresh' });
+  const next = await __handlers['junk:reviewInventory']({ requestId: 'actual-fresh', scanId: fresh.find(c => c.id === 'usertemp').scanId, sessionId: 'fresh-session' });
+  assert.equal(next.rows.length, 1);
+});
+
+test('old interactive scan cancel cannot invalidate newer uniquely requested review', async () => {
+  host(); const first = await __handlers['junk:scan']({ requestId: 'older' });
+  const oldScope = { requestId: 'older', scanId: first.find(c => c.id === 'usertemp').scanId, sessionId: 'older-session' };
+  await __handlers['junk:reviewInventory'](oldScope);
+  const second = await __handlers['junk:scan']({ requestId: 'newer' });
+  const next = { requestId: 'newer', scanId: second.find(c => c.id === 'usertemp').scanId, sessionId: 'newer-session' };
+  const issued = await __handlers['junk:reviewInventory'](next);
+  assert.equal(await __handlers['junk:scanCancel']({ requestId: 'older' }), false);
+  assert.equal(__handlers['junk:reviewCancel'](oldScope), false);
+  const review = await __handlers['junk:reviewPrepare']({ ...next, reviewRequestId: 'fresh', selectedIds: [issued.rows[0].id] });
+  assert.equal(review.reviewOnly, true);
 });

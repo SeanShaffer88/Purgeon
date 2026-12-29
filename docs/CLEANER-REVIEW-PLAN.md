@@ -175,3 +175,10 @@ preview. Do not interpret this source change as disabling or qualifying it.
 Native same-object evidence, recovery and the coordinated legacy transition
 remain separate gates. The new private handler tests require the normal project
 qualification before any release; this does not alter existing required tests.
+
+An observed policy mismatch latches the review inventory unavailable for that
+scan: restoring the earlier policy values cannot revive a refused review or
+create a new review session from that same scan. A fresh valid scan is required.
+Mixed complete/incomplete categories still review complete rows only; incomplete
+rows are never issued IDs. A delayed old interactive request cancellation cannot
+cancel a newer uniquely identified scan or review session.
