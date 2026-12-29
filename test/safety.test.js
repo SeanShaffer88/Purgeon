@@ -310,40 +310,46 @@ async function withEnv(vars, fn) {
 }
 
 test('junk cleanup is limited to the contents of the known junk folders', { skip: process.platform !== 'win32' }, async () => {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-junk-'));
-  await withEnv({ TEMP: temp, SystemRoot: 'C:\\Windows', LOCALAPPDATA: 'C:\\Users\\x\\AppData\\Local' }, () => {
+  const local = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-junk-')));
+  const temp = path.join(local, 'Temp');
+  fs.mkdirSync(temp);
+  await withEnv({ TEMP: temp, SystemRoot: 'C:\\Windows', LOCALAPPDATA: local }, () => {
     assert.equal(junk.isJunkPath(path.join(temp, 'old.tmp')), true);
-    assert.equal(junk.isJunkPath(path.join(temp, 'sub', 'deep.log')), true);
+    assert.equal(junk.isJunkPath(path.join(temp, 'sub', 'deep.log')), false);
     assert.equal(junk.isJunkPath(temp), false, 'never the junk folder itself');
     assert.equal(junk.isJunkPath(path.join(temp, '..', 'Documents')), false, 'no climbing out with ..');
     assert.equal(junk.isJunkPath('C:\\Windows\\System32\\drivers\\etc\\hosts'), false);
-    assert.equal(junk.isJunkPath('C:\\Windows\\Temp\\x.tmp'), true);
-    assert.equal(junk.isJunkPath('C:\\Windows\\MEMORY.DMP'), true);
+    assert.equal(junk.isJunkPath('C:\\Windows\\Temp\\x.tmp'), false);
+    assert.equal(junk.isJunkPath('C:\\Windows\\MEMORY.DMP'), false);
     assert.equal(junk.isJunkPath('C:\\Windows\\notepad.exe'), false);
-    assert.equal(junk.isJunkPath('C:\\Users\\x\\AppData\\Local\\Microsoft\\Windows\\Explorer\\thumbcache_96.db'), true);
+    assert.equal(junk.isJunkPath(path.join(local, 'Microsoft', 'Windows', 'Explorer', 'thumbcache_96.db')), true);
     assert.equal(junk.isJunkPath('relative\\path'), false);
   });
-  fs.rmSync(temp, { recursive: true, force: true });
+  fs.rmSync(local, { recursive: true, force: true });
 });
 
-test('junk scan keeps recently used temp items and reports sizes', async () => {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-junk-'));
+test('junk scan keeps recently used temporary files and all whole folders', async () => {
+  const local = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-junk-')));
+  const temp = path.join(local, 'Temp');
+  fs.mkdirSync(temp);
   const old = path.join(temp, 'old-folder');
+  const leaf = path.join(temp, 'old.tmp');
   fs.mkdirSync(old);
   fs.writeFileSync(path.join(old, 'a.bin'), Buffer.alloc(1000));
+  fs.writeFileSync(leaf, Buffer.alloc(1000));
   fs.writeFileSync(path.join(temp, 'fresh.tmp'), 'x');
   const past = new Date(Date.now() - 3 * 86400000);
   fs.utimesSync(path.join(old, 'a.bin'), past, past);
   fs.utimesSync(old, past, past);
-  const cats = await withEnv({ TEMP: temp, SystemRoot: path.join(temp, 'nowin'), LOCALAPPDATA: path.join(temp, 'nolocal'), ProgramData: path.join(temp, 'nodata') }, () => junk.scan());
+  fs.utimesSync(leaf, past, past);
+  const cats = await withEnv({ TEMP: temp, SystemRoot: path.join(temp, 'nowin'), LOCALAPPDATA: local, ProgramData: path.join(temp, 'nodata') }, () => junk.scan());
   const t = cats.find((c) => c.id === 'usertemp');
-  assert.deepEqual(t.items.map((i) => path.basename(i.path)), ['old-folder']);
+  assert.deepEqual(t.items.map((i) => path.basename(i.path)), ['old.tmp']);
   assert.equal(t.bytes, 1000);
-  const items = junk.cleanupItems([t]);
+  const items = await withEnv({ TEMP: temp, LOCALAPPDATA: local }, () => junk.cleanupItems([t]));
   assert.deepEqual(items.map((i) => i.kind), ['junk']);
-  fs.rmSync(temp, { recursive: true, force: true });
+  fs.rmSync(local, { recursive: true, force: true });
 });
-
 test('removeItems refuses junk items outside the junk folders', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-bk-'));
   await backups.setRoot(root);
@@ -359,6 +365,38 @@ test('removeItems refuses junk items outside the junk folders', async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+test('junk dry run and apply refuse forged directories, protected data and newly changed age', { skip: process.platform !== 'win32' }, async () => {
+  const local = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-contained-')));
+  const temp = path.join(local, 'Temp');
+  const backupsRoot = path.join(local, 'Backups');
+  const profile = path.join(local, 'Google', 'Chrome', 'User Data', 'Default');
+  fs.mkdirSync(temp, { recursive: true });
+  fs.mkdirSync(profile, { recursive: true });
+  const directory = path.join(temp, 'folder');
+  fs.mkdirSync(directory);
+  const recent = path.join(temp, 'recent.tmp');
+  const protectedFile = path.join(profile, 'Login Data');
+  fs.writeFileSync(recent, 'synthetic recent');
+  fs.writeFileSync(protectedFile, 'synthetic protected');
+  await backups.setRoot(backupsRoot);
+  const items = [directory, recent, protectedFile].map(p => ({ kind: 'junk', path: p, dir: false }));
+  const trashed = [];
+  try {
+    await withEnv({ LOCALAPPDATA: local }, async () => {
+      const preview = await backups.planRemoval({ items });
+      assert.equal(preview.results.length, 3);
+      assert.ok(preview.results.every(r => !r.ok));
+      const applied = await backups.removeItems({ title: 'synthetic containment', items, trashItem: async p => trashed.push(p) });
+      assert.equal(applied.results.length, 3);
+      assert.ok(applied.results.every(r => !r.ok));
+      assert.equal(applied.backupId, null);
+    });
+    assert.deepEqual(trashed, []);
+    assert.equal(fs.readFileSync(recent, 'utf8'), 'synthetic recent');
+    assert.equal(fs.readFileSync(protectedFile, 'utf8'), 'synthetic protected');
+    assert.equal(fs.statSync(directory).isDirectory(), true);
+  } finally { fs.rmSync(local, { recursive: true, force: true }); }
+});
 test('groups can be set, cleared and put back', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sweep-groups-'));
   await groups.setRoot(dir);

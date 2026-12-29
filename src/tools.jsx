@@ -190,7 +190,7 @@ export function MaintenanceDialog({ settings, categories, status, onSave, onRunN
       <div className="maintenance-junk">
         {categories.map((c) => (
           <label key={c.id} className="check-row">
-            <input type="checkbox" checked={m.junk.includes(c.id)} disabled={previewBusy} onChange={() => toggleJunk(c.id)} /> {tx(c.label)}
+            <input type="checkbox" checked={!c.unavailable && m.junk.includes(c.id)} disabled={previewBusy || c.unavailable} onChange={() => toggleJunk(c.id)} /> {tx(c.label)} {c.unavailable && tx("(Unavailable)")}
           </label>
         ))}
       </div>
@@ -202,6 +202,7 @@ export function MaintenanceDialog({ settings, categories, status, onSave, onRunN
         <section aria-label={tx("Maintenance preview")} aria-live="polite" style={{ borderTop: '1px solid var(--line)', marginTop: 12, paddingTop: 10 }}>
           <h3>{tx("Preview only · nothing changed")}</h3>
           <p>{tx(preview.snapshot?.detail || '')}</p>
+          {!!preview.unavailableCategories?.length && <p role="status">{tx("Unavailable categories:")} {preview.unavailableCategories.map(c => c.label).join(', ')}</p>}
           <p>{tx("Would recycle {p0}; permanently prune {p1}; already gone {p2}; skipped {p3}; failed {p4}; uncertain {p5}.", {
             p0: preview.summary?.wouldRecycle || 0,
             p1: preview.summary?.wouldPrune || 0,

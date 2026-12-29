@@ -15,10 +15,11 @@ function host({ failSnapshot = false, cancelSnapshot = false, listJunk = async (
   }
   setSys({
     ...recoveryLeaseFixture(),
-    info: { dataDir: 'C:\\PurgeonData', env: { TEMP: 'C:\\MaintenanceSafety\\temp' } },
+    info: { dataDir: 'C:\\PurgeonData', env: { TEMP: 'C:\\MaintenanceSafety\\Temp', LOCALAPPDATA: 'C:\\MaintenanceSafety' } },
     makeDir: async () => {},
     readDir: async (path) => {
       calls.push(['readDir', path]);
+      if (path === 'C:\\MaintenanceSafety\\Temp') return [{ name: 'old.tmp', dir: false, file: true, link: false }];
       if (path === backupRoot) return backupManifests.map(({ id }) => ({ name: id, dir: true, file: false, link: false }));
       const match = backupManifests.find(({ id }) => path === `${backupRoot}\\${id}`);
       return match ? [{ name: 'manifest.json', dir: false, file: true, link: false }] : [];
@@ -73,9 +74,9 @@ test('cancelled requested snapshot also skips cleanup and pruning', async () => 
 });
 
 test('maintenance preview shows selected junk and recovery without side effects', async () => {
-  const temp = 'C:\\MaintenanceSafety\\temp\\old.tmp';
+  const temp = 'C:\\MaintenanceSafety\\Temp\\old.tmp';
   const f = host({
-    listJunk: async (root) => root === 'C:\\MaintenanceSafety\\temp'
+    listJunk: async (root) => root === 'C:\\MaintenanceSafety\\Temp'
       ? [{ path: temp, dir: false, bytes: 12, newest: Date.now() - 3 * 86400000 }]
       : [],
   });
@@ -138,4 +139,18 @@ test('maintenance reports failed pruning as uncertain rather than removed', asyn
   assert.ok(result.lines.some((line) => /pruning outcome could not be confirmed/.test(line)));
   assert.ok(result.results.some((row) => row.path === 'Backup limits' && row.ok === false && row.uncertain));
   assert.ok(f.files.has(`${f.backupRoot}\\older\\manifest.json`));
+});
+
+test('legacy browser, Store-data and protected Windows categories stay unavailable in unattended maintenance', async () => {
+  const f = host();
+  await prepare();
+  const categories = ['chrome-cookies', 'edge-cookies', 'firefox-cookies', 'appdata', 'wintemp', 'update', 'delivery'];
+  const settings = { snapshot: false, junk: categories };
+  const preview = await maintenance.preview(settings);
+  assert.deepEqual(new Set(preview.unavailableCategories.map(c => c.id)), new Set(categories));
+  assert.equal(preview.summary.wouldRecycle, 0);
+  const applied = await maintenance.run(settings);
+  assert.ok(applied.lines.some(line => line.includes('Junk categories unavailable:')));
+  assert.equal(f.calls.some(([kind]) => kind === 'trash'), false);
+  assert.equal(applied.summary.removed, 0);
 });

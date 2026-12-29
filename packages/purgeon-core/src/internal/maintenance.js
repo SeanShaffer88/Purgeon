@@ -50,7 +50,10 @@ export async function run(settings, limits = {}) {
   } else {
     const wanted = (m.junk || []).filter((id) => junk.CATEGORIES.some((c) => c.id === id));
     if (wanted.length) {
-      const cats = (await junk.scan()).filter((c) => wanted.includes(c.id) && c.items.length);
+      const scanned = (await junk.scan()).filter(c => wanted.includes(c.id));
+      const unavailable = scanned.filter(c => c.unavailable);
+      if (unavailable.length) lines.push(`Junk categories unavailable: ${unavailable.map(c => c.label).join(', ')}.`);
+      const cats = scanned.filter(c => !c.unavailable && c.items.length);
       if (cats.length) {
         const bytes = cats.reduce((n, c) => n + c.bytes, 0);
         const title = `Weekly maintenance junk (${cats.map((c) => c.label).join(', ')})`;
@@ -58,7 +61,7 @@ export async function run(settings, limits = {}) {
         operationResults.push(...cleanupResults);
         lines.push(`Junk files: removed ${cleanupSummary?.removed ?? cleanupResults.filter((r) => r.ok && !/already gone/i.test(r.detail)).length}, already gone ${cleanupSummary?.alreadyGone ?? 0}, skipped ${cleanupSummary?.skipped ?? 0}, failed ${cleanupSummary?.failed ?? 0}, uncertain ${cleanupSummary?.uncertain ?? 0} (about ${fmt(bytes)} selected).`);
         if (backupId) await history.record({ type: 'Removal', title: `Removed items: ${title}`, detail: `Recovery Package ${backupId}`, undo: { channel: 'backups:restore', arg: backupId } });
-      } else lines.push('Junk files: nothing to clean.');
+      } else lines.push('Junk files: no eligible files found.');
     }
   }
   if (m.health) {
@@ -100,7 +103,9 @@ export async function run(settings, limits = {}) {
 export async function preview(settings, limits = {}) {
   const m = { ...DEFAULTS, ...settings };
   const wanted = new Set((m.junk || []).filter((id) => junk.CATEGORIES.some((category) => category.id === id)));
-  const categories = (await junk.scan()).filter((category) => wanted.has(category.id) && category.items.length);
+  const scanned = (await junk.scan()).filter(category => wanted.has(category.id));
+  const unavailableCategories = scanned.filter(c => c.unavailable).map(c => ({ id: c.id, label: c.label, detail: c.detail }));
+  const categories = scanned.filter(category => !category.unavailable && category.items.length);
   const junkPlan = categories.length
     ? await backups.planRemoval({ items: junk.cleanupItems(categories) })
     : { results: [], summary: summarizeResults([], true) };
@@ -115,6 +120,7 @@ export async function preview(settings, limits = {}) {
   const summary = summarizeResults(results, true);
   return {
     readOnly: true,
+    unavailableCategories,
     snapshot: m.snapshot ? { selected: true, detail: 'Would take a Quick snapshot before cleanup.' } : { selected: false, detail: 'No snapshot selected.' },
     summary: {
       ...summary,
