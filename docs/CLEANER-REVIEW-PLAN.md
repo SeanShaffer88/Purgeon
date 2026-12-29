@@ -220,3 +220,7 @@ Meaningful focus already on another live control (such as modal Close) is not
 stolen. The shared modal focus and keyboard behavior are unchanged. Review
 columns prioritize the exact path and action rows wrap at narrow widths. These
 source changes require the actual isolated browser qualification below.
+
+The separate deterministic browser harness and precise run conditions are in
+[qa/cleaner-review-browser/README.md](../qa/cleaner-review-browser/README.md).
+It has not been run at this source checkpoint.
