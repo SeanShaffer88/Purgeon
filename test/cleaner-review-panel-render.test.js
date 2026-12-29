@@ -127,3 +127,22 @@ test('review progress translates literal templates without sharing counts or pat
   assert.ok(calls.every(message => !message.includes('C:\\Fixture') && !message.includes('Review pages opened: 1 of 1.')));
   assert.match(render(f.controller, message => message === 'Review pages opened: {p0} of {p1}.' ? '{p0} only' : message), /Review pages opened: 1 of 1\./);
 });
+
+
+test('single-page exact review retains critical facts and stable heading without redundant pagination', async () => {
+  const f = fixture(1); f.controller.toggle(f.scan.rows[0].id); await f.controller.prepare();
+  const html = render(f.controller);
+  assert.match(html, /data-phase="ready"/);
+  assert.match(html, /Review only\. No files will be moved or deleted\./);
+  assert.match(html, /1 selected files/);
+  assert.match(html, /1 logical bytes/);
+  assert.match(html, /0 selected files hidden by the filter/);
+  assert.match(html, /Logical size is file length, not recovered space/);
+  assert.match(html, /Includes hidden selections\. Review expires after two minutes\./);
+  assert.match(html, /Exact selected files — all pages/);
+  assert.match(html, /Review pages opened: 1 of 1\. Mark review complete when ready\./);
+  assert.doesNotMatch(html, /Previous page|Next page/);
+  assert.match(html, /000&amp;\.tmp/);
+  assert.equal(buttonDisabled(html, 'Mark review complete'), false);
+  assert.doesNotMatch(html, /<button[^>]*>[^<]*(?:Delete|Clean files|Remove files)/i);
+});

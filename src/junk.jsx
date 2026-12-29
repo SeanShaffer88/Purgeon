@@ -19,12 +19,12 @@ export function CleanerReviewPreviewDialog({ categories, state, onClose }) {
   const summary = Object.keys(counts).filter(key => counts[key]).map(key => tx(categoryCountText[key], { p0: counts[key] })).join(' · ');
   return (
     <Dialog title={tx('Cleaner review preview')} width={760} onClose={onClose} buttons={<button type="button" className="primary" data-safe-default onClick={onClose}>{tx('Close review preview')}</button>}>
-      <section aria-label={tx('Scan category status')} style={{ marginBottom: 12 }}>
+      <section className="cleaner-review-category-status" aria-label={tx('Scan category status')}>
         <details>
-          <summary tabIndex={0} style={{ cursor: 'pointer', overflowWrap: 'anywhere' }}><b>{tx('Scan categories')}</b>: {summary || tx('No category results')}</summary>
+          <summary tabIndex={0} style={{ cursor: 'pointer', overflowWrap: 'anywhere' }}><b>{tx('Scan categories (completed only)')}</b>: {summary || tx('No category results')}</summary>
+          <p className="muted">{tx('Only completed categories contribute files to this preview.')}</p>
           <ul>{categories.map(c => <li key={c.id}>{tx(c.label)}: {tx(categoryStatusText[reviewCategoryStatus(c)])}</li>)}</ul>
         </details>
-        <p className="muted" style={{ margin: '4px 0 0' }}>{tx('Only completed categories contribute files to this preview.')}</p>
       </section>
       {state.phase === 'loading' && <p role="status">{tx('Preparing the review-only file inventory.')}</p>}
       {state.phase === 'failed' && <p role="alert">{tx('Could not open the current review. Close this preview and scan again. Nothing was cleaned.')}</p>}

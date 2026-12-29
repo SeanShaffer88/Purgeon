@@ -129,7 +129,6 @@ def layout(page):
         buttonsInsideWidth: buttons.every(x=>x.left>=r.left-1&&x.right<=r.right+1),
         firstReviewedRowVisible: !!rowRect && Math.min(rowRect.bottom,bodyRect.bottom)-Math.max(rowRect.top,bodyRect.top) >= 12 };
     }''')
-    assert all(result.values()), result
     return result
 
 profile = None
@@ -240,12 +239,13 @@ try:
                 scan(page); open_dialog(page); passed('observed policy mismatch refuses review and same-scan revival; new scan recovers')
                 assert not stats(page)['denied'] and not errors, (stats(page), errors)
                 close_dialog(page)
-            for percent, width, height in [(100,960,720),(125,768,576),(150,640,480)]:
+            for percent, width, height in [(100,960,720),(125,768,576),(150,640,480),(175,549,412),(200,480,360)]:
                 with context(width,height) as ctx:
                     page, errors = start(ctx); scan(page); open_dialog(page)
                     modal(page).get_by_role('checkbox').first.check(); review_button(page).click(); expect(modal(page).get_by_role('heading',name='Exact selected files — all pages')).to_be_visible()
                     result=layout(page)
                     shot=args.evidence/f'layout-{percent}.png'; page.screenshot(path=str(shot), animations='disabled'); results['captures'].append({'name':shot.name,'sha256':sha(shot.read_bytes()),'viewport':[width,height],'equivalent_percent':percent,'layout':result})
+                    assert all(result.values()), result
                     assert not stats(page)['denied'] and not errors
                     close_dialog(page); passed(f'long-path review fits {percent}% equivalent CSS viewport (not physical DPI)')
             assert all(path in allowed for path in served)

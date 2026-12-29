@@ -1233,3 +1233,23 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   .view-chip { justify-content: center; padding: 4px; min-height: 44px; }
   .view-chip-label { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 }
+
+/* Keep the exact review's first row visible at narrow CSS viewports. The
+ * selected count, hidden count, expiry, read-only status and complete path
+ * remain ordinary readable text; only redundant heading and inactive page
+ * controls are removed in ready state. */
+.cleaner-review-category-status { margin: 0 0 8px; overflow-wrap: anywhere; }
+.cleaner-review-category-status p { margin: 4px 0; }
+.cleaner-review-panel[data-phase='ready'] h4 { margin: 0 0 4px; }
+.cleaner-review-panel[data-phase='ready'] p { margin: 0 0 4px; }
+.cleaner-review-panel[data-phase='ready'] .cleaner-review-safety { font-weight: 600; color: var(--text); }
+.cleaner-review-panel[data-phase='ready'] .cleaner-review-size-explanation { color: var(--muted); }
+.cleaner-review-panel[data-phase='ready'] .tree { border-radius: 2px; padding: 0; }
+@media (max-height: 540px) {
+  .dialog:has(.cleaner-review-panel) { max-height: calc(100vh - 16px); border-radius: 6px; }
+  .dialog:has(.cleaner-review-panel) > .dialog-title { padding: 4px 8px; }
+  .dialog:has(.cleaner-review-panel) > .dialog-body { padding: 8px; }
+  .dialog:has(.cleaner-review-panel) > .dialog-buttons { padding: 4px 8px; }
+  .cleaner-review-category-status { margin: 0 0 4px; }
+  .cleaner-review-panel[data-phase='ready'] th, .cleaner-review-panel[data-phase='ready'] td { padding: 4px; }
+}
