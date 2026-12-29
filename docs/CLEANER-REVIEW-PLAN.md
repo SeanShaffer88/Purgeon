@@ -93,3 +93,41 @@ execution authority. No file scan, system access or deletion is exercised.
 The existing P0-B qualification and complete project release/coverage gates
 remain mandatory. Focused Node checks do not replace those gates, browser or
 native acceptance, or the independent full-project coverage baseline review.
+
+## Unconnected review interface
+
+`src/cleaner-review-controller.js` and `src/cleaner-review-panel.jsx` are an
+isolated review interface, not mounted by the production Cleaner. The controller
+receives the existing local review store and its already-issued scan. The panel
+has no native API, cleanup callback, or enabled removal button.
+
+- Selection starts empty. Choose individual visible rows, filter candidates,
+  clear selection, or move through bounded 20-row pages. The exact selection
+  count, logical bytes and number hidden by the filter stay visible. A full
+  selected-file review has its own 20-row pages; it includes every selected row
+  regardless of the candidate filter. Each page must be visited before the
+  review-only acknowledgement button is enabled. Visiting a page is not proof
+  that its contents were actually read.
+- The controller discards review state before selection changes, Back, Cancel,
+  scope replacement and last panel unsubscribe. A delayed preparation or expiry
+  timer cannot restore an old review. The timer and acknowledgement both check
+  expiry; the domain store independently checks exact policy, token and digest.
+  The adapter must notify scope replacement promptly whenever scan/policy or
+  context changes. A detached panel has no retained selection or review.
+- The panel uses labeled native controls, table headings, named pagination,
+  explicit status/alert messages and wrapping exact paths. No raw path is
+  interpreted as HTML or a command. Full browser focus, keyboard, layout,
+  contrast and screen-reader acceptance remain unverified.
+
+The pure controller tests exercise pagination, hidden selection, full-page
+review acknowledgement, selection changes, cancellation, expiry, scope change,
+late results and last-subscriber reset. The static rendering tests use real
+React and the actual JSX with inert dependency seams (matching the existing
+`audit-ui-render.test.js` approach). They verify text, labels, bounded rows and
+absence of an enabled cleanup operation; SSR does not execute React effects,
+user events, browser layout or native operations.
+
+Run `node --test test/cleaner-review-controller.test.js` and, with the project's
+locked dependencies installed, `node --test test/cleaner-review-panel-render.test.js`.
+No production imports or routing are added. Native qualification, actual
+controller lifecycle integration and the full release/coverage gates remain open.
