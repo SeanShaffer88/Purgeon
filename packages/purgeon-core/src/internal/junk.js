@@ -162,6 +162,19 @@ function safeRule(p) {
 
 export function isJunkPath(p) { return !!safeRule(p); }
 
+// Review-only policy snapshot: same live rules/roots used by safeRule. Increment
+// this schema when its path admission or protected-root semantics change. No
+// custom Cleaner exclusions exist; that fact is bound independently by the adapter.
+function reviewRuleProjection() {
+  return JSON.stringify({ schema: 'cleaner-rules-v1', sensitiveLeaf: sensitiveLeaf.source, sensitiveFlags: sensitiveLeaf.flags,
+    forbidden: [env('SystemRoot'), env('windir'), local('Packages'), sys.info?.dataDir].map(value => value ?? null),
+    categories: CATEGORIES.map(c => ({ id: c.id, roots: c.roots().map(value => value ?? null), minAge: c.minAge ?? 0,
+      match: c.match?.source ?? null, matchFlags: c.match?.flags ?? null, unavailable: categoryUnavailable(c.id), admin: !!c.admin, privacy: !!c.privacy })) });
+}
+function readReviewPolicy() {
+  try { return reviewRuleProjection(); } catch { return null; }
+}
+
 const rootKeys = ['schema', 'root', 'scanId', 'status', 'reason', 'visited', 'lookahead', 'entries'];
 const rowKeys = ['path', 'dir', 'bytes', 'newest'];
 const exactKeys = (value, keys) => value != null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -242,6 +255,7 @@ export function scan(now = Date.now(), options = {}) {
   current = null;
   const stopped = () => generation !== run || options.shouldStop?.() === true;
   const execute = async () => {
+    const reviewPolicyAtStart = readReviewPolicy();
     const wanted = options.categoryIds ? new Set(options.categoryIds) : null;
     const categories = CATEGORIES.filter(c => !wanted || wanted.has(c.id));
     const result = [];
@@ -297,12 +311,35 @@ export function scan(now = Date.now(), options = {}) {
       }
     } finally { if (safeId(scanId) && !finished) await sys.finishScans(scanId).catch(() => {}); }
     if (stopped() || (!finished && safeId(scanId))) return result.map(c => c.unavailable ? c : { ...c, status: stopped() ? 'canceled' : 'failed', bytes: null, items: [] });
-    if (safeId(scanId) && finished) current = { scanId, items: new Map(result.filter(c => c.status === 'complete').flatMap(c => c.items.map(i => [ordinaryPath(i.path), { ...i }]))) };
+    if (safeId(scanId) && finished) {
+      const complete = result.filter(c => c.status === 'complete');
+      const policyAtFinish = readReviewPolicy();
+      const entries = complete.flatMap(c => c.items.map(i => [ordinaryPath(i.path), { ...i, categoryId: c.id }]));
+      const items = new Map(entries);
+      current = { scanId, items, reviewPolicy: reviewPolicyAtStart !== null && reviewPolicyAtStart === policyAtFinish && items.size === entries.length ? policyAtFinish : null };
+    }
     return result;
   };
   const work = pending.then(execute);
   pending = work.catch(() => {});
   return work;
+}
+
+// Private trusted core adapter. Never accepts renderer rows, paths or bytes.
+// This is complete scan membership only, not fresh native file identity.
+export function captureCleanerReview(scanId) {
+  const observed = current;
+  const isCurrent = () => observed !== null && current === observed && observed.scanId === scanId
+    && observed.reviewPolicy !== null && readReviewPolicy() === observed.reviewPolicy;
+  if (!safeId(scanId) || !isCurrent()) throw new Error('Current Cleaner review scan unavailable');
+  const candidates = [];
+  for (const item of observed.items.values()) {
+    const rule = safeRule(item.path);
+    if (!rule || rule.id !== item.categoryId || (rule.minAge && Date.now() - item.newest < rule.minAge)) throw new Error('Cleaner review rules changed');
+    candidates.push(Object.freeze({ categoryId: rule.id, path: item.path, bytes: item.bytes, newest: item.newest }));
+  }
+  return Object.freeze({ scanId, ruleProjection: observed.reviewPolicy, exclusionProjection: '{"schema":1,"customExclusions":false}',
+    candidates: Object.freeze(candidates), isCurrent });
 }
 
 // Renderer claims alone do not grant admission; fresh backend preflight also

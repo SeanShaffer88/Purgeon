@@ -141,3 +141,37 @@ to the source template if translation is blank, unavailable, or loses, duplicate
 or changes a required placeholder. This is not a production translation or
 localization qualification. The real React static fixture does not replace or
 load the backend i18n module, and tests template-only receipt and fallback.
+
+## Private core review-only routes (integration candidate)
+
+The desktop's existing `window.api` calls the same-WebView JS core; the following
+private channels are not native security capabilities or a held file identity.
+They are deliberately not public package feature exports. They provide a review
+preview only and do not change existing raw Cleaner apply or maintenance behavior.
+
+- `junk:reviewInventory`: exact `{requestId, scanId, sessionId}` for the latest
+  completed interactive scan. It issues opaque IDs from private complete scan
+  membership, not renderer category rows. A policy projection reflects the same
+  rule set, resolved roots, match/age and unavailable-category controls at scan
+  start and completion. The adapter hashes it and the explicit current absence
+  of custom Cleaner exclusions. A changed policy or scan refuses review. This
+  does not independently prove native file identity or freshly inspect files.
+- `junk:reviewPrepare`: exact current scope plus `reviewRequestId, selectedIds`.
+  The immutable review includes SHA-256 binding of exact rows and policy, a
+  token and bounded lifetime. No paths, caller sizes or operation flags accepted.
+- `junk:reviewDiscard`: exact scope and attempt; can invalidate a pending prepare
+  before a token exists. `junk:reviewCancel`: exact scope, closes the inventory.
+  Old IDs cannot cancel a new scope. At most 128 unique sessions per native scan
+  and 128 unique prepare attempts per session; reused IDs are refused.
+- `junk:reviewAcknowledge`: exact scope, attempt, token and digest. Consumes
+  the review; returns `executionAuthorized: false`. A failed acknowledgement
+  also discards the reviewed attempt. No execute route exists.
+
+New interactive scan and cancellation invalidate active review. Direct scans
+(including maintenance) invalidate private scan membership, which the adapter
+checks before and after asynchronous preparation and before acknowledgement.
+The existing legacy Cleaner apply remains separate and is not gated by this
+preview. Do not interpret this source change as disabling or qualifying it.
+Native same-object evidence, recovery and the coordinated legacy transition
+remain separate gates. The new private handler tests require the normal project
+qualification before any release; this does not alter existing required tests.
