@@ -4,6 +4,8 @@ import { setSys } from '../src/backend/sys.js';
 import * as backups from '../src/backend/backups.js';
 import * as history from '../src/backend/history.js';
 import { recoveryLeaseFixture } from './recovery-lease-fixture.js';
+import { junkScanFixture } from './junk-scan-fixture.js';
+import { scan, cleanupItems } from '../src/backend/junk.js';
 
 let sequence = 0;
 const checkpointPlans = new Map();
@@ -18,10 +20,15 @@ const item = (name, kind = 'file') => kind === 'junk'
 async function fixture({ failAt, persistent = false, committed = false, pendingFailure = false, pendingReadDenied = false, firewall = 'GONE' } = {}) {
   const root = `C:\\CheckpointFixture${++sequence}`, files = new Map(), calls = [];
   let manifestWrites = 0;
+  const newest = Date.now() - 3 * 86400000;
   setSys({
     ...recoveryLeaseFixture(),
+    ...junkScanFixture(async path => {
+      assert.equal(path, junkRoot, 'only the synthetic Cleaner root is allowed');
+      return junkNames.map(name => ({ path: junkRoot + '\\' + name, dir: false, bytes: 10, newest }));
+    }),
     info: { dataDir: root, env: { TEMP: junkRoot, LOCALAPPDATA: junkLocal } },
-    makeDir: async (path) => { calls.push(['mkdir', path]); }, stat: async (path) => { calls.push(['stat', path]); return junkNames.some(name => path === junkRoot + '\\' + name) ? { dir: false, size: 10, modified: Date.now() - 3 * 86400000 } : null; },
+    makeDir: async (path) => { calls.push(['mkdir', path]); }, stat: async (path) => { calls.push(['stat', path]); return junkNames.some(name => path === junkRoot + '\\' + name) ? { dir: false, size: 10, modified: newest } : null; },
     readOptionalText: async (path) => { if (pendingReadDenied && path.endsWith('pending.json')) throw Error('Pending read denied'); return files.get(path) ?? null; },
     readText: async (path) => { calls.push(['read', path]); if (!files.has(path)) throw Error('Missing fixture file'); return files.get(path); },
     secretGet: async () => '', secretKeys: async () => [],
@@ -54,9 +61,19 @@ async function fixture({ failAt, persistent = false, committed = false, pendingF
   });
   await history.setRoot(`${root}\\history`);
   await backups.setRoot(`${root}\\backups`);
+  // Acquire real backend membership through the typed synthetic adapter before
+  // exercising recovery checkpoints; these tests must reach the mutation path.
+  const scanned = cleanupItems(await scan(Date.now(), { categoryIds: ['usertemp'] }));
+  assert.equal(scanned.length, junkNames.length);
+  const reviewedJunk = new Map(scanned.map(row => [row.path, row]));
   return {
     calls, files,
-    run: (items, options = {}) => backups.removeItems({ title: 'checkpoint fixture', items, state: noState, trashItem: async (path) => { calls.push(['trash', path]); }, ...options }),
+    run: (items, options = {}) => backups.removeItems({ title: 'checkpoint fixture', items: items.map(row => {
+      if (row.kind !== 'junk') return row;
+      const reviewed = reviewedJunk.get(row.path);
+      assert.ok(reviewed, 'fixture junk must have exact reviewed membership');
+      return reviewed;
+    }), state: noState, trashItem: async (path) => { calls.push(['trash', path]); }, ...options }),
     manifest: () => JSON.parse([...files].find(([path]) => path.endsWith('manifest.json'))[1]),
     manifestWrites: () => manifestWrites,
   };
