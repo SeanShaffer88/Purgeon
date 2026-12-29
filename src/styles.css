@@ -1253,3 +1253,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   .cleaner-review-category-status { margin: 0 0 4px; }
   .cleaner-review-panel[data-phase='ready'] th, .cleaner-review-panel[data-phase='ready'] td { padding: 4px; }
 }
+
+.cleaner-review-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+.cleaner-review-panel[data-phase='ready'] .cleaner-review-category-status { margin: 4px 0; }
+@media (max-height: 540px) {
+  .cleaner-review-panel[data-phase='ready'] .cleaner-review-pagination { margin: 4px 0; gap: 4px; }
+}

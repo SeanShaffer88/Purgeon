@@ -17,8 +17,7 @@ export function CleanerReviewPreviewDialog({ categories, state, onClose }) {
   const counts = Object.fromEntries(Object.keys(categoryCountText).map(key => [key, 0]));
   for (const category of categories) counts[reviewCategoryStatus(category)]++;
   const summary = Object.keys(counts).filter(key => counts[key]).map(key => tx(categoryCountText[key], { p0: counts[key] })).join(' · ');
-  return (
-    <Dialog title={tx('Cleaner review preview')} width={760} onClose={onClose} buttons={<button type="button" className="primary" data-safe-default onClick={onClose}>{tx('Close review preview')}</button>}>
+  const categoryStatus = (
       <section className="cleaner-review-category-status" aria-label={tx('Scan category status')}>
         <details>
           <summary tabIndex={0} style={{ cursor: 'pointer', overflowWrap: 'anywhere' }}><b>{tx('Scan categories (completed only)')}</b>: {summary || tx('No category results')}</summary>
@@ -26,9 +25,13 @@ export function CleanerReviewPreviewDialog({ categories, state, onClose }) {
           <ul>{categories.map(c => <li key={c.id}>{tx(c.label)}: {tx(categoryStatusText[reviewCategoryStatus(c)])}</li>)}</ul>
         </details>
       </section>
+  );
+  return (
+    <Dialog title={tx('Cleaner review preview')} width={760} onClose={onClose} buttons={<button type="button" className="primary" data-safe-default onClick={onClose}>{tx('Close review preview')}</button>}>
+      {state.phase !== 'ready' && categoryStatus}
       {state.phase === 'loading' && <p role="status">{tx('Preparing the review-only file inventory.')}</p>}
       {state.phase === 'failed' && <p role="alert">{tx('Could not open the current review. Close this preview and scan again. Nothing was cleaned.')}</p>}
-      {state.phase === 'ready' && <CleanerReviewPanel controller={state.controller} />}
+      {state.phase === 'ready' && <CleanerReviewPanel controller={state.controller} categoryStatus={categoryStatus} />}
     </Dialog>
   );
 }

@@ -60,7 +60,7 @@ test('actual review keeps hidden selection, traverses every selected row and nev
   await c.prepare(); const first = render(c);
   assert.match(first, /Exact selected files — all pages/); assert.match(first, /1–20 of 22/); assert.match(first, /000&amp;\.tmp/); assert.doesNotMatch(first, /021&amp;\.tmp/);
   assert.equal(buttonDisabled(first, 'Mark review complete'), true);
-  assert.match(first, /Review pages opened: 1 of 2\. Open every page to enable Mark review complete\./);
+  assert.match(first, /Review pages opened: 1 of 2\. Open all pages to mark review complete\./);
   const progress = first.match(/<p id="([^"]+)" role="status" aria-atomic="true">Review pages opened:/)?.[1];
   const reviewButton = first.match(/<button[^>]*>Mark review complete<\/button>/)?.[0];
   assert.ok(progress && reviewButton?.includes('aria-describedby="' + progress + '"'));
@@ -138,11 +138,26 @@ test('single-page exact review retains critical facts and stable heading without
   assert.match(html, /1 logical bytes/);
   assert.match(html, /0 selected files hidden by the filter/);
   assert.match(html, /Logical size is file length, not recovered space/);
-  assert.match(html, /Includes hidden selections\. Review expires after two minutes\./);
+  assert.match(html, /Completed categories only\. Includes hidden selections\. Review expires after two minutes\./);
   assert.match(html, /Exact selected files — all pages/);
   assert.match(html, /Review pages opened: 1 of 1\. Mark review complete when ready\./);
   assert.doesNotMatch(html, /Previous page|Next page/);
   assert.match(html, /000&amp;\.tmp/);
   assert.equal(buttonDisabled(html, 'Mark review complete'), false);
   assert.doesNotMatch(html, /<button[^>]*>[^<]*(?:Delete|Clean files|Remove files)/i);
+});
+
+
+test('the full category status remains accessible after ready rows and before actions', async () => {
+  const f = fixture(1);
+  const categoryStatus = React.createElement('details', null, React.createElement('summary', null, 'Full scan status fixture'), React.createElement('p', null, 'Incomplete category fixture'));
+  const renderStatus = () => renderToStaticMarkup(React.createElement(module.exports.CleanerReviewPanel,{controller:f.controller,categoryStatus}));
+  const selection=renderStatus();
+  assert.ok(selection.indexOf('Full scan status fixture')<selection.indexOf('Cleaner file review'));
+  f.controller.toggle(f.scan.rows[0].id);await f.controller.prepare();
+  const ready=renderStatus();
+  assert.ok(ready.indexOf('000&amp;')<ready.indexOf('Full scan status fixture'));
+  assert.ok(ready.indexOf('Full scan status fixture')<ready.indexOf('Back to selection'));
+  assert.match(ready,/Incomplete category fixture/);
+  assert.match(ready,/Completed categories only/);
 });

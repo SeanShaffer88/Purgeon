@@ -15,10 +15,22 @@ function reviewText(translate) {
 }
 
 function Pagination({ page, onChange, label, tx }) {
-  return <nav aria-label={label} style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, margin: '8px 0' }}>
-    <button type="button" className="btn" disabled={page.index === 0} onClick={() => onChange(page.index - 1)}>{tx('Previous page')}</button>
-    <span role="status">{page.total ? tx('{p0}–{p1} of {p2}', page.first, page.last, page.total) : tx('No items')} · {tx('Page {p0} of {p1}', page.index + 1, page.pages)}</span>
-    <button type="button" className="btn" disabled={page.index + 1 === page.pages} onClick={() => onChange(page.index + 1)}>{tx('Next page')}</button>
+  const previous = useRef(null), next = useRef(null), status = useRef(null);
+  const lastFocused = useRef(null), priorPage = useRef({ index: page.index, pages: page.pages });
+  useLayoutEffect(() => {
+    const changed = priorPage.current.index !== page.index || priorPage.current.pages !== page.pages;
+    priorPage.current = { index: page.index, pages: page.pages };
+    if (!changed) return;
+    const prior = lastFocused.current, active = document.activeElement;
+    if (!prior?.disabled || (active && active !== prior && active !== document.body && active !== document.documentElement)) return;
+    const alternative = prior === previous.current ? next.current : previous.current;
+    if (alternative && !alternative.disabled) alternative.focus();
+    else status.current?.focus();
+  }, [page.index, page.pages]);
+  return <nav className="cleaner-review-pagination" aria-label={label} onFocusCapture={event => { lastFocused.current = event.target; }}>
+    <button ref={previous} type="button" className="btn" disabled={page.index === 0} onClick={() => onChange(page.index - 1)}>{tx('Previous page')}</button>
+    <span ref={status} role="status" tabIndex={-1}>{page.total ? tx('{p0}–{p1} of {p2}', page.first, page.last, page.total) : tx('No items')} · {tx('Page {p0} of {p1}', page.index + 1, page.pages)}</span>
+    <button ref={next} type="button" className="btn" disabled={page.index + 1 === page.pages} onClick={() => onChange(page.index + 1)}>{tx('Next page')}</button>
   </nav>;
 }
 function Rows({ page, selectedIds, onToggle, tx }) {
@@ -48,7 +60,7 @@ const messages = {
 // Intentionally unconnected: no window.api, callbacks to cleanup, or action IPC.
 // The owner supplies a local review-only controller; unmount unsubscribes and
 // discards pending/active review state. No native operation is enabled here.
-export function CleanerReviewPanel({ controller, translate }) {
+export function CleanerReviewPanel({ controller, translate, categoryStatus }) {
   const tx = reviewText(translate);
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
   const titleId = useId(), filterId = useId(), reviewProgressId = useId();
@@ -64,6 +76,7 @@ export function CleanerReviewPanel({ controller, translate }) {
     if (changed && prior && (!prior.isConnected || prior.disabled) && (!active || active === document.body || active === document.documentElement)) focusTarget.current?.focus();
   }, [phase]);
   return <section className="saved-plan cleaner-review-panel" data-phase={phase} aria-labelledby={titleId} onFocusCapture={event => { lastFocused.current = event.target; }}>
+    {phase !== 'ready' && categoryStatus}
     <h3 className={phase === 'ready' ? 'sr-only' : undefined} id={titleId} tabIndex={-1} ref={phase === 'selection' ? focusTarget : undefined}>{tx('Cleaner file review')}</h3>
     <p className={phase === 'ready' ? 'cleaner-review-safety' : 'impact-note'}>{phase === 'ready'
       ? tx('Review only. No files will be moved or deleted.')
@@ -92,10 +105,11 @@ export function CleanerReviewPanel({ controller, translate }) {
     </>}
     {phase === 'ready' && <>
       <h4 tabIndex={-1} ref={focusTarget}>{tx('Exact selected files — all pages')}</h4>
-      <p>{tx('Includes hidden selections. Review expires after two minutes.')}</p>
-      <p id={reviewProgressId} role="status" aria-atomic="true">{tx('Review pages opened: {p0} of {p1}.', state.openedReviewPageCount, reviewPage.pages)}{' '}{state.canAcknowledge ? (reviewPage.pages === 1 ? tx('Mark review complete when ready.') : tx('Every page has been opened. Mark the review complete when you are ready.')) : tx('Open every page to enable Mark review complete.')}</p>
+      <p>{tx('Completed categories only. Includes hidden selections. Review expires after two minutes.')}</p>
+      <p id={reviewProgressId} role="status" aria-atomic="true">{tx('Review pages opened: {p0} of {p1}.', state.openedReviewPageCount, reviewPage.pages)}{' '}{state.canAcknowledge ? (reviewPage.pages === 1 ? tx('Mark review complete when ready.') : tx('Every page has been opened. Mark the review complete when you are ready.')) : tx('Open all pages to mark review complete.')}</p>
       {reviewPage.pages > 1 && <Pagination page={reviewPage} onChange={controller.changeReviewPage} label={tx('Selected file review pages')} tx={tx} />}
       <Rows page={reviewPage} selectedIds={selectedIds} tx={tx} />
+      {categoryStatus}
       <div className="dialog-buttons" style={{ flexWrap: 'wrap' }}>
         <button type="button" onClick={controller.returnToSelection}>{tx('Back to selection')}</button>
         <button type="button" aria-describedby={reviewProgressId} disabled={!state.canAcknowledge} onClick={controller.acknowledge}>{tx('Mark review complete')}</button>

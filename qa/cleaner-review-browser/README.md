@@ -68,7 +68,7 @@ uses assertions for admission and test checks.
   check expiration without waiting or enabling an action.
 - Check modal, table, button containment with a long synthetic path at 960x720,
   768x576, 640x480, 549x412 and 480x360 CSS viewports (100%, 125%, 150%, 175% and 200% equivalent layout pressure),
-  not actual Windows DPI. At each viewport the first reviewed row must be visible without a separate disclosure scroll. Failure screenshots are retained before the assertion, not counted as passes. Verify all executed fixture operations are on the
+  not actual Windows DPI. Also cover an actual 22-file two-page review at 640x480, 549x412 and 480x360, retaining active previous/next controls, exact first row visibility on each page and all-pages visit gating. At each viewport the first reviewed row must be visible without a separate disclosure scroll. Failure screenshots are retained before the assertion, not counted as passes. Verify all executed fixture operations are on the
   review-only allowlist, with no page errors or native/mutation capability.
 
 This source is a planned test until run and reviewed. Browser interaction tests

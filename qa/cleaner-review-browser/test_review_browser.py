@@ -244,10 +244,44 @@ try:
                     page, errors = start(ctx); scan(page); open_dialog(page)
                     modal(page).get_by_role('checkbox').first.check(); review_button(page).click(); expect(modal(page).get_by_role('heading',name='Exact selected files — all pages')).to_be_visible()
                     result=layout(page)
-                    shot=args.evidence/f'layout-{percent}.png'; page.screenshot(path=str(shot), animations='disabled'); results['captures'].append({'name':shot.name,'sha256':sha(shot.read_bytes()),'viewport':[width,height],'equivalent_percent':percent,'layout':result})
+                    shot=args.evidence/f'layout-{percent}.png'; page.screenshot(path=str(shot), animations='disabled'); results['captures'].append({'name':shot.name,'sha256':sha(shot.read_bytes()),'viewport':[width,height],'equivalent_percent':percent,'selection':'single','layout':result})
                     assert all(result.values()), result
                     assert not stats(page)['denied'] and not errors
                     close_dialog(page); passed(f'long-path review fits {percent}% equivalent CSS viewport (not physical DPI)')
+            for percent, width, height in [(150,640,480),(175,549,412),(200,480,360)]:
+                with context(width,height) as ctx:
+                    page,errors=start(ctx);scan(page);open_dialog(page)
+                    boxes=modal(page).get_by_role('checkbox')
+                    expect(boxes).to_have_count(20)
+                    for i in range(20): boxes.nth(i).check()
+                    modal(page).get_by_role('navigation',name='Candidate file pages').get_by_role('button',name='Next page').click()
+                    boxes.nth(0).check();boxes.nth(1).check()
+                    review_button(page).click()
+                    expect(modal(page).get_by_role('heading',name='Exact selected files — all pages')).to_be_visible()
+                    nav=modal(page).get_by_role('navigation',name='Selected file review pages')
+                    previous=nav.get_by_role('button',name='Previous page')
+                    next_page=nav.get_by_role('button',name='Next page')
+                    expect(previous).to_be_disabled();expect(next_page).to_be_enabled();expect(ack_button(page)).to_be_disabled()
+                    expect(modal(page).get_by_text('1–20 of 22',exact=False)).to_be_visible()
+                    expect(modal(page).get_by_role('status').filter(has_text='Review pages opened: 1 of 2')).to_be_visible()
+                    expect(modal(page).locator('.tree tbody tr').first).to_contain_text('000_')
+                    first=layout(page); shot=args.evidence/f'layout-multi-{percent}-page1.png'
+                    page.screenshot(path=str(shot),animations='disabled');results['captures'].append({'name':shot.name,'sha256':sha(shot.read_bytes()),'viewport':[width,height],'equivalent_percent':percent,'selection':'multiple','page':1,'layout':first})
+                    assert all(first.values()),first
+                    next_page.focus();page.keyboard.press('Enter')
+                    expect(previous).to_be_focused()
+                    expect(previous).to_be_enabled();expect(next_page).to_be_disabled();expect(ack_button(page)).to_be_enabled()
+                    expect(modal(page).get_by_text('21–22 of 22',exact=False)).to_be_visible()
+                    expect(modal(page).get_by_role('status').filter(has_text='Review pages opened: 2 of 2')).to_be_visible()
+                    expect(modal(page).locator('.tree tbody tr').first).to_contain_text('020_')
+                    second=layout(page);shot=args.evidence/f'layout-multi-{percent}-page2.png'
+                    page.screenshot(path=str(shot),animations='disabled');results['captures'].append({'name':shot.name,'sha256':sha(shot.read_bytes()),'viewport':[width,height],'equivalent_percent':percent,'selection':'multiple','page':2,'layout':second})
+                    assert all(second.values()),second
+                    previous.focus();page.keyboard.press('Enter')
+                    expect(next_page).to_be_focused()
+                    expect(ack_button(page)).to_be_enabled();expect(next_page).to_be_enabled()
+                    assert not stats(page)['denied'] and not errors
+                    close_dialog(page);passed(f'multiple selected exact rows and page gate fit {percent}% equivalent CSS viewport (not physical DPI)')
             assert all(path in allowed for path in served)
             results['served_requests'] = len(served); results['blocked_page_requests'] = len(blocked)
             passed('no denied operation or page error in completed synthetic flows; exact loopback fixture routes only')

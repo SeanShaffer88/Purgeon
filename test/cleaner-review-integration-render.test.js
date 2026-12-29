@@ -21,7 +21,7 @@ Function('require', 'module', 'exports', 'window', output)(id => {
   if (id === './cleaner-workspace.js') return workspace;
   if (id === './format.js') return { formatBytes: String };
   if (id === './core-dialog.jsx') return { Dialog: ({ title, children, buttons }) => React.createElement('section', { role: 'dialog', 'aria-label': title }, children, buttons) };
-  if (id === './cleaner-review-panel.jsx') return { CleanerReviewPanel: () => React.createElement('div', null, 'Review-only panel seam') };
+  if (id === './cleaner-review-panel.jsx') return { CleanerReviewPanel: ({ categoryStatus }) => React.createElement('div', null, categoryStatus, 'Review-only panel seam') };
   if (id === './cleaner-review-controller.js' || id === './cleaner-review-client.js') return {};
   throw new Error(`Unexpected fixture import: ${id}`);
 }, module, module.exports, { api: { invoke() { throw new Error('SSR fixture must not scan or invoke API'); } } });
