@@ -88,11 +88,13 @@ def scan(page):
 def layout(page):
     result = modal(page).evaluate('''dialog => {
       const r = dialog.getBoundingClientRect(); const body = dialog.querySelector('.dialog-body');
-      const table = dialog.querySelector('.tree');
+      const table = dialog.querySelector('.tree'), row = table?.querySelector('tbody tr');
+      const bodyRect = body.getBoundingClientRect(), rowRect = row?.getBoundingClientRect();
       const buttons = [...dialog.querySelectorAll('button')].filter(x => x.getClientRects().length).map(x => x.getBoundingClientRect());
       return {inViewport: r.left >= -1 && r.top >= -1 && r.right <= innerWidth+1 && r.bottom <= innerHeight+1,
         noBodyHorizontalOverflow: body.scrollWidth <= body.clientWidth+2, noTableHorizontalOverflow: !table || table.scrollWidth <= table.clientWidth+2,
-        buttonsInsideWidth: buttons.every(x=>x.left>=r.left-1&&x.right<=r.right+1) };
+        buttonsInsideWidth: buttons.every(x=>x.left>=r.left-1&&x.right<=r.right+1),
+        firstReviewedRowVisible: !!rowRect && Math.min(rowRect.bottom,bodyRect.bottom)-Math.max(rowRect.top,bodyRect.top) >= 12 };
     }''')
     assert all(result.values()), result
     return result
@@ -132,8 +134,16 @@ try:
                 assert stats(page)['calls'] == []
                 passed('no scan or review on mount or category filter')
                 scan(page); open_dialog(page)
+                details = modal(page).locator('details')
+                summary = details.locator('summary')
+                expect(details).not_to_have_attribute('open', '')
+                for status in ['completed', 'missing', 'incomplete', 'unavailable']:
+                    expect(summary).to_contain_text(status)
+                summary.focus(); page.keyboard.press('Enter'); expect(details).to_have_attribute('open', '')
                 for label in ['Crash dumps: Incomplete scan','Retained Store app data: Unavailable','Folder not found','Incomplete scan']:
                     expect(modal(page).get_by_text(label, exact=False).first).to_be_visible()
+                expect(summary).to_be_focused(); page.keyboard.press('Space'); expect(details).not_to_have_attribute('open', ''); expect(summary).to_be_focused()
+                passed('compact typed-count disclosure expands and collapses by keyboard without losing focus')
                 expect(modal(page).get_by_role('status').filter(has_text='0 selected files')).to_be_visible()
                 assert stats(page)['nativeScans'] > 0
                 passed('typed incomplete states and empty explicit selection')

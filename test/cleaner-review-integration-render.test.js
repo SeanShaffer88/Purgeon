@@ -15,7 +15,7 @@ const module = { exports: {} }; const noop = () => {};
 Function('require', 'module', 'exports', 'window', output)(id => {
   if (id === 'react') return React;
   if (id === 'react/jsx-runtime') return jsxRuntime;
-  if (id === './backend/i18n.js') return { tx: text => text };
+  if (id === './backend/i18n.js') return { tx: (text, params = {}) => text.replace(/\{(p\d+)\}/g, (placeholder, key) => params[key] ?? placeholder) };
   if (id === './backend/junk.js') return { cleanupItems() { throw new Error('Fixture cannot clean'); } };
   if (id === './format.js') return { formatBytes: String };
   if (id === './core-dialog.jsx') return { Dialog: ({ title, children, buttons }) => React.createElement('section', { role: 'dialog', 'aria-label': title }, children, buttons) };
@@ -34,7 +34,7 @@ test('actual integrated review dialog retains unavailable/incomplete/missing/fai
   const props = { categories, onClose: noop };
   const ready = markup(module.exports.CleanerReviewPreviewDialog, { ...props, state: { phase: 'ready', controller: {} } });
   for (const label of ['Missing: Folder not found', 'Partial: Incomplete scan', 'Blocked: Unavailable', 'Failed: Scan failed', 'Stopped: Cancelled']) assert.ok(ready.includes(label), label);
-  assert.doesNotMatch(ready, /Completed:/); assert.match(ready, /Review-only panel seam/);
+  assert.match(ready, /Completed: Completed/); assert.match(ready, /<details><summary tabindex="0"/); assert.doesNotMatch(ready, /<details[^>]*open/); assert.match(ready, /1 completed · 1 missing · 1 incomplete · 1 failed · 1 unavailable · 1 cancelled/); assert.match(ready, /Review-only panel seam/);
   assert.match(ready, /data-safe-default="true">Close review preview/); assert.doesNotMatch(ready, /<button[^>]*>(?:Clean|Remove|Delete)/);
   const opening = markup(module.exports.CleanerReviewPreviewDialog, { ...props, state: { phase: 'loading' } });
   assert.match(opening, /role="status">Preparing the review-only file inventory/);

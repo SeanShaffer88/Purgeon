@@ -224,3 +224,10 @@ source changes require the actual isolated browser qualification below.
 The separate deterministic browser harness and precise run conditions are in
 [qa/cleaner-review-browser/README.md](../qa/cleaner-review-browser/README.md).
 It has not been run at this source checkpoint.
+
+The preview's default scan status is a compact typed-count summary. The native
+HTML disclosure keeps every exact category label/status available without
+pushing the reviewed files below a long status list. Keyboard users can expand
+and collapse the list; the disclosure participates in the existing modal focus
+order. The browser qualification checks the first reviewed row is visible at the
+narrow CSS viewport as well as containment and keyboard behavior.

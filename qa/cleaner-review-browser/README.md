@@ -44,7 +44,7 @@ changed browser pin or unsupported sandbox is a failure, not a reason to bypass.
 
 - No scan or review on mount or candidate/category filter; synthetic scan only
   after explicit user action. Typed partial, missing, unavailable and failed
-  category states remain visible; selection starts empty.
+  typed-count summary remains visible, with every category state available in a keyboard-expandable disclosure; selection starts empty.
 - Actual shared modal keyboard Tab/Shift+Tab isolation and Escape close, opener
   focus restored. Focus moves to the current status/heading when focused Prepare
   or acknowledgement controls disappear, but a meaningful Close focus is not
@@ -58,7 +58,7 @@ changed browser pin or unsupported sandbox is a failure, not a reason to bypass.
   check expiration without waiting or enabling an action.
 - Check modal, table, button containment with a long synthetic path at 960x720,
   768x576 and 640x480 CSS viewports (100%, 125%, 150% equivalent layout pressure),
-  not actual Windows DPI. Verify all executed fixture operations are on the
+  not actual Windows DPI. The first reviewed row must be visible without a separate disclosure scroll. Verify all executed fixture operations are on the
   review-only allowlist, with no page errors or native/mutation capability.
 
 This source is a planned test until run and reviewed. Browser interaction tests
