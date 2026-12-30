@@ -1,6 +1,24 @@
 # Development record
 
 
+## 2026-12-30: Cleaner scan command and refusal evidence
+
+The existing single global-batch test exercises the actual begin, cancel,
+finish and asynchronous list command functions with checkout-owned fixtures.
+It checks the serialized v1 scan envelope, stale and busy IDs, canceled
+scans, per-root and batch budgets, missing and complete scans, the exact
+direct-file row, and untouched fixture bytes.
+
+The private scan decision function also accepts mapping observations and a
+budget predicate. Production still measures elapsed time from the original
+start and uses the same clamped limit and drive-mapping probes. Synthetic
+observations test the actual refusal checkpoints, including after rows have
+been accumulated and a changed mapping during a missing-root observation.
+Every refusal discards rows. Tests do not remap a real drive, simulate a
+preemptible filesystem call, or establish native device identity, atomic
+snapshot, full Tauri IPC, or release qualification.
+
+
 ## 2026-12-30: Registry import dispatch admission
 
 The private effect seam exercises the actual import execute path, retaining
