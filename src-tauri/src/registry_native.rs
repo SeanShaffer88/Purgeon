@@ -4209,8 +4209,12 @@ mod typed_tests {
         struct Scratch(PathBuf);
         impl Drop for Scratch {
             fn drop(&mut self) {
-                // The fixture owns its inert lock leaf; production never removes it.
-                for name in ["fixture.reg", "fixture.txt", "recovery.lock"] {
+                // Preserve unexpected scratch evidence without double-panic.
+                // Successful fixture teardown still fails on any extra leaf.
+                if std::thread::panicking() {
+                    return;
+                }
+                for name in ["fixture.reg", "fixture.txt"] {
                     let path = self.0.join(name);
                     if path.is_file() {
                         std::fs::remove_file(path).unwrap();
@@ -4336,10 +4340,14 @@ mod typed_tests {
         exercise_import_dispatch(&scratch.0, &file);
         exercise_write_service_dispatch(&scratch.0);
         // Both fixture leases were released. In-process use must leave no
-        // durable execution marker, and the scratch Drop owns this exact leaf.
-        assert!(std::fs::read(scratch.0.join("recovery.lock"))
-            .unwrap()
-            .is_empty());
+        // durable execution marker. Retire only this owned ordinary test leaf;
+        // unexpected contents or link type preserve the fixture for diagnosis.
+        use std::os::windows::fs::MetadataExt;
+        let marker = scratch.0.join("recovery.lock");
+        let metadata = std::fs::symlink_metadata(&marker).unwrap();
+        assert!(metadata.is_file() && metadata.file_attributes() & 0x400 == 0);
+        assert!(std::fs::read(&marker).unwrap().is_empty());
+        std::fs::remove_file(marker).unwrap();
     }
 
     #[test]
