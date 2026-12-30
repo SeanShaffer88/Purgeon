@@ -2846,28 +2846,36 @@ mod typed_tests {
 
     #[test]
     fn bounded_value_read_rejects_type_size_and_second_call_failures() {
-        for fault in ["gone", "denied", "shrunk", "grew", "type"] {
-            let mut calls = 0;
-            let actual = read_value_with("", 8, None, |name, kind, data, size| {
-                assert_eq!(name, [0]);
-                calls += 1;
-                *kind = 3;
-                *size = 2;
-                if let Some(data) = data {
-                    data.copy_from_slice(&[7, 8]);
-                    match fault {
-                        "gone" => return 2,
-                        "denied" => return 5,
-                        "shrunk" => *size = 1,
-                        "grew" => *size = 3,
-                        "type" => *kind = 4,
-                        _ => unreachable!(),
+        for (max_kind, expected) in [
+            (None, "Registry value changed while being read; try again"),
+            (
+                Some(11),
+                "Registry value changed while being read; prepare again",
+            ),
+        ] {
+            for fault in ["gone", "denied", "shrunk", "grew", "type"] {
+                let mut calls = 0;
+                let actual = read_value_with("", 8, max_kind, |name, kind, data, size| {
+                    assert_eq!(name, [0]);
+                    calls += 1;
+                    *kind = 3;
+                    *size = 2;
+                    if let Some(data) = data {
+                        data.copy_from_slice(&[7, 8]);
+                        match fault {
+                            "gone" => return 2,
+                            "denied" => return 5,
+                            "shrunk" => *size = 1,
+                            "grew" => *size = 3,
+                            "type" => *kind = 4,
+                            _ => unreachable!(),
+                        }
                     }
-                }
-                0
-            });
-            assert_eq!(calls, 2);
-            assert!(actual.unwrap_err().contains("changed"), "{fault}");
+                    0
+                });
+                assert_eq!(calls, 2);
+                assert_eq!(actual.unwrap_err(), expected, "{fault}");
+            }
         }
         let actual = read_value_with("", 8, None, |name, kind, data, size| {
             assert_eq!(name, [0]);
@@ -3713,6 +3721,81 @@ mod typed_tests {
     }
 
     #[test]
+    fn export_display_root_preserves_hive_and_control_set_path_spelling() {
+        for (source, display) in [
+            (
+                r"hkcU\Software\PurgeonSynthetic",
+                r"HKEY_CURRENT_USER\Software\PurgeonSynthetic",
+            ),
+            (
+                r"HKLM\SYSTEM\CurrentControlSet\PurgeonSynthetic",
+                r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\PurgeonSynthetic",
+            ),
+            (
+                r"HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001\PurgeonSynthetic",
+                r"HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001\PurgeonSynthetic",
+            ),
+        ] {
+            let actual = export_display_root(source).unwrap();
+            assert_eq!(actual, display);
+            let text = format!("Windows Registry Editor Version 5.00\r\n[{actual}]\r\n");
+            let sections = parse_reg_text(&text).unwrap();
+            assert_eq!(sections.len(), 1);
+            assert_eq!(
+                short_key(&sections[0].path).unwrap(),
+                short_key(source).unwrap()
+            );
+        }
+        // A display header must not silently broaden a numbered ControlSet
+        // into the CurrentControlSet alias. These are only lexical paths.
+        assert_ne!(
+            export_display_root(r"HKLM\SYSTEM\CurrentControlSet\PurgeonSynthetic").unwrap(),
+            export_display_root(r"HKLM\SYSTEM\ControlSet001\PurgeonSynthetic").unwrap(),
+        );
+        assert_eq!(
+            export_display_root(r"HKU\.DEFAULT\PurgeonSynthetic").unwrap_err(),
+            "Unsupported registry hive: HKU",
+        );
+        assert!(export_display_root(r"HKCU\Software\..\PurgeonSynthetic").is_err());
+    }
+
+    #[test]
+    fn quoted_registry_name_and_three_or_more_hex_lines_round_trip_without_retargeting() {
+        let name = r#"quoted"=path\suffix"#;
+        let raw = RawValue {
+            kind: 3,
+            bytes: (0..80).collect(),
+        };
+        let rhs = reg_value_rhs(&raw);
+        assert!(rhs.matches("\\\r\n").count() >= 2);
+        let document = format!(
+            "\r\nWindows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\Software\\Fixture\\First]\r\n\"{}\"={rhs}\r\n[HKEY_CURRENT_USER\\Software\\Fixture\\Second]\r\n@=dword:00000003\r\n",
+            escape_reg_string(name),
+        );
+        let sections = parse_reg_text(&document).unwrap();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(
+            sections[0].path,
+            r"HKEY_CURRENT_USER\Software\Fixture\First"
+        );
+        assert_eq!(sections[0].values, [(name.to_string(), Some(raw))]);
+        assert_eq!(
+            sections[1].path,
+            r"HKEY_CURRENT_USER\Software\Fixture\Second"
+        );
+        assert_eq!(
+            sections[1].values,
+            [(
+                String::new(),
+                Some(RawValue {
+                    kind: 4,
+                    bytes: 3u32.to_le_bytes().to_vec()
+                })
+            )]
+        );
+    }
+
+    #[test]
     fn registry_import_total_value_limit_counts_once_across_sections() {
         let mut document = "Windows Registry Editor Version 5.00\r\n".to_string();
         document.push_str("[HKCU\\Software\\Fixture\\One]\r\n");
@@ -3820,6 +3903,24 @@ mod typed_tests {
             panic!("invalid key reached observation")
         })
         .is_err());
+        // Exercise the actual public entry as well. Both requests use an
+        // unsupported hive so even a failed extension guard cannot lead to
+        // a predefined-key read. The expected error proves ordering.
+        let invalid_public = |path: &Path| FileRequest {
+            key: r"HKU\.DEFAULT\Invalid".into(),
+            file: path.to_str().unwrap().to_string(),
+        };
+        assert_eq!(
+            prepare_export(invalid_public(&bad_extension), root).unwrap_err(),
+            "Registry files must use the .reg extension",
+        );
+        assert_eq!(
+            prepare_export(invalid_public(&file), root).unwrap_err(),
+            "Unsupported registry hive: HKU",
+        );
+        assert!(!bad_extension.exists());
+        assert!(!file.exists());
+
         assert_eq!(
             prepare_export_with_observation(request(&file), root, |_, _| {
                 Err("synthetic observation refused".into())
@@ -4032,6 +4133,26 @@ mod typed_tests {
                     (String::new(), Some(default.clone())),
                     ("Named".to_string(), Some(named.clone())),
                 ]
+            );
+            // Value names containing a line break cannot be exported as an
+            // assignment safely. The private application hive owns this
+            // synthetic value; reject the whole observation and restore it.
+            let rejected_name = "line\nbreak";
+            assert!(read_raw(&hive, rejected_name).unwrap().is_none());
+            set_raw(&hive, rejected_name, &default).unwrap();
+            assert_eq!(
+                read_raw(&hive, rejected_name).unwrap(),
+                Some(default.clone())
+            );
+            assert_eq!(
+                export_held_tree(&hive, "HKEY_CURRENT_USER\\PrivateFixture", 4096).unwrap_err(),
+                "Registry value name cannot be exported safely",
+            );
+            write(&hive, rejected_name, None).unwrap();
+            assert!(read_raw(&hive, rejected_name).unwrap().is_none());
+            assert_eq!(
+                export_held_tree(&hive, "HKEY_CURRENT_USER\\PrivateFixture", 4096).unwrap(),
+                (text, keys, values),
             );
             assert!(export_held_tree(&hive, "HKEY_CURRENT_USER\\PrivateFixture", 70).is_err());
             assert!(export_held_tree(&hive, "HKEY_CURRENT_USER\\Bad\nHeader", 4096).is_err());
@@ -5168,6 +5289,45 @@ mod typed_tests {
                 .unwrap_err()
                 .contains("missing or already used"));
         }
+
+        // Bind the existing raw value to an actual DeleteValue plan. A
+        // changed observation must refuse the deletion, and consume it.
+        let mut io = ScriptedRegistry::with_caller(
+            vec![
+                Step::Open(KEY_READ, Ok(Some(10))),
+                Step::Read(10, "owned-value".into(), Ok(Some(value(0x81)))),
+            ]
+            .into(),
+            caller.clone(),
+        );
+        let plan = prepare_write_with_io(delete_request(), &mut io).unwrap();
+        let deletion = TestPlanId(plan.id);
+        assert_eq!(
+            plan.summary,
+            format!("Delete value owned-value under {FIXTURE_KEY}")
+        );
+        let prior = plan.prior.unwrap();
+        assert!(prior.key_existed);
+        assert_eq!(prior.value_existed, Some(true));
+        assert_eq!(prior.value_kind.as_deref(), Some("Binary"));
+        assert_eq!(prior.data.as_deref(), Some("81"));
+        assert!(io.0.is_empty());
+        let mut io = ScriptedRegistry::with_caller(
+            vec![
+                Step::Open(KEY_READ, Ok(Some(11))),
+                Step::Read(11, "owned-value".into(), Ok(Some(value(0x82)))),
+            ]
+            .into(),
+            caller.clone(),
+        );
+        assert_eq!(
+            execute_write_with_io(&deletion.0, None, &mut io).unwrap_err(),
+            "Registry state changed after preparation; review again"
+        );
+        assert!(io.0.is_empty());
+        assert!(execute_write_with_io(&deletion.0, None, &mut no_write)
+            .unwrap_err()
+            .contains("missing or already used"));
 
         let ready = prepare_scripted_write(&caller);
         let mut io = ScriptedRegistry::with_caller(

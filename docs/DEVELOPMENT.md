@@ -1,6 +1,25 @@
 # Development record
 
 
+## 2026-12-30: Registry grammar and admission regressions
+
+Additional test-only cases check the exact exported hive spelling without
+conflating CurrentControlSet and a numbered ControlSet; export public
+refusal for invalid extension and unsupported hive; round-trip escaped
+quoted value names containing an equals sign and long multi-line hex
+without retargeting a following key; compiled-value second-read failures
+with the original preparation warning; and an actual scripted DeleteValue
+plan retaining the existing raw value and refusing a changed observation.
+
+The established fresh process-locked private application-hive fixture also
+checks that an owned value containing a line break cannot be exported, then
+removes only that fixture value and verifies the original tree output.
+No predefined registry keys or SCM are used. Production guards, parser,
+caps, deletion primitives and native scope are unchanged. These are planned
+regression assertions until the exact hosted run; no coverage or release
+claim follows from source changes alone.
+
+
 ## 2026-12-30: Registry and service plan boundary evidence
 
 The private write and service prepare/execute seams retain real plan
