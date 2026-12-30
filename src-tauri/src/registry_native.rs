@@ -1727,99 +1727,132 @@ fn parse_reg_data(text: &str) -> Result<Option<RawValue>, String> {
     Err("Unsupported registry value syntax".into())
 }
 
+/// Split the first '=' outside a quoted value name. This is also used to
+/// recognize real hex assignments before accepting a physical continuation.
+fn split_reg_assignment(line: &str) -> Result<(&str, &str), String> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '=' if !in_quotes => return Ok((&line[..index], &line[index + 1..])),
+            _ => {}
+        }
+    }
+    Err("Unsupported registry value syntax".into())
+}
+
+fn parse_reg_logical_line(
+    line: &str,
+    header_seen: &mut bool,
+    sections: &mut Vec<RegSection>,
+    value_count: &mut usize,
+) -> Result<(), String> {
+    let line = line.trim();
+    if !*header_seen {
+        if line.is_empty() {
+            return Ok(());
+        }
+        if line != "Windows Registry Editor Version 5.00" {
+            return Err("Unsupported registry export".into());
+        }
+        *header_seen = true;
+        return Ok(());
+    }
+    if line.is_empty() || line.starts_with(';') {
+        return Ok(());
+    }
+    if line.starts_with('[') {
+        if !line.ends_with(']') || line.len() < 3 {
+            return Err("Malformed registry key header".into());
+        }
+        let inner = &line[1..line.len() - 1];
+        let (delete, path) = match inner.strip_prefix('-') {
+            Some(path) => (true, path.to_string()),
+            None => (false, inner.to_string()),
+        };
+        short_key(&path)?;
+        if sections.len() >= MAX_IMPORT_SECTIONS {
+            return Err("Registry file holds too many keys".into());
+        }
+        sections.push(RegSection {
+            path,
+            delete,
+            values: Vec::new(),
+        });
+        return Ok(());
+    }
+    let section = sections.last_mut().ok_or("Registry value before any key")?;
+    let (lhs, rhs) = split_reg_assignment(line)?;
+    let name = if lhs == "@" {
+        String::new()
+    } else if lhs.starts_with('"') && lhs.ends_with('"') && lhs.len() >= 2 {
+        unescape_reg_string(&lhs[1..lhs.len() - 1])?
+    } else {
+        return Err("Unsupported registry value syntax".into());
+    };
+    validate_value_name(&name)?;
+    if *value_count >= MAX_TREE_VALUES {
+        return Err("Registry file holds too many values".into());
+    }
+    let value = parse_reg_data(rhs)?;
+    section.values.push((name, value));
+    *value_count += 1;
+    Ok(())
+}
+
 fn parse_reg_text(text: &str) -> Result<Vec<RegSection>, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    // Join hex continuations: a line whose last character is a backslash
-    // continues on the next line. Quoted strings end with a quote, never a
-    // backslash, so this cannot join a string line.
-    let mut logical: Vec<String> = Vec::new();
+    let mut sections = Vec::new();
+    let mut header_seen = false;
+    let mut value_count = 0usize;
+    // Retain only one pending hex assignment rather than collecting every
+    // physical line into a second copy. A comment ending in a backslash must
+    // never swallow the next key header and retarget its following values.
+    let mut pending: Option<String> = None;
     for raw_line in text.lines() {
         let line = raw_line.trim_end();
-        if let Some(previous) = logical.last_mut() {
-            if previous.ends_with('\\') {
-                previous.pop();
-                previous.push_str(line.trim_start());
-                continue;
+        if let Some(mut current) = pending.take() {
+            let part = line.trim_start();
+            if part.is_empty() || part.starts_with([';', '[']) {
+                return Err("Malformed registry hex continuation".into());
             }
-        }
-        logical.push(line.to_string());
-    }
-    let mut sections: Vec<RegSection> = Vec::new();
-    let mut header_seen = false;
-    for line in &logical {
-        let line = line.trim();
-        if !header_seen {
-            if line.is_empty() {
-                continue;
-            }
-            if line != "Windows Registry Editor Version 5.00" {
-                return Err("Unsupported registry export".into());
-            }
-            header_seen = true;
-            continue;
-        }
-        if line.is_empty() || line.starts_with(';') {
-            continue;
-        }
-        if line.starts_with('[') {
-            if !line.ends_with(']') || line.len() < 3 {
-                return Err("Malformed registry key header".into());
-            }
-            let inner = &line[1..line.len() - 1];
-            let (delete, path) = match inner.strip_prefix('-') {
-                Some(path) => (true, path.to_string()),
-                None => (false, inner.to_string()),
-            };
-            short_key(&path)?;
-            sections.push(RegSection {
-                path,
-                delete,
-                values: Vec::new(),
-            });
-            if sections.len() > MAX_IMPORT_SECTIONS {
-                return Err("Registry file holds too many keys".into());
-            }
-            continue;
-        }
-        let Some(section) = sections.last_mut() else {
-            return Err("Registry value before any key".into());
-        };
-        // Split at the first '=' outside the quoted name.
-        let mut in_quotes = false;
-        let mut escaped = false;
-        let mut split_at = None;
-        for (index, c) in line.char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match c {
-                '\\' if in_quotes => escaped = true,
-                '"' => in_quotes = !in_quotes,
-                '=' if !in_quotes => {
-                    split_at = Some(index);
-                    break;
+            if let Some(chunk) = part.strip_suffix('\\') {
+                if !chunk.ends_with(',') {
+                    return Err("Malformed registry hex continuation".into());
                 }
-                _ => {}
+                current.push_str(chunk);
+                pending = Some(current);
+            } else {
+                current.push_str(part);
+                parse_reg_logical_line(
+                    &current,
+                    &mut header_seen,
+                    &mut sections,
+                    &mut value_count,
+                )?;
             }
+            continue;
         }
-        let Some(split_at) = split_at else {
-            return Err("Unsupported registry value syntax".into());
-        };
-        let (lhs, rhs) = (&line[..split_at], &line[split_at + 1..]);
-        let name = if lhs == "@" {
-            String::new()
-        } else if lhs.starts_with('"') && lhs.ends_with('"') && lhs.len() >= 2 {
-            unescape_reg_string(&lhs[1..lhs.len() - 1])?
-        } else {
-            return Err("Unsupported registry value syntax".into());
-        };
-        validate_value_name(&name)?;
-        let value = parse_reg_data(rhs)?;
-        section.values.push((name, value));
-        if sections.iter().map(|s| s.values.len()).sum::<usize>() > MAX_TREE_VALUES {
-            return Err("Registry file holds too many values".into());
+        let line = line.trim();
+        if header_seen && line.ends_with(",\\") && !line.starts_with([';', '[']) {
+            let (_, rhs) = split_reg_assignment(line)?;
+            let prefix = rhs.trim().get(..4).unwrap_or("");
+            if !prefix.eq_ignore_ascii_case("hex:") && !prefix.eq_ignore_ascii_case("hex(") {
+                return Err("Malformed registry hex continuation".into());
+            }
+            pending = Some(line.strip_suffix('\\').expect("checked suffix").to_string());
+            continue;
         }
+        parse_reg_logical_line(line, &mut header_seen, &mut sections, &mut value_count)?;
+    }
+    if pending.is_some() {
+        return Err("Unfinished registry hex continuation".into());
     }
     if !header_seen || sections.is_empty() {
         return Err("Incomplete registry export".into());
@@ -3326,6 +3359,65 @@ mod typed_tests {
             assert_eq!(sections.len(), 1);
             assert_eq!(sections[0].values, [(String::new(), Some(raw))]);
         }
+    }
+
+    #[test]
+    fn registry_import_continuation_cannot_swallow_key_headers() {
+        let document = concat!(
+            "Windows Registry Editor Version 5.00\r\n",
+            "[HKEY_CURRENT_USER\\PrivateFixture\\First]\r\n",
+            "\"First\"=dword:00000001\r\n",
+            "; This comment ends with a backslash\\\r\n",
+            "[HKEY_CURRENT_USER\\PrivateFixture\\Second]\r\n",
+            "\"Second\"=hex:00,\\\r\n  01,ff\r\n",
+        );
+        let parsed = parse_reg_text(document).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].path.ends_with("\\First"));
+        assert_eq!(parsed[0].values.len(), 1);
+        assert!(parsed[1].path.ends_with("\\Second"));
+        assert_eq!(
+            parsed[1].values,
+            [(
+                "Second".to_string(),
+                Some(RawValue {
+                    kind: 3,
+                    bytes: vec![0, 1, 255]
+                })
+            )]
+        );
+        let head = "Windows Registry Editor Version 5.00\r\n[HKCU\\Software\\Fixture]\r\n";
+        for bad in [
+            "@=hex:00,\\",
+            "@=hex:00,\\\r\n[HKCU\\Software\\Other]\r\n",
+            "@=hex:00,\\\r\n; comment\r\n",
+            "@=dword:00000001,\\\r\n01\r\n",
+            "@=hex:00,\\\r\n01\\\r\n02",
+        ] {
+            assert!(parse_reg_text(&format!("{head}{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn registry_import_total_value_limit_counts_once_across_sections() {
+        let mut document = "Windows Registry Editor Version 5.00\r\n".to_string();
+        document.push_str("[HKCU\\Software\\Fixture\\One]\r\n");
+        document.push_str(&"@=dword:00000001\r\n".repeat(MAX_TREE_VALUES / 2));
+        document.push_str("[HKCU\\Software\\Fixture\\Two]\r\n");
+        document.push_str(&"@=dword:00000002\r\n".repeat(MAX_TREE_VALUES / 2));
+        let parsed = parse_reg_text(&document).unwrap();
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|section| section.values.len())
+                .sum::<usize>(),
+            MAX_TREE_VALUES
+        );
+        document.push_str("@=dword:00000003\r\n");
+        assert!(parse_reg_text(&document)
+            .err()
+            .unwrap()
+            .contains("too many values"));
     }
 
     #[test]
