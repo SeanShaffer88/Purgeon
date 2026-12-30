@@ -1,5 +1,46 @@
 # Development record
 
+## 2026-12-30: Historical exact latest-stable upgrade qualification
+
+The one-time workflow introduced at e2345224bb430dbf64590eb26c53953a9be546c8
+qualified only the already-built c18520540de6482e942f1e1d6b9ffbaa30ee0f9e
+candidate (tree 1dd6ee1420419bc3def1d7336d15eaae92c4692f). The workflow
+is retired from later candidates so unrelated PR updates do not repeat the
+same historical qualification. Its successful
+[run 52779603154](https://github.com/SeanShaffer88/Purgeon/actions/runs/52779603154)
+and existing artifact are unchanged.
+
+- Original successful Build run 52774998114, Purgeon-windows artifact
+  18250959364, archive SHA-256
+  56d6606339c73a1760f290de1a25a73507fabc5b9f24157764f335aa385197ae.
+  Archived package inputs matched the exact candidate source.
+- Prior published v1.7.0 Setup SHA-256
+  1b8bf04c10927026947ffd6036ed08d11cc9a4629f66f6b474a1442c544d0399.
+- Tested v1.8.0 Setup SHA-256
+  c0f2f831143d37af9b11f3758b6ddd132a7f978df8c11e76749d98e518a2aadb;
+  installed payload SHA-256
+  039cd6662c99c30a3ca60cd129124c1fa19d48868ce89f6bad178246bc79a924.
+  Verified companion PAF SHA-256
+  67236491912f400fcb17223f95ed706daf37142f1d5ee2caaf2d356cca4f69d8.
+- Sanitized qualification evidence artifact 18252489762, archive SHA-256
+  5d92d857f4c60367a20ac818ec45fdd75857a6be38e7d56c548050fe401dd909.
+  Its provenance.json SHA-256
+  fc11c8862bee2f040c3d9a9287a4879c80b2edfaafabdbf1fa6ec44cf756e5a7
+  and result.json SHA-256
+  2853bb13c66750633b956dea5f5981a84cfb5aba4deccbd5c21f1f72a4c69251
+  were independently checked against the downloaded evidence.
+
+The disposable GitHub-hosted runner passed prior installation, exact
+installed identity, candidate upgrade, reinstall and uninstall, with all
+ten installed CLI checks and four inert preservation sentinels. This is
+silent installer lifecycle evidence only; no GUI, live backup/recovery,
+running-instance upgrade, PAF upgrade, or physical Windows-client/VM
+qualification is claimed. It does not qualify any subsequently rebuilt
+package or current successor bytes. Fresh exact package verification and
+applicable full gates remain required under
+[RELEASE-PROMOTION.md](RELEASE-PROMOTION.md).
+
+
 ## 2026-12-30: Hold supplied recovery lease through native execution
 
 Registry write, registry import and service configuration used to validate an
