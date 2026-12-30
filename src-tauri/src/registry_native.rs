@@ -678,7 +678,7 @@ fn parse_typed_value(value_type: &str, data: &str) -> Result<RawValue, String> {
     }
 }
 
-fn set_raw(key: &RegKey, name: &str, raw: &RawValue) -> Result<(), String> {
+fn writable_raw_type(raw: &RawValue) -> Result<winreg::enums::RegType, String> {
     let kind = match raw.kind {
         0 => REG_NONE,
         1 => REG_SZ,
@@ -697,6 +697,11 @@ fn set_raw(key: &RegKey, name: &str, raw: &RawValue) -> Result<(), String> {
     if raw.bytes.len() > MAX_QUERY_VALUE_BYTES {
         return Err("Registry value is too large to write".into());
     }
+    Ok(kind)
+}
+
+fn set_raw(key: &RegKey, name: &str, raw: &RawValue) -> Result<(), String> {
+    let kind = writable_raw_type(raw)?;
     key.set_raw_value(
         name,
         &RegValue {
@@ -1765,6 +1770,16 @@ pub fn prepare_import(request: FileRequest, data_root: &Path) -> Result<PlanView
         if section.delete && is_protected_key(&section.path) {
             return Err("Protected Windows key, left in place".into());
         }
+        // Use the exact same closed raw-value policy as the writer, while
+        // still in read-only preparation. A bad later value cannot authorize
+        // an otherwise valid first write.
+        for raw in section
+            .values
+            .iter()
+            .filter_map(|(_, value)| value.as_ref())
+        {
+            writable_raw_type(raw)?;
+        }
     }
     let summary = format!(
         "Import {} key section(s) into {}",
@@ -2374,6 +2389,55 @@ mod typed_tests {
     }
 
     #[test]
+    fn raw_import_and_writer_share_the_closed_type_and_size_policy() {
+        for (kind, expected) in [
+            (0, REG_NONE),
+            (1, REG_SZ),
+            (2, REG_EXPAND_SZ),
+            (3, REG_BINARY),
+            (4, REG_DWORD),
+            (5, REG_DWORD_BIG_ENDIAN),
+            (7, REG_MULTI_SZ),
+            (8, REG_RESOURCE_LIST),
+            (9, REG_FULL_RESOURCE_DESCRIPTOR),
+            (10, REG_RESOURCE_REQUIREMENTS_LIST),
+            (11, REG_QWORD),
+        ] {
+            let raw = RawValue {
+                kind,
+                bytes: Vec::new(),
+            };
+            assert_eq!(writable_raw_type(&raw).unwrap(), expected);
+        }
+        assert_eq!(
+            writable_raw_type(&RawValue {
+                kind: 6,
+                bytes: vec![0]
+            })
+            .unwrap_err(),
+            "Registry link values cannot be written by this operation"
+        );
+        assert!(writable_raw_type(&RawValue {
+            kind: u32::MAX,
+            bytes: vec![]
+        })
+        .is_err());
+        assert!(writable_raw_type(&RawValue {
+            kind: 3,
+            bytes: vec![0; MAX_QUERY_VALUE_BYTES]
+        })
+        .is_ok());
+        assert_eq!(
+            writable_raw_type(&RawValue {
+                kind: 3,
+                bytes: vec![0; MAX_QUERY_VALUE_BYTES + 1]
+            })
+            .unwrap_err(),
+            "Registry value is too large to write"
+        );
+    }
+
+    #[test]
     fn typed_registry_values_refuse_invalid_and_overlong_text() {
         for (kind, data) in [
             ("REG_SZ", "embedded\0nul"),
@@ -2605,6 +2669,14 @@ mod typed_tests {
                 .contains(".reg extension")
         );
         assert!(validate_reg_file(&path_text, &scratch.0.join("missing")).is_err());
+        let outside = parent.join(format!(
+            "{}-outside.reg",
+            scratch.0.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(!outside.exists());
+        assert!(validate_reg_file(outside.to_str().unwrap(), &scratch.0)
+            .unwrap_err()
+            .contains("inside the Purgeon data folder"));
         assert_eq!(validate_reg_file(&path_text, &scratch.0).unwrap(), file);
         assert!(
             prepare_import(request(), &scratch.0).is_err(),
@@ -2627,6 +2699,18 @@ mod typed_tests {
             "Protected Windows key, left in place"
         );
         assert_eq!(std::fs::read(&file).unwrap().as_slice(), denied);
+        for (invalid, reason) in [
+            (
+                "hex(6):01",
+                "Registry link values cannot be written by this operation",
+            ),
+            ("hex(c):00", "Unsupported registry type"),
+        ] {
+            let data = format!("Windows Registry Editor Version 5.00\n[HKCU\\Software\\PurgeonTest]\n@=\"valid first value\"\n[HKCU\\Software\\PurgeonTest\\Child]\n\"Later\"={invalid}\n");
+            std::fs::write(&file, data.as_bytes()).unwrap();
+            assert_eq!(prepare_import(request(), &scratch.0).unwrap_err(), reason);
+            assert_eq!(std::fs::read(&file).unwrap().as_slice(), data.as_bytes());
+        }
         let data =
             b"Windows Registry Editor Version 5.00\n[HKCU\\Software\\PurgeonTest]\n@=\"fixture\"\n";
         std::fs::write(&file, data).unwrap();

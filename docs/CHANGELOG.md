@@ -5,7 +5,7 @@
 - Introduces a review-first Cleaner workspace with read-only exact file inspection, compact pagination and explicit protection and selection details.
 - Reports incomplete and stale scans without treating them as clean. Separates legacy cleanup and keeps uncertain outcomes out of success or automatic recovery.
 - Restricts cleanup to reviewed direct-file scope, protects retained profile data and leaves unsupported permanent Windows cleanup unavailable.
-- Registry import refuses a protected key deletion before any section can run. A numbered ControlSet and the CurrentControlSet alias no longer substitute for each other in the approved scope; mismatched legacy files require review.
+- Registry import refuses protected key deletion, unsupported raw types and registry link values before any section can run. A numbered ControlSet and the CurrentControlSet alias no longer substitute for each other in the approved scope; mismatched legacy files require review.
 
 Qualification is pending; no new production quarantine writer has been enabled.
 

@@ -621,6 +621,33 @@ mod tests {
         assert!(stopped.entries.is_empty());
     }
     #[test]
+    fn cancellation_at_each_observed_scan_checkpoint_never_returns_partial_rows() {
+        let s = Scratch::new();
+        fs::write(s.0.join("first"), b"one").unwrap();
+        fs::write(s.0.join("second"), b"two").unwrap();
+        let count = std::cell::Cell::new(0);
+        let complete = scan(s.root(), MAX_MS, || {
+            count.set(count.get() + 1);
+            false
+        });
+        assert_eq!(complete.status, Status::Complete);
+        assert_eq!(complete.entries.len(), 2);
+        assert!(count.get() > 1);
+        for stop_at in 1..=count.get() {
+            let polls = std::cell::Cell::new(0);
+            let stopped = scan(s.root(), MAX_MS, || {
+                polls.set(polls.get() + 1);
+                polls.get() >= stop_at
+            });
+            assert_eq!(stopped.status, Status::Canceled, "checkpoint {stop_at}");
+            assert_eq!(stopped.reason, Some("canceled"));
+            assert!(stopped.entries.is_empty());
+            assert_eq!(fs::read(s.0.join("first")).unwrap(), b"one");
+            assert_eq!(fs::read(s.0.join("second")).unwrap(), b"two");
+        }
+    }
+
+    #[test]
     fn malformed_or_non_directory_root_refuses() {
         let s = Scratch::new();
         fs::write(s.0.join("file"), b"x").unwrap();
@@ -665,6 +692,43 @@ mod tests {
         assert!(!claim2.canceled());
         drop(claim2);
         assert!(finish(second));
+        assert!(!finish(second), "completed token is stale");
+        assert!(matches!(claim(second, MAX_ENTRIES), Err("staleScan")));
+
+        // Actual completed observations refund only unused entry capacity.
+        let scratch = Scratch::new();
+        fs::write(scratch.0.join("direct"), b"fixture").unwrap();
+        fs::create_dir(scratch.0.join("unvisited")).unwrap();
+        let observed = begin().unwrap();
+        let result = claim(observed, MAX_ENTRIES)
+            .unwrap()
+            .scan(scratch.root(), MAX_MS);
+        assert_eq!(result.status, Status::Complete);
+        assert_eq!(result.visited, 2);
+        assert_eq!(result.entries.len(), 1);
+        assert!(!result.lookahead);
+        let a = claim(observed, MAX_ENTRIES).unwrap();
+        assert_eq!(a.limit, 4096);
+        drop(a);
+        let b = claim(observed, MAX_ENTRIES).unwrap();
+        assert_eq!(b.limit, 4092, "only the two visited entries were spent");
+        drop(b);
+        assert!(matches!(
+            claim(observed, MAX_ENTRIES),
+            Err("batchEntryBudget")
+        ));
+        assert!(finish(observed));
+
+        // A pre-canceled worker reports no findings and releases its slot.
+        let stopped = begin().unwrap();
+        let claimed = claim(stopped, MAX_ENTRIES).unwrap();
+        assert!(cancel(stopped));
+        let result = claimed.scan(scratch.root(), MAX_MS);
+        assert_eq!(result.status, Status::Canceled);
+        assert_eq!(result.visited, 0);
+        assert!(result.entries.is_empty());
+        assert!(finish(stopped));
+
         // An uncompleted worker consumes its reservation conservatively.
         let bounded = begin().unwrap();
         let a = claim(bounded, MAX_ENTRIES).unwrap();
