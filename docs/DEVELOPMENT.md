@@ -1,6 +1,27 @@
 # Development record
 
 
+## 2026-12-30: Registry and service plan boundary evidence
+
+The private write and service prepare/execute seams retain real plan
+reservation, caller binding, single-use consumption, optional recovery lease,
+read rechecks and native access ordering. Only their existing IO boundaries
+are substituted. The existing admission fixture checks cross-kind dispatch,
+invalid supplied leases, a foreign-caller inert record, changed prepared
+state, changed held state, exact scripted success and consumed-plan refusal.
+Each test holds one uniquely identified plan at a time and retires only its
+own record; it does not reset shared broker state or change plan expiry.
+
+The export test now uses actual preparation, substituting only the read
+observation. It checks containment, extension, existing leaf, invalid key,
+observation refusal, the encoded import-size limit, exact synthetic UTF-16
+output and a late destination collision. Output is a fresh checkout-owned
+fixture and both success and collision consume their plans. No predefined
+Windows registry keys, production files or SCM services are accessed by
+these tests. Native provider behavior and full release qualification remain
+separate, including the existing recursive deletion limitation.
+
+
 ## 2026-12-30: Cleaner scan command and refusal evidence
 
 The existing single global-batch test exercises the actual begin, cancel,

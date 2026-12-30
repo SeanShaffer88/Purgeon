@@ -1208,14 +1208,20 @@ fn capture_tree_hash(short: &str, sid: &str) -> Result<Option<String>, String> {
 }
 
 pub fn prepare_write(request: WriteRequest) -> Result<PlanView, String> {
+    prepare_write_with_io(request, &mut NativeRegistryWriteIo)
+}
+
+fn prepare_write_with_io(
+    request: WriteRequest,
+    io: &mut impl RegistryWriteIo,
+) -> Result<PlanView, String> {
     request.validate_name()?;
     let sid = broker::current_sid()?;
     let short = short_key(request.key())?;
     if matches!(request, WriteRequest::DeleteKey { .. }) && is_protected_key(request.key()) {
         return Err("Protected Windows key, left in place".into());
     }
-    let (target, before, prior) =
-        observe_prepared_write(&mut NativeRegistryWriteIo, &request, &short, &sid)?;
+    let (target, before, prior) = observe_prepared_write(io, &request, &short, &sid)?;
     let summary = request.summary();
     let id = store_plan(Pending {
         kind: PendingKind::Write {
@@ -1316,6 +1322,14 @@ fn delete_tree(short: &str, sid: &str) -> Result<(), String> {
 }
 
 pub fn execute_write(id: &str, recovery_token: Option<&str>) -> Result<OpResult, String> {
+    execute_write_with_io(id, recovery_token, &mut NativeRegistryWriteIo)
+}
+
+fn execute_write_with_io(
+    id: &str,
+    recovery_token: Option<&str>,
+    io: &mut impl RegistryWriteIo,
+) -> Result<OpResult, String> {
     let pending = take_plan(id)?;
     let PendingKind::Write {
         request,
@@ -1330,14 +1344,7 @@ pub fn execute_write(id: &str, recovery_token: Option<&str>) -> Result<OpResult,
         crate::recovery_lease::validate(token)?;
     }
     let sid = pending.caller_sid.clone();
-    apply_prepared_write(
-        &mut NativeRegistryWriteIo,
-        &request,
-        &short,
-        &sid,
-        target,
-        &before,
-    )
+    apply_prepared_write(io, &request, &short, &sid, target, &before)
 }
 
 // Private execution seam: production uses the exact existing held-key helpers.
@@ -2027,11 +2034,21 @@ fn encode_backup_text(text: &str, limit: usize) -> Result<Vec<u8>, String> {
 }
 
 pub fn prepare_export(request: FileRequest, data_root: &Path) -> Result<PlanView, String> {
+    prepare_export_with_observation(request, data_root, export_tree)
+}
+
+// Only the private read observation is substituted in the fixture; checked
+// destination selection, encoding limits and plan storage remain actual.
+fn prepare_export_with_observation(
+    request: FileRequest,
+    data_root: &Path,
+    observe: impl FnOnce(&str, &str) -> Result<(String, usize, usize), String>,
+) -> Result<PlanView, String> {
     let sid = broker::current_sid()?;
     let file = validate_reg_file(&request.file, data_root)?;
     let destination = crate::atomic_file::RegistryExportDestination::selected(file, data_root)?;
     let short = short_key(&request.key)?;
-    let (text, keys, values) = export_tree(&short, &sid)?;
+    let (text, keys, values) = observe(&short, &sid)?;
     let bytes = encode_backup_text(&text, MAX_IMPORT_BYTES)?;
     let summary = format!(
         "Export {keys} key(s) and {values} value(s) from {}",
@@ -2621,13 +2638,19 @@ fn observe_service<I: ServiceIo>(
 }
 
 pub fn prepare_service(request: ServiceRequest) -> Result<PlanView, String> {
+    prepare_service_with_io(request, &mut NativeServiceIo)
+}
+
+fn prepare_service_with_io(
+    request: ServiceRequest,
+    io: &mut impl ServiceIo,
+) -> Result<PlanView, String> {
     let (name, action) = parse_service_action(&request)?;
     let sid = broker::current_sid()?;
-    let mut io = NativeServiceIo;
     let manager = io
         .open_manager(SC_MANAGER_CONNECT)
         .map_err(|error| error.to_string())?;
-    let (existed, before_mode) = observe_service(&mut io, &manager, &name)?;
+    let (existed, before_mode) = observe_service(io, &manager, &name)?;
     let summary = match &action {
         ServiceAction::SetStartMode { .. } => {
             format!("Set the start mode of service {name}")
@@ -2657,6 +2680,14 @@ pub fn prepare_service(request: ServiceRequest) -> Result<PlanView, String> {
 }
 
 pub fn execute_service(id: &str, recovery_token: Option<&str>) -> Result<OpResult, String> {
+    execute_service_with_io(id, recovery_token, &mut NativeServiceIo)
+}
+
+fn execute_service_with_io(
+    id: &str,
+    recovery_token: Option<&str>,
+    io: &mut impl ServiceIo,
+) -> Result<OpResult, String> {
     let pending = take_plan(id)?;
     let PendingKind::Service {
         name,
@@ -2670,7 +2701,7 @@ pub fn execute_service(id: &str, recovery_token: Option<&str>) -> Result<OpResul
     if let Some(token) = recovery_token {
         crate::recovery_lease::validate(token)?;
     }
-    apply_service(&mut NativeServiceIo, &name, action, existed, before_mode)
+    apply_service(io, &name, action, existed, before_mode)
 }
 
 // This private decision function receives only the consumed prepared state.
@@ -3705,47 +3736,131 @@ mod typed_tests {
 
     #[test]
     fn registry_export_plan_commits_only_owned_synthetic_file_through_actual_command() {
-        let root = std::env::temp_dir().join(format!(
+        let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = parent.join(format!(
             "purgeon-reg-export-fixture-{}",
             broker::random_id().unwrap()
         ));
         std::fs::create_dir(&root).unwrap();
-        let document = "Windows Registry Editor Version 5.00\r\n[HKCU\\Software\\PrivateFixture]\r\n@=dword:00000001\r\n";
-        let bytes = encode_backup_text(document, MAX_IMPORT_BYTES).unwrap();
-        let new_plan = |path: &Path| {
-            store_plan(Pending {
-                kind: PendingKind::Export {
-                    destination: crate::atomic_file::RegistryExportDestination::selected(
-                        path.to_path_buf(),
-                        &root,
-                    )
-                    .unwrap(),
-                    bytes: bytes.clone(),
-                },
-                caller_sid: broker::current_sid().unwrap(),
-                prepared: Instant::now(),
-            })
-            .unwrap()
+        struct ExportScratch(PathBuf);
+        impl Drop for ExportScratch {
+            fn drop(&mut self) {
+                for name in ["backup.reg", "collision.reg", "occupied.reg"] {
+                    let path = self.0.join(name);
+                    if path.is_file() {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let scratch = ExportScratch(root);
+        let root = &scratch.0;
+        let caller = broker::current_sid().unwrap();
+        let request = |path: &Path| FileRequest {
+            key: FIXTURE_KEY.into(),
+            file: path.to_str().unwrap().to_string(),
         };
+        let document = "Windows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\Software\\PurgeonSynthetic]\r\n@=dword:00000001\r\n".to_string();
+        let bytes = encode_backup_text(&document, MAX_IMPORT_BYTES).unwrap();
+        let new_plan = |path: &Path| {
+            let plan = prepare_export_with_observation(request(path), root, |short, sid| {
+                assert_eq!(short, FIXTURE_KEY);
+                assert!(sid == caller, "unexpected caller scope");
+                Ok((document.clone(), 1, 1))
+            })
+            .unwrap();
+            let id = TestPlanId(plan.id);
+            assert_eq!(
+                plan.summary,
+                format!("Export 1 key(s) and 1 value(s) from {FIXTURE_KEY}")
+            );
+            assert!(plan.prior.is_none());
+            id
+        };
+
+        // The real destination selection and key grammar must run before
+        // any observation. All names refer only to this fresh fixture.
+        let bad_extension = root.join("backup.txt");
+        assert!(
+            prepare_export_with_observation(request(&bad_extension), root, |_, _| {
+                panic!("invalid extension reached observation")
+            })
+            .unwrap_err()
+            .contains(".reg extension")
+        );
+        let outside = parent.join(format!(
+            "{}-outside.reg",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(!outside.exists());
+        assert!(
+            prepare_export_with_observation(request(&outside), root, |_, _| {
+                panic!("outside destination reached observation")
+            })
+            .unwrap_err()
+            .contains("inside the Purgeon data folder")
+        );
+        let occupied = root.join("occupied.reg");
+        std::fs::write(&occupied, b"inert existing file").unwrap();
+        assert!(
+            prepare_export_with_observation(request(&occupied), root, |_, _| {
+                panic!("occupied leaf reached observation")
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"inert existing file");
         let file = root.join("backup.reg");
+        assert!(!file.exists());
+        let invalid_key = FileRequest {
+            key: r"HKU\.DEFAULT\Invalid".into(),
+            file: file.to_str().unwrap().into(),
+        };
+        assert!(prepare_export_with_observation(invalid_key, root, |_, _| {
+            panic!("invalid key reached observation")
+        })
+        .is_err());
+        assert_eq!(
+            prepare_export_with_observation(request(&file), root, |_, _| {
+                Err("synthetic observation refused".into())
+            })
+            .unwrap_err(),
+            "synthetic observation refused"
+        );
+        assert_eq!(
+            prepare_export_with_observation(request(&file), root, |_, _| {
+                // Even a bounded observed string must fit the UTF-16 importer.
+                Ok(("a".repeat(MAX_IMPORT_BYTES / 2), 1, 1))
+            })
+            .unwrap_err(),
+            "Registry backup would exceed the supported import limit"
+        );
+        assert!(!file.exists());
+
         let id = new_plan(&file);
         assert!(!file.exists());
         let actual =
-            tauri::async_runtime::block_on(crate::execute_registry_export(id.clone())).unwrap();
+            tauri::async_runtime::block_on(crate::execute_registry_export(id.0.clone())).unwrap();
         assert!(actual.ok, "{:?}", actual.error);
         assert_eq!(std::fs::read(&file).unwrap(), bytes);
-        assert!(tauri::async_runtime::block_on(crate::execute_registry_export(id)).is_err());
+        assert!(
+            tauri::async_runtime::block_on(crate::execute_registry_export(id.0.clone())).is_err()
+        );
 
         let collision = root.join("collision.reg");
         let id = new_plan(&collision);
         std::fs::write(&collision, b"existing inert file").unwrap();
-        let actual = tauri::async_runtime::block_on(crate::execute_registry_export(id)).unwrap();
+        let actual =
+            tauri::async_runtime::block_on(crate::execute_registry_export(id.0.clone())).unwrap();
         assert!(!actual.ok);
         assert!(actual.error.unwrap().contains("already exists"));
         assert_eq!(std::fs::read(&collision).unwrap(), b"existing inert file");
-        std::fs::remove_file(file).unwrap();
-        std::fs::remove_file(collision).unwrap();
-        std::fs::remove_dir(root).unwrap();
+        assert!(
+            tauri::async_runtime::block_on(crate::execute_registry_export(id.0.clone())).is_err()
+        );
+        let cleaned_path = root.to_path_buf();
+        drop(scratch);
+        assert!(!cleaned_path.exists());
     }
 
     #[test]
@@ -4097,6 +4212,7 @@ mod typed_tests {
             }
         }
         exercise_import_dispatch(&scratch.0, &file);
+        exercise_write_service_dispatch();
     }
 
     #[test]
@@ -4871,6 +4987,223 @@ mod typed_tests {
             .unwrap_err()
             .contains("missing or already used"));
         assert_eq!(std::fs::read(file).unwrap().as_slice(), original.as_bytes());
+    }
+
+    // The guard retires only its own fixture plan if an assertion panics.
+    // It uses the real take path and never executes a native operation.
+    struct TestPlanId(String);
+    impl Drop for TestPlanId {
+        fn drop(&mut self) {
+            let _ = take_plan(&self.0);
+        }
+    }
+
+    fn prepare_scripted_write(caller: &str) -> TestPlanId {
+        let mut io = ScriptedRegistry::with_caller(
+            vec![
+                Step::Open(KEY_READ, Ok(Some(10))),
+                Step::Read(10, "".into(), Ok(Some(value(1)))),
+            ]
+            .into(),
+            caller.to_string(),
+        );
+        let plan = prepare_write_with_io(set_request(), &mut io).unwrap();
+        let id = TestPlanId(plan.id);
+        assert_eq!(
+            plan.summary,
+            format!("Set value (Default) under {FIXTURE_KEY}")
+        );
+        let prior = plan.prior.unwrap();
+        assert!(prior.key_existed);
+        assert_eq!(prior.value_existed, Some(true));
+        assert_eq!(prior.value_kind.as_deref(), Some("Binary"));
+        assert_eq!(prior.data.as_deref(), Some("01"));
+        assert!(io.0.is_empty());
+        id
+    }
+
+    fn prepare_scripted_service() -> TestPlanId {
+        let mut steps = service_observed("demand");
+        service_finish(&mut steps, false);
+        let mut io = ScriptedServiceIo::new(steps);
+        let plan = prepare_service_with_io(
+            ServiceRequest::SetStartMode {
+                name: "SyntheticService".into(),
+                mode: "delayed-auto".into(),
+            },
+            &mut io,
+        )
+        .unwrap();
+        let id = TestPlanId(plan.id);
+        assert_eq!(
+            plan.summary,
+            "Set the start mode of service SyntheticService"
+        );
+        let prior = plan.prior.unwrap();
+        assert!(prior.key_existed);
+        assert_eq!(prior.value_existed, None);
+        assert_eq!(prior.value_kind.as_deref(), Some("ServiceStartMode"));
+        assert_eq!(prior.data.as_deref(), Some("demand"));
+        io.finish();
+        id
+    }
+
+    // Run these inside the existing plan-admission test so the additional
+    // cases do not create another concurrently reserving registry test.
+    // Only one unique plan is live at a time, even in failure cases.
+    fn exercise_write_service_dispatch() {
+        let caller = broker::current_sid().unwrap();
+        let mut no_write = ScriptedRegistry::new(std::collections::VecDeque::new());
+        let mut no_service = ScriptedServiceIo::new(vec![]);
+        let wrong = prepare_scripted_write(&caller);
+        assert_eq!(
+            execute_service_with_io(&wrong.0, None, &mut no_service).unwrap_err(),
+            "Registry plan kind does not match",
+        );
+        assert!(execute_write_with_io(&wrong.0, None, &mut no_write)
+            .unwrap_err()
+            .contains("missing or already used"));
+        let wrong = prepare_scripted_service();
+        assert_eq!(
+            execute_write_with_io(&wrong.0, None, &mut no_write).unwrap_err(),
+            "Registry plan kind does not match",
+        );
+        assert!(execute_service_with_io(&wrong.0, None, &mut no_service)
+            .unwrap_err()
+            .contains("missing or already used"));
+
+        let denied = prepare_scripted_write(&caller);
+        assert_eq!(
+            execute_write_with_io(&denied.0, Some("invalid-synthetic-lease"), &mut no_write)
+                .unwrap_err(),
+            "Unknown recovery lease",
+        );
+        assert!(execute_write_with_io(&denied.0, None, &mut no_write)
+            .unwrap_err()
+            .contains("missing or already used"));
+        let denied = prepare_scripted_service();
+        assert_eq!(
+            execute_service_with_io(&denied.0, Some("invalid-synthetic-lease"), &mut no_service)
+                .unwrap_err(),
+            "Unknown recovery lease",
+        );
+        assert!(execute_service_with_io(&denied.0, None, &mut no_service)
+            .unwrap_err()
+            .contains("missing or already used"));
+
+        // An inert foreign-caller record exercises the actual caller
+        // binding. Do not insert a synthetic expired record: the shared
+        // store legitimately prunes those while other tests reserve plans.
+        let foreign = TestPlanId(
+            store_plan(Pending {
+                kind: PendingKind::Service {
+                    name: "SyntheticService".into(),
+                    action: ServiceAction::Delete,
+                    before_mode: None,
+                    existed: false,
+                },
+                caller_sid: FIXTURE_SID.into(),
+                prepared: Instant::now(),
+            })
+            .unwrap(),
+        );
+        assert_eq!(
+            execute_service_with_io(&foreign.0, None, &mut no_service).unwrap_err(),
+            "Registry caller identity changed",
+        );
+        assert!(execute_service_with_io(&foreign.0, None, &mut no_service)
+            .unwrap_err()
+            .contains("missing or already used"));
+
+        for late in [false, true] {
+            let stale = prepare_scripted_write(&caller);
+            let mut steps = vec![Step::Open(KEY_READ, Ok(Some(10)))];
+            steps.push(Step::Read(
+                10,
+                "".into(),
+                Ok(Some(if late { value(1) } else { value(9) })),
+            ));
+            if late {
+                steps.extend([
+                    Step::Open(KEY_SET_VALUE, Ok(Some(20))),
+                    Step::Read(20, "".into(), Ok(Some(value(9)))),
+                ]);
+            }
+            let mut io = ScriptedRegistry::with_caller(steps.into(), caller.clone());
+            let expected = if late {
+                "Registry value changed before writing; review again"
+            } else {
+                "Registry state changed after preparation; review again"
+            };
+            assert_eq!(
+                execute_write_with_io(&stale.0, None, &mut io).unwrap_err(),
+                expected
+            );
+            assert!(io.0.is_empty());
+            assert!(execute_write_with_io(&stale.0, None, &mut no_write)
+                .unwrap_err()
+                .contains("missing or already used"));
+
+            let stale = prepare_scripted_service();
+            let mut steps = service_observed(if late { "demand" } else { "disabled" });
+            if late {
+                steps.extend([
+                    ServiceStep::Open(1, SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG, Ok(3)),
+                    ServiceStep::Query(3, Ok("disabled".into())),
+                ]);
+            }
+            service_finish(&mut steps, late);
+            let mut io = ScriptedServiceIo::new(steps);
+            let expected = if late {
+                "Service state changed before configuration; review again"
+            } else {
+                "Service state changed after preparation; review again"
+            };
+            assert_eq!(
+                execute_service_with_io(&stale.0, None, &mut io).unwrap_err(),
+                expected
+            );
+            io.finish();
+            assert!(execute_service_with_io(&stale.0, None, &mut no_service)
+                .unwrap_err()
+                .contains("missing or already used"));
+        }
+
+        let ready = prepare_scripted_write(&caller);
+        let mut io = ScriptedRegistry::with_caller(
+            vec![
+                Step::Open(KEY_READ, Ok(Some(10))),
+                Step::Read(10, "".into(), Ok(Some(value(1)))),
+                Step::Open(KEY_SET_VALUE, Ok(Some(20))),
+                Step::Read(20, "".into(), Ok(Some(value(1)))),
+                Step::Set(20, "".into(), value(2), Ok(())),
+                Step::Read(20, "".into(), Ok(Some(value(2)))),
+            ]
+            .into(),
+            caller,
+        );
+        assert_verified(execute_write_with_io(&ready.0, None, &mut io));
+        assert!(io.0.is_empty());
+        assert!(execute_write_with_io(&ready.0, None, &mut no_write)
+            .unwrap_err()
+            .contains("missing or already used"));
+
+        let ready = prepare_scripted_service();
+        let mut steps = service_mutation(SERVICE_CHANGE_CONFIG);
+        steps.extend([
+            ServiceStep::ChangeType(3, 2, Ok(())),
+            ServiceStep::ChangeDelayed(3, true, Ok(())),
+            ServiceStep::Query(3, Ok("delayed-auto".into())),
+        ]);
+        service_finish(&mut steps, true);
+        let mut io = ScriptedServiceIo::new(steps);
+        assert_verified(execute_service_with_io(&ready.0, None, &mut io));
+        io.finish();
+        assert!(execute_service_with_io(&ready.0, None, &mut no_service)
+            .unwrap_err()
+            .contains("missing or already used"));
+        assert!(no_write.0.is_empty());
+        no_service.finish();
     }
 
     fn scripted_import(sections: &[RegSection], steps: Vec<Step>) -> Result<OpResult, String> {
