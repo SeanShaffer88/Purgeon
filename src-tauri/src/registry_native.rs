@@ -392,38 +392,60 @@ fn enum_subkey_names(key: &RegKey) -> Result<Vec<String>, String> {
             written: *mut u64,
         ) -> i32;
     }
+    enum_subkey_names_with(MAX_TREE_KEYS, |index, buffer, len| unsafe {
+        RegEnumKeyExW(
+            key.raw_handle(),
+            index,
+            buffer.as_mut_ptr(),
+            len,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    })
+}
+
+fn enum_subkey_names_with(
+    max_keys: usize,
+    mut call: impl FnMut(u32, &mut [u16], &mut u32) -> i32,
+) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
-    for index in 0..MAX_TREE_KEYS as u32 {
+    let mut seen = std::collections::HashSet::new();
+    for index in 0..=max_keys as u32 {
         let mut buffer = vec![0u16; 1024];
         let mut len = buffer.len() as u32;
-        let code = unsafe {
-            RegEnumKeyExW(
-                key.raw_handle(),
-                index,
-                buffer.as_mut_ptr(),
-                &mut len,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
+        let code = call(index, &mut buffer, &mut len);
         if code == 259 {
-            break;
+            return Ok(names);
         }
         if code != 0 {
             return Err(std::io::Error::from_raw_os_error(code).to_string());
         }
-        buffer.truncate(len as usize);
-        names.push(String::from_utf16_lossy(&buffer));
-        if names.len() >= MAX_TREE_KEYS {
+        if len == 0 || len as usize >= buffer.len() {
+            return Err("Registry subkey name length is invalid".into());
+        }
+        let name = String::from_utf16(&buffer[..len as usize])
+            .map_err(|_| "Registry subkey name is not valid UTF-16")?;
+        if name == "." || name == ".." || name.contains(['\\', '/', '\0', '\r', '\n']) {
+            return Err("Registry subkey name cannot be exported safely".into());
+        }
+        if !seen.insert(name.clone()) {
+            return Err("Registry enumeration repeated a subkey; try again".into());
+        }
+        if names.len() >= max_keys {
             return Err("Registry key tree is too large".into());
         }
+        names.push(name);
     }
-    Ok(names)
+    Err("Registry key tree is too large".into())
 }
 
 fn enum_raw_values(key: &RegKey) -> Result<Vec<(String, RawValue)>, String> {
+    enum_raw_values_limited(key, MAX_EXPORT_BYTES)
+}
+
+fn enum_raw_values_limited(key: &RegKey, limit: usize) -> Result<Vec<(String, RawValue)>, String> {
     #[link(name = "advapi32")]
     extern "system" {
         fn RegEnumValueW(
@@ -437,21 +459,18 @@ fn enum_raw_values(key: &RegKey) -> Result<Vec<(String, RawValue)>, String> {
             size: *mut u32,
         ) -> i32;
     }
-    enum_raw_values_with(
-        MAX_EXPORT_BYTES,
-        |index, name, name_len, kind, data, size| unsafe {
-            RegEnumValueW(
-                key.raw_handle(),
-                index,
-                name.as_mut_ptr(),
-                name_len,
-                std::ptr::null_mut(),
-                kind,
-                data.map_or(std::ptr::null_mut(), |buffer| buffer.as_mut_ptr()),
-                size,
-            )
-        },
-    )
+    enum_raw_values_with(limit, |index, name, name_len, kind, data, size| unsafe {
+        RegEnumValueW(
+            key.raw_handle(),
+            index,
+            name.as_mut_ptr(),
+            name_len,
+            std::ptr::null_mut(),
+            kind,
+            data.map_or(std::ptr::null_mut(), |buffer| buffer.as_mut_ptr()),
+            size,
+        )
+    })
 }
 
 /// Keep the first observation separate from the second Windows call. A changed
@@ -1113,8 +1132,9 @@ impl WriteRequest {
 fn capture_tree_hash(short: &str, sid: &str) -> Result<Option<String>, String> {
     match open(short, sid, KEY_READ)? {
         None => Ok(None),
-        Some(_) => {
-            let (text, _, _) = export_tree(short, sid)?;
+        Some(key) => {
+            let display = export_display_root(short)?;
+            let (text, _, _) = export_held_tree(&key, &display, MAX_EXPORT_BYTES)?;
             Ok(Some(typed_hash(text.as_bytes())))
         }
     }
@@ -1427,7 +1447,16 @@ fn hex_list(bytes: &[u8]) -> String {
 
 fn reg_value_rhs(raw: &RawValue) -> String {
     match raw.kind {
-        1 => format!("\"{}\"", escape_reg_string(&decode_utf16z(&raw.bytes))),
+        1 => {
+            // Quoted text is only safe when it round-trips every original byte.
+            // Preserve malformed text, embedded line breaks and extra NULs as hex.
+            let text = decode_utf16z(&raw.bytes);
+            if !text.contains(['\0', '\r', '\n']) && utf16z(&text) == raw.bytes {
+                format!("\"{}\"", escape_reg_string(&text))
+            } else {
+                format!("hex(1):{}", hex_list(&raw.bytes))
+            }
+        }
         4 if raw.bytes.len() == 4 => format!(
             "dword:{:08x}",
             u32::from_le_bytes(raw.bytes.as_slice().try_into().expect("length checked"))
@@ -1444,76 +1473,124 @@ fn reg_value_rhs(raw: &RawValue) -> String {
 /// Serializes one key tree to .reg text. Returns (text, key count, value
 /// count). The root must exist.
 fn export_tree(short: &str, sid: &str) -> Result<(String, usize, usize), String> {
-    fn walk(
-        short: &str,
-        display: &str,
-        sid: &str,
-        lines: &mut Vec<String>,
-        counts: &mut (usize, usize),
-    ) -> Result<(), String> {
-        let Some(key) = open(short, sid, KEY_READ)? else {
-            return Ok(());
-        };
-        counts.0 += 1;
-        if counts.0 > MAX_TREE_KEYS {
-            return Err("Registry key tree is too large to export".into());
-        }
-        lines.push(format!("[{display}]"));
-        let mut values = enum_raw_values(&key)?;
-        values.sort_by(|a, b| {
-            let rank = |name: &str| if name.is_empty() { 0 } else { 1 };
-            rank(&a.0)
-                .cmp(&rank(&b.0))
-                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
-        });
-        for (name, raw) in &values {
-            counts.1 += 1;
-            if counts.1 > MAX_TREE_VALUES {
-                return Err("Registry key tree holds too many values to export".into());
-            }
-            let lhs = if name.is_empty() {
-                "@".to_string()
-            } else {
-                format!("\"{}\"", escape_reg_string(name))
-            };
-            lines.push(format!("{lhs}={}", reg_value_rhs(raw)));
-        }
-        lines.push(String::new());
-        let mut subkeys = enum_subkey_names(&key)?;
-        subkeys.sort_by_key(|a| a.to_lowercase());
-        for name in subkeys {
-            walk(
-                &format!("{short}\\{name}"),
-                &format!("{display}\\{name}"),
-                sid,
-                lines,
-                counts,
-            )?;
-        }
-        Ok(())
-    }
+    let display_root = export_display_root(short)?;
+    let key = open(short, sid, KEY_READ)?.ok_or(NOT_FOUND_TEXT)?;
+    export_held_tree(&key, &display_root, MAX_EXPORT_BYTES)
+}
+
+fn export_display_root(short: &str) -> Result<String, String> {
     let (hive, rest) = split_key(short)?;
-    let display_root = format!(
+    Ok(format!(
         "{}\\{rest}",
         if hive == "HKLM" {
             "HKEY_LOCAL_MACHINE"
         } else {
             "HKEY_CURRENT_USER"
         }
-    );
-    let mut lines = vec![
-        "Windows Registry Editor Version 5.00".to_string(),
-        String::new(),
-    ];
-    let mut counts = (0usize, 0usize);
-    walk(short, &display_root, sid, &mut lines, &mut counts)?;
-    if counts.0 == 0 {
-        return Err(NOT_FOUND_TEXT.into());
-    }
-    let text = lines.join("\r\n") + "\r\n";
-    if text.len() > MAX_EXPORT_BYTES {
+    ))
+}
+
+fn append_export_line(text: &mut String, line: &str, limit: usize) -> Result<(), String> {
+    if text
+        .len()
+        .checked_add(line.len())
+        .and_then(|n| n.checked_add(2))
+        .is_none_or(|n| n > limit)
+    {
         return Err("Registry export is too large".into());
     }
+    text.push_str(line);
+    text.push_str("\r\n");
+    Ok(())
+}
+
+/// Walk children relative to their held parent, refusing missing or linked
+/// children instead of treating the resulting partial backup as complete.
+/// The size cap bounds accumulated UTF-8 text, not total process memory.
+fn export_held_tree(
+    root: &RegKey,
+    display_root: &str,
+    limit: usize,
+) -> Result<(String, usize, usize), String> {
+    fn walk(
+        key: &RegKey,
+        display: &str,
+        text: &mut String,
+        counts: &mut (usize, usize),
+        limit: usize,
+        depth: usize,
+    ) -> Result<(), String> {
+        // A conservative cap on stack use, independent of the total key cap.
+        if depth > 256 {
+            return Err("Registry key tree is too deep to export".into());
+        }
+        if display.contains(['\r', '\n', '\0']) {
+            return Err("Registry key name cannot be exported safely".into());
+        }
+        no_link(key)?;
+        counts.0 += 1;
+        if counts.0 > MAX_TREE_KEYS {
+            return Err("Registry key tree is too large to export".into());
+        }
+        append_export_line(text, &format!("[{display}]"), limit)?;
+        // Do not allocate a second 64 MiB of raw data when little space is left.
+        let remaining = limit.saturating_sub(text.len());
+        let mut values = enum_raw_values_limited(key, remaining)?;
+        values.sort_by(|a, b| {
+            let rank = |name: &str| if name.is_empty() { 0 } else { 1 };
+            rank(&a.0)
+                .cmp(&rank(&b.0))
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (name, raw) in &values {
+            counts.1 += 1;
+            if counts.1 > MAX_TREE_VALUES {
+                return Err("Registry key tree holds too many values to export".into());
+            }
+            if name.contains(['\r', '\n', '\0']) {
+                return Err("Registry value name cannot be exported safely".into());
+            }
+            let lhs = if name.is_empty() {
+                "@".to_string()
+            } else {
+                format!("\"{}\"", escape_reg_string(name))
+            };
+            append_export_line(text, &format!("{lhs}={}", reg_value_rhs(raw)), limit)?;
+        }
+        drop(values);
+        append_export_line(text, "", limit)?;
+        let mut subkeys = enum_subkey_names(key)?;
+        subkeys.sort_by(|a, b| {
+            a.to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        for name in subkeys {
+            let child = key
+                .open_subkey_with_options_flags(
+                    &name,
+                    REG_OPTION_OPEN_LINK,
+                    KEY_READ | KEY_WOW64_64KEY,
+                )
+                .map_err(|e| format!("Registry child changed or cannot be opened: {e}"))?;
+            walk(
+                &child,
+                &format!("{display}\\{name}"),
+                text,
+                counts,
+                limit,
+                depth + 1,
+            )?;
+        }
+        Ok(())
+    }
+
+    let mut text = String::new();
+    append_export_line(&mut text, "Windows Registry Editor Version 5.00", limit)?;
+    append_export_line(&mut text, "", limit)?;
+    let mut counts = (0usize, 0usize);
+    walk(root, display_root, &mut text, &mut counts, limit, 0)?;
     Ok((text, counts.0, counts.1))
 }
 
@@ -1795,9 +1872,6 @@ pub fn prepare_export(request: FileRequest, data_root: &Path) -> Result<PlanView
     let sid = broker::current_sid()?;
     let file = validate_reg_file(&request.file, data_root)?;
     let short = short_key(&request.key)?;
-    if open(&short, &sid, KEY_READ)?.is_none() {
-        return Err(NOT_FOUND_TEXT.into());
-    }
     let (text, keys, values) = export_tree(&short, &sid)?;
     let mut bytes = vec![0xff, 0xfe];
     for word in text.encode_utf16() {
@@ -3107,6 +3181,85 @@ mod typed_tests {
             .contains("Unsupported service start mode"));
     }
 
+    #[test]
+    fn subkey_enumeration_rejects_invalid_and_partial_observations() {
+        let put = |name: &[u16], buffer: &mut [u16], len: &mut u32| {
+            buffer[..name.len()].copy_from_slice(name);
+            *len = name.len() as u32;
+        };
+        let good = enum_subkey_names_with(2, |index, buffer, len| {
+            if index < 2 {
+                put(&[b'A' as u16 + index as u16], buffer, len);
+                0
+            } else {
+                259
+            }
+        })
+        .unwrap();
+        assert_eq!(good, ["A", "B"]);
+        for bad in [
+            vec![],
+            vec![0xd800],
+            vec![b'/' as u16],
+            vec![0],
+            vec![13],
+            vec![46],
+        ] {
+            assert!(enum_subkey_names_with(2, |_, buffer, len| {
+                put(&bad, buffer, len);
+                0
+            })
+            .is_err());
+        }
+        assert!(enum_subkey_names_with(2, |_, buffer, len| {
+            *len = buffer.len() as u32;
+            0
+        })
+        .is_err());
+        assert!(enum_subkey_names_with(2, |_, buffer, len| {
+            put(&[65], buffer, len);
+            0
+        })
+        .unwrap_err()
+        .contains("repeated"));
+        assert!(enum_subkey_names_with(2, |index, buffer, len| {
+            if index == 1 {
+                return 5;
+            }
+            put(&[65], buffer, len);
+            0
+        })
+        .is_err());
+        assert!(enum_subkey_names_with(1, |index, buffer, len| {
+            put(&[65 + index as u16], buffer, len);
+            0
+        })
+        .unwrap_err()
+        .contains("too large"));
+    }
+
+    #[test]
+    fn registry_export_text_is_bounded_and_preserves_noncanonical_strings() {
+        let mut text = String::new();
+        append_export_line(&mut text, "abc", 5).unwrap();
+        assert_eq!(text, "abc\r\n");
+        assert!(append_export_line(&mut text, "", 5).is_err());
+        assert_eq!(text, "abc\r\n");
+        for bytes in [
+            vec![65],                // odd-sized
+            vec![0, 0xd8, 0, 0],     // unpaired surrogate
+            vec![65, 0, 0, 0, 0, 0], // extra terminator
+            utf16z("line\nbreak"),
+            utf16z("embedded\0nul"),
+            vec![65, 0], // missing terminator
+        ] {
+            let raw = RawValue { kind: 1, bytes };
+            let rhs = reg_value_rhs(&raw);
+            assert!(rhs.starts_with("hex(1):"));
+            assert_eq!(parse_reg_data(&rhs).unwrap(), Some(raw));
+        }
+    }
+
     // An application hive is a new ordinary test file, opened by a private
     // handle. It is not mounted under HKCU/HKLM. Never substitute a real key
     // or an existing hive if Windows refuses the fixture.
@@ -3186,6 +3339,20 @@ mod typed_tests {
             assert_eq!(observed.len(), 2);
             assert_eq!(observed.get(""), Some(&default));
             assert_eq!(observed.get("Named"), Some(&named));
+            let (text, keys, values) =
+                export_held_tree(&hive, "HKEY_CURRENT_USER\\PrivateFixture", 4096).unwrap();
+            assert_eq!((keys, values), (3, 2));
+            let sections = parse_reg_text(&text).unwrap();
+            assert_eq!(sections.len(), 3);
+            assert_eq!(
+                sections[0].values,
+                [
+                    (String::new(), Some(default.clone())),
+                    ("Named".to_string(), Some(named.clone())),
+                ]
+            );
+            assert!(export_held_tree(&hive, "HKEY_CURRENT_USER\\PrivateFixture", 70).is_err());
+            assert!(export_held_tree(&hive, "HKEY_CURRENT_USER\\Bad\nHeader", 4096).is_err());
             assert!(read_raw(&hive, "Named\0Alias").is_err());
             assert!(set_raw(&hive, "Named\0Alias", &default).is_err());
             assert!(write(&hive, "Named\0Alias", None).is_err());
