@@ -3097,11 +3097,33 @@ mod typed_tests {
         {
             let hive = RegKey::load_app_key_with_flags(
                 &file,
-                KEY_READ | KEY_SET_VALUE,
+                KEY_READ | KEY_SET_VALUE | KEY_CREATE_SUB_KEY,
                 REG_PROCESS_APPKEY,
             )
             .unwrap();
             assert!(enum_raw_values(&hive).unwrap().is_empty());
+            assert!(enum_subkey_names(&hive).unwrap().is_empty());
+            for name in ["First", "Second"] {
+                let (child, _) = hive
+                    .create_subkey_with_flags(name, KEY_READ | KEY_SET_VALUE)
+                    .unwrap();
+                assert!(enum_raw_values(&child).unwrap().is_empty());
+            }
+            let mut child_names = enum_subkey_names(&hive).unwrap();
+            child_names.sort();
+            assert_eq!(child_names, ["First", "Second"]);
+            // One additional private value exceeds the compiled reader's
+            // 32 KiB cap while remaining within the inventory reader's cap.
+            let larger = RawValue {
+                kind: 3,
+                bytes: vec![0x5a; 32769],
+            };
+            set_raw(&hive, "Larger", &larger).unwrap();
+            assert!(read_value(&hive, "Larger")
+                .unwrap_err()
+                .contains("too large"));
+            assert_eq!(read_raw(&hive, "Larger").unwrap(), Some(larger));
+            write(&hive, "Larger", None).unwrap();
             assert!(read_raw(&hive, "missing").unwrap().is_none());
             assert!(read_value(&hive, "missing").unwrap().is_none());
             // Each mutation targets only this private handle, not a named
