@@ -1807,15 +1807,58 @@ pub fn execute_export(id: &str) -> Result<OpResult, String> {
     }
 }
 
+fn read_import_bytes(reader: impl std::io::Read) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    // The extra byte detects growth even if an earlier metadata length was
+    // within the limit. The reader is bounded before allocating/reading data.
+    let mut bytes = Vec::new();
+    reader
+        .take((MAX_IMPORT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err("Registry file is too large to import".into());
+    }
+    Ok(bytes)
+}
+
+fn read_import_file(file: &str) -> Result<Vec<u8>, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    crate::security::checked_path(file)?;
+    let input = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+        .open(file)
+        .map_err(|e| e.to_string())?;
+    let metadata = input.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+        return Err("Registry import source is not an ordinary file".into());
+    }
+    // checked_path already validates the extended local-drive spelling. The
+    // existing handle verifier compares its plain path representation.
+    let expected = file.strip_prefix(r"\\?\").unwrap_or(file);
+    crate::security::verify_handle_path(&input, expected)?;
+    if metadata.len() > MAX_IMPORT_BYTES as u64 {
+        return Err("Registry file is too large to import".into());
+    }
+    read_import_bytes(input)
+}
+
+fn recheck_import_file(file: &str, prepared_hash: &str) -> Result<(), String> {
+    let bytes = read_import_file(file)?;
+    if typed_hash(&bytes) != prepared_hash {
+        return Err("Registry file changed after preparation; review again".into());
+    }
+    Ok(())
+}
+
 pub fn prepare_import(request: FileRequest, data_root: &Path) -> Result<PlanView, String> {
     let sid = broker::current_sid()?;
     let file = validate_reg_file(&request.file, data_root)?;
     // Validate the target path form; sections carry their own paths.
     short_key(&request.key)?;
-    let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_IMPORT_BYTES {
-        return Err("Registry file is too large to import".into());
-    }
+    let bytes = read_import_file(file.to_str().ok_or("Invalid registry file path")?)?;
     let text = decode_reg_bytes(&bytes)?;
     let sections = parse_reg_text(&text)?;
     for section in &sections {
@@ -1874,10 +1917,7 @@ pub fn execute_import(id: &str, recovery_token: Option<&str>) -> Result<OpResult
         crate::recovery_lease::validate(token)?;
     }
     let sid = pending.caller_sid.clone();
-    let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
-    if typed_hash(&bytes) != file_hash {
-        return Err("Registry file changed after preparation; review again".into());
-    }
+    recheck_import_file(&file, &file_hash)?;
     for section in &sections {
         let short = short_key(&section.path)?;
         if section.delete {
@@ -2787,6 +2827,70 @@ mod typed_tests {
             .unwrap_err()
             .contains("missing or already used"));
         assert_eq!(std::fs::read(&file).unwrap().as_slice(), data);
+        let prepared_hash = typed_hash(data);
+        assert_eq!(read_import_file(&path_text).unwrap().as_slice(), data);
+        let extended = format!(r"\\?\{path_text}");
+        assert_eq!(read_import_file(&extended).unwrap().as_slice(), data);
+        recheck_import_file(&path_text, &prepared_hash).unwrap();
+        let mut replacement = data.to_vec();
+        replacement[0] = b'X'; // Same length, different content.
+        std::fs::write(&file, &replacement).unwrap();
+        assert_eq!(
+            recheck_import_file(&path_text, &prepared_hash).unwrap_err(),
+            "Registry file changed after preparation; review again"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), replacement);
+
+        std::fs::write(&file, []).unwrap();
+        for length in [MAX_IMPORT_BYTES, MAX_IMPORT_BYTES + 1] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_len(length as u64)
+                .unwrap();
+            if length == MAX_IMPORT_BYTES {
+                let bounded = read_import_file(&path_text).unwrap();
+                assert_eq!(bounded.len(), MAX_IMPORT_BYTES);
+                assert_eq!(bounded[0], 0);
+                assert_eq!(bounded[MAX_IMPORT_BYTES - 1], 0);
+            } else {
+                assert_eq!(
+                    read_import_file(&path_text).unwrap_err(),
+                    "Registry file is too large to import"
+                );
+                assert_eq!(
+                    recheck_import_file(&path_text, &prepared_hash).unwrap_err(),
+                    "Registry file is too large to import"
+                );
+                assert_eq!(std::fs::metadata(&file).unwrap().len(), length as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_import_reader_detects_growth_and_discards_partial_read_errors() {
+        use std::io::{Error, Read};
+        // Model a file that became larger after a pre-read metadata check.
+        // The reader must stop after the first excess byte, not drain it.
+        let mut growing = std::io::repeat(0).take((MAX_IMPORT_BYTES + 2) as u64);
+        assert_eq!(
+            read_import_bytes(&mut growing).unwrap_err(),
+            "Registry file is too large to import"
+        );
+        assert_eq!(growing.limit(), 1);
+
+        struct ReadFailure;
+        impl Read for ReadFailure {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(Error::other("injected partial import read"))
+            }
+        }
+        let partial = std::io::Cursor::new(b"partial".as_slice()).chain(ReadFailure);
+        assert_eq!(
+            read_import_bytes(partial).unwrap_err(),
+            "injected partial import read"
+        );
     }
 
     const FIXTURE_KEY: &str = r"HKCU\Software\PurgeonSynthetic";
