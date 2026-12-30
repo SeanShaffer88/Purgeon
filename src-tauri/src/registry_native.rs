@@ -2159,6 +2159,16 @@ pub fn prepare_import(request: FileRequest, data_root: &Path) -> Result<PlanView
 }
 
 pub fn execute_import(id: &str, recovery_token: Option<&str>) -> Result<OpResult, String> {
+    execute_import_with_io(id, recovery_token, &mut NativeRegistryWriteIo)
+}
+
+// Only the private effect boundary is interchangeable. Plan consumption,
+// caller identity, lease validation and file verification are unchanged.
+fn execute_import_with_io(
+    id: &str,
+    recovery_token: Option<&str>,
+    io: &mut impl RegistryWriteIo,
+) -> Result<OpResult, String> {
     let pending = take_plan(id)?;
     let PendingKind::Import {
         file,
@@ -2174,7 +2184,7 @@ pub fn execute_import(id: &str, recovery_token: Option<&str>) -> Result<OpResult
     }
     let sid = pending.caller_sid.clone();
     recheck_import_file(&file, &file_hash)?;
-    apply_import_sections(&mut NativeRegistryWriteIo, &sections, &sid)
+    apply_import_sections(io, &sections, &sid)
 }
 
 // An import can leave a partially applied tree even when an individual
@@ -2870,7 +2880,7 @@ mod typed_tests {
                 },
             ] {
                 assert!(prepare_write(request.clone()).unwrap_err().contains("NUL"));
-                let mut io = ScriptedRegistry(std::collections::VecDeque::new());
+                let mut io = ScriptedRegistry::new(std::collections::VecDeque::new());
                 let before = Before::Value {
                     key_existed: false,
                     raw: None,
@@ -2912,7 +2922,7 @@ mod typed_tests {
                 values: vec![("Same\0Different".into(), None)],
             },
         ];
-        let mut io = ScriptedRegistry(std::collections::VecDeque::new());
+        let mut io = ScriptedRegistry::new(std::collections::VecDeque::new());
         assert!(apply_import_sections(&mut io, &sections, FIXTURE_SID)
             .unwrap_err()
             .contains("NUL"));
@@ -3947,8 +3957,8 @@ mod typed_tests {
         std::fs::remove_dir(&root).unwrap();
     }
 
-    // This fixture uses only checkout-owned files. It never creates a registry
-    // key, runs an export of an existing key, or executes an admitted import.
+    // This fixture uses only checkout-owned files. It never creates a real
+    // registry key, exports an existing key, or dispatches to native effects.
     #[test]
     fn registry_import_admission_contains_file_and_key_and_consumes_wrong_kind_plan() {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -4086,6 +4096,7 @@ mod typed_tests {
                 assert_eq!(std::fs::metadata(&file).unwrap().len(), length as u64);
             }
         }
+        exercise_import_dispatch(&scratch.0, &file);
     }
 
     #[test]
@@ -4131,20 +4142,31 @@ mod typed_tests {
         DeleteTree(Result<(), String>),
     }
 
-    struct ScriptedRegistry(std::collections::VecDeque<Step>);
+    struct ScriptedRegistry(std::collections::VecDeque<Step>, Option<String>);
     impl ScriptedRegistry {
+        fn new(steps: std::collections::VecDeque<Step>) -> Self {
+            Self(steps, None)
+        }
+        fn with_caller(steps: std::collections::VecDeque<Step>, caller: String) -> Self {
+            Self(steps, Some(caller))
+        }
         fn next(&mut self) -> Step {
             self.0.pop_front().expect("unexpected registry effect")
         }
-        fn scope(short: &str, sid: &str) {
+        fn scope(&self, short: &str, sid: &str) {
             assert_eq!(short, FIXTURE_KEY);
-            assert_eq!(sid, FIXTURE_SID);
+            // Preserve the original fixture-only caller in existing tests.
+            // The real-dispatch test checks the broker caller without logging it.
+            assert!(
+                sid == self.1.as_deref().unwrap_or(FIXTURE_SID),
+                "unexpected caller scope"
+            );
         }
     }
     impl RegistryWriteIo for ScriptedRegistry {
         type Key = u32;
         fn open(&mut self, short: &str, sid: &str, access: u32) -> Result<Option<u32>, String> {
-            Self::scope(short, sid);
+            self.scope(short, sid);
             match self.next() {
                 Step::Open(expected, result) => {
                     assert_eq!(access, expected);
@@ -4154,14 +4176,14 @@ mod typed_tests {
             }
         }
         fn create(&mut self, short: &str, sid: &str) -> Result<u32, String> {
-            Self::scope(short, sid);
+            self.scope(short, sid);
             match self.next() {
                 Step::Create(result) => result,
                 other => panic!("unexpected create; scripted {other:?}"),
             }
         }
         fn create_missing(&mut self, short: &str, sid: &str) -> Result<u32, String> {
-            Self::scope(short, sid);
+            self.scope(short, sid);
             match self.next() {
                 Step::CreateMissing(result) => result,
                 other => panic!("unexpected create-missing; scripted {other:?}"),
@@ -4199,14 +4221,14 @@ mod typed_tests {
             }
         }
         fn capture_tree_hash(&mut self, short: &str, sid: &str) -> Result<Option<String>, String> {
-            Self::scope(short, sid);
+            self.scope(short, sid);
             match self.next() {
                 Step::TreeHash(result) => result,
                 other => panic!("unexpected tree observation; scripted {other:?}"),
             }
         }
         fn delete_tree(&mut self, short: &str, sid: &str) -> Result<(), String> {
-            Self::scope(short, sid);
+            self.scope(short, sid);
             match self.next() {
                 Step::DeleteTree(result) => result,
                 other => panic!("unexpected tree deletion; scripted {other:?}"),
@@ -4220,7 +4242,7 @@ mod typed_tests {
         target: Option<RawValue>,
         steps: Vec<Step>,
     ) -> Result<OpResult, String> {
-        let mut io = ScriptedRegistry(steps.into());
+        let mut io = ScriptedRegistry::new(steps.into());
         let result =
             apply_prepared_write(&mut io, &request, FIXTURE_KEY, FIXTURE_SID, target, &before);
         assert!(io.0.is_empty(), "expected effects not observed: {:?}", io.0);
@@ -4361,7 +4383,7 @@ mod typed_tests {
 
     #[test]
     fn read_only_preparation_captures_exact_prior_observations_without_effects() {
-        let mut io = ScriptedRegistry(
+        let mut io = ScriptedRegistry::new(
             vec![
                 Step::Open(KEY_READ, Ok(Some(10))),
                 Step::Read(10, "".into(), Ok(Some(value(1)))),
@@ -4381,7 +4403,7 @@ mod typed_tests {
         assert_eq!(prior.data.as_deref(), Some("01"));
         assert!(io.0.is_empty());
 
-        let mut io = ScriptedRegistry(vec![Step::Open(KEY_READ, Ok(None))].into());
+        let mut io = ScriptedRegistry::new(vec![Step::Open(KEY_READ, Ok(None))].into());
         let (target, before, prior) =
             observe_prepared_write(&mut io, &delete_request(), FIXTURE_KEY, FIXTURE_SID).unwrap();
         assert!(target.is_none());
@@ -4396,7 +4418,7 @@ mod typed_tests {
         assert!(io.0.is_empty());
 
         for hash in [Some("known-tree".to_string()), None] {
-            let mut io = ScriptedRegistry(vec![Step::TreeHash(Ok(hash.clone()))].into());
+            let mut io = ScriptedRegistry::new(vec![Step::TreeHash(Ok(hash.clone()))].into());
             let (_, before, prior) =
                 observe_prepared_write(&mut io, &tree_request(), FIXTURE_KEY, FIXTURE_SID).unwrap();
             assert!(
@@ -4406,7 +4428,7 @@ mod typed_tests {
             assert!(io.0.is_empty());
         }
         for key in [Some(10), None] {
-            let mut io = ScriptedRegistry(vec![Step::Open(KEY_READ, Ok(key))].into());
+            let mut io = ScriptedRegistry::new(vec![Step::Open(KEY_READ, Ok(key))].into());
             let (_, before, prior) =
                 observe_prepared_write(&mut io, &create_request(), FIXTURE_KEY, FIXTURE_SID)
                     .unwrap();
@@ -4742,8 +4764,117 @@ mod typed_tests {
         }
     }
 
+    // Exercise the actual consumed-plan admission path with a closed
+    // backend. Only the final registry effects are substituted. All file
+    // reads, digest checks, caller checks and lease refusal are real.
+    fn exercise_import_dispatch(root: &Path, file: &Path) {
+        let request = || FileRequest {
+            key: FIXTURE_KEY.into(),
+            file: file.to_str().unwrap().to_string(),
+        };
+        let original =
+            format!("Windows Registry Editor Version 5.00\n[{FIXTURE_KEY}]\n\"fixture\"=hex:02\n");
+        let changed = original.replace("hex:02", "hex:03");
+        assert_ne!(original, changed);
+        assert_eq!(original.len(), changed.len());
+        let caller_sid = broker::current_sid().unwrap();
+        std::fs::write(file, &original).unwrap();
+
+        // An inert foreign-kind plan in the private plan store is not
+        // authorization to import or to touch a real SCM service.
+        let wrong = store_plan(Pending {
+            kind: PendingKind::Service {
+                name: "SyntheticService".into(),
+                action: ServiceAction::Delete,
+                before_mode: None,
+                existed: false,
+            },
+            caller_sid: caller_sid.clone(),
+            prepared: Instant::now(),
+        })
+        .unwrap();
+        let mut none = ScriptedRegistry::new(std::collections::VecDeque::new());
+        assert_eq!(
+            execute_import_with_io(&wrong, None, &mut none).unwrap_err(),
+            "Registry plan kind does not match"
+        );
+        assert!(execute_import_with_io(&wrong, None, &mut none)
+            .unwrap_err()
+            .contains("missing or already used"));
+
+        // A supplied invalid lease must refuse even before an altered file is
+        // rechecked, and consuming that plan must still forbid a later retry.
+        let denied = prepare_import(request(), root).unwrap();
+        std::fs::write(file, &changed).unwrap();
+        assert_eq!(
+            execute_import_with_io(&denied.id, Some("invalid-synthetic-lease"), &mut none)
+                .unwrap_err(),
+            "Unknown recovery lease"
+        );
+        std::fs::write(file, &original).unwrap();
+        assert!(execute_import_with_io(&denied.id, None, &mut none)
+            .unwrap_err()
+            .contains("missing or already used"));
+
+        let stale = prepare_import(request(), root).unwrap();
+        std::fs::write(file, &changed).unwrap();
+        assert_eq!(
+            execute_import_with_io(&stale.id, None, &mut none).unwrap_err(),
+            "Registry file changed after preparation; review again"
+        );
+        assert_eq!(std::fs::read(file).unwrap().as_slice(), changed.as_bytes());
+        std::fs::write(file, &original).unwrap();
+        assert!(execute_import_with_io(&stale.id, None, &mut none)
+            .unwrap_err()
+            .contains("missing or already used"));
+
+        let oversized = prepare_import(request(), root).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_len((MAX_IMPORT_BYTES + 1) as u64)
+            .unwrap();
+        assert_eq!(
+            execute_import_with_io(&oversized.id, None, &mut none).unwrap_err(),
+            "Registry file is too large to import"
+        );
+        std::fs::write(file, &original).unwrap();
+        assert!(execute_import_with_io(&oversized.id, None, &mut none)
+            .unwrap_err()
+            .contains("missing or already used"));
+
+        let missing = prepare_import(request(), root).unwrap();
+        std::fs::remove_file(file).unwrap();
+        assert!(execute_import_with_io(&missing.id, None, &mut none).is_err());
+        std::fs::write(file, &original).unwrap();
+        assert!(execute_import_with_io(&missing.id, None, &mut none)
+            .unwrap_err()
+            .contains("missing or already used"));
+        assert!(none.0.is_empty());
+
+        // A fresh, unchanged plan can reach only the scripted registry. It
+        // must carry the prepared caller and exact parsed value, once.
+        let ready = prepare_import(request(), root).unwrap();
+        let mut io = ScriptedRegistry::with_caller(
+            vec![
+                Step::Create(Ok(20)),
+                Step::Set(20, "fixture".into(), value(2), Ok(())),
+                Step::Read(20, "fixture".into(), Ok(Some(value(2)))),
+            ]
+            .into(),
+            caller_sid,
+        );
+        assert_verified(execute_import_with_io(&ready.id, None, &mut io));
+        assert!(io.0.is_empty());
+        assert!(execute_import_with_io(&ready.id, None, &mut none)
+            .unwrap_err()
+            .contains("missing or already used"));
+        assert_eq!(std::fs::read(file).unwrap().as_slice(), original.as_bytes());
+    }
+
     fn scripted_import(sections: &[RegSection], steps: Vec<Step>) -> Result<OpResult, String> {
-        let mut io = ScriptedRegistry(steps.into());
+        let mut io = ScriptedRegistry::new(steps.into());
         let result = apply_import_sections(&mut io, sections, FIXTURE_SID);
         assert!(io.0.is_empty(), "expected effects not observed: {:?}", io.0);
         result

@@ -1,6 +1,32 @@
 # Development record
 
 
+## 2026-12-30: Registry import dispatch admission
+
+The private effect seam exercises the actual import execute path, retaining
+single-use plan consumption, caller binding, optional recovery lease check,
+and bounded held-file digest verification before any registry effect. The
+checkout-owned fixture checks wrong-kind, invalid supplied lease, same-size
+changed file, oversized file and missing file refusal, and confirms consumed
+plans cannot be reused. An unchanged fresh plan reaches only a scripted
+registry backend, with the exact parsed value and caller, not a real key.
+This is not live registry, SCM or native provider qualification.
+
+Recursive key deletion remains a separate release limitation. The previous
+tree observation walks held child handles and refuses observed links and
+incomplete reads, but deletion still calls the recursive API by name under
+a reopened parent. A fresh held-parent/leaf observation could narrow the
+check-to-delete window; it cannot establish that the API will recursively
+act only on the objects observed, or that no link or subtree was introduced
+after the check. No deletion primitive, access rights, or atomicity claim
+has been changed in this slice. Independent isolated Windows evidence and
+a verified identity-preserving deletion design are still required.
+
+References:
+- https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regdeletetreew
+- https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regdeletekeyexw
+
+
 ## 2026-12-30: Typed service status and ordered observations
 
 Service absence and an already-marked-for-deletion result now depend on the
