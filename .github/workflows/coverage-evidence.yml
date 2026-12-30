@@ -282,8 +282,19 @@ jobs:
           const rustVersion = native.compilerVersion.match(/^rustc\s+([^\s]+)/m)?.[1];
           const llvmVersion = native.version.match(/LLVM version\s+([0-9.]+)/i)?.[1];
           if (!rustVersion || !llvmVersion) throw new Error('Could not identify the Rust and LLVM tool versions');
+          const nodeSettings = evidence.instrumentation;
+          if (!nodeSettings || evidence.schemaVersion !== 1 || manifest.schemaVersion !== 1 ||
+              evidence.sourceTreeHash !== manifest.sourceTreeHash ||
+              evidence.instrumentationId !== manifest.instrumentationId ||
+              hash(JSON.stringify(canonical(nodeSettings))) !== manifest.instrumentationId ||
+              (manifest.instrumentation && hash(JSON.stringify(canonical(manifest.instrumentation))) !== manifest.instrumentationId) ||
+              !Array.isArray(evidence.runs) || evidence.runs.length === 0 ||
+              evidence.runs.some(run => run.sourceTreeHash !== manifest.sourceTreeHash ||
+                run.instrumentationId !== manifest.instrumentationId || run.kind !== 'node-v8')) {
+            throw new Error('Source and instrumentation identity of the original Node evidence must match before assembly');
+          }
           const instrumentation = {
-            ...manifest.instrumentation,
+            ...nodeSettings,
             rustVersion,
             llvmVersion,
             nativeFlags: ['-Cinstrument-coverage'],
