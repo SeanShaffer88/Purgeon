@@ -600,9 +600,11 @@ are x64-only: `npm run dist:windows` builds exactly `Purgeon-Setup-x64.exe` and
 are never silently removed. CI runs the full gate (lint, typecheck, safety
 tests, native fmt/clippy/tests for `x86_64-pc-windows-msvc`), builds the two
 assets, tests silent install/uninstall on its disposable x64 runner, then
-downloads and verifies the artifacts again. A version tag publishes those two
-files only. The internal hash manifest is CI evidence and is not a separate
-release asset.
+downloads and verifies the artifacts again. Tags no longer trigger a build or
+publication. After all release gates and independent review pass, an explicitly
+authorized controller promotes the exact tested files and SHA256SUMS.txt through
+the [draft-first release procedure](docs/RELEASE-PROMOTION.md). The internal hash
+manifest remains CI evidence and is not a separate release asset.
 
 ## How it works
 
