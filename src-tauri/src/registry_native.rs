@@ -450,67 +450,92 @@ fn enum_raw_values(key: &RegKey) -> Result<Vec<(String, RawValue)>, String> {
             size: *mut u32,
         ) -> i32;
     }
+    enum_raw_values_with(
+        MAX_EXPORT_BYTES,
+        |index, name, name_len, kind, data, size| unsafe {
+            RegEnumValueW(
+                key.raw_handle(),
+                index,
+                name.as_mut_ptr(),
+                name_len,
+                std::ptr::null_mut(),
+                kind,
+                data.map_or(std::ptr::null_mut(), |buffer| buffer.as_mut_ptr()),
+                size,
+            )
+        },
+    )
+}
+
+/// Keep the first observation separate from the second Windows call. A changed
+/// index must not be reported as a truncated value name or an incomplete tree.
+fn enum_raw_values_with(
+    max_total_bytes: usize,
+    mut call: impl FnMut(u32, &mut [u16], &mut u32, &mut u32, Option<&mut [u8]>, &mut u32) -> i32,
+) -> Result<Vec<(String, RawValue)>, String> {
     let mut values = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total_bytes = 0usize;
     for index in 0..MAX_TREE_VALUES as u32 {
         let mut name_buffer = vec![0u16; 32768];
         let mut name_len = name_buffer.len() as u32;
         let mut kind = 0;
         let mut size = 0;
-        let code = unsafe {
-            RegEnumValueW(
-                key.raw_handle(),
-                index,
-                name_buffer.as_mut_ptr(),
-                &mut name_len,
-                std::ptr::null_mut(),
-                &mut kind,
-                std::ptr::null_mut(),
-                &mut size,
-            )
-        };
+        let code = call(
+            index,
+            &mut name_buffer,
+            &mut name_len,
+            &mut kind,
+            None,
+            &mut size,
+        );
         if code == 259 {
             break;
         }
         if code != 0 {
             return Err(std::io::Error::from_raw_os_error(code).to_string());
+        }
+        if name_len as usize >= name_buffer.len() {
+            return Err("Registry value name length is invalid".into());
         }
         if size as usize > MAX_QUERY_VALUE_BYTES {
             return Err("Registry value is too large to read".into());
         }
+        let first_name = name_buffer[..name_len as usize].to_vec();
+        let name = String::from_utf16(&first_name)
+            .map_err(|_| "Registry value name is not valid UTF-16")?;
+        if !seen.insert(name.clone()) {
+            return Err("Registry enumeration repeated a value; try again".into());
+        }
+        // Bound cumulative allocation before reading the value payload. This
+        // is a read limit, not a guarantee of a consistent registry snapshot.
+        total_bytes = total_bytes
+            .checked_add(first_name.len() * 2)
+            .and_then(|n| n.checked_add(size as usize))
+            .filter(|n| *n <= max_total_bytes)
+            .ok_or("Registry value list is too large to read")?;
         let mut bytes = vec![0; size as usize];
         let mut data_len = size;
         let mut kind_again = 0;
-        // The first call consumed name_len (it now holds the name's length,
-        // which is 0 for the default value). The second call needs the full
-        // buffer size again, or it fails for the default value.
+        // Use a fresh name capacity, including for the unnamed default value.
         let mut name_len_again = name_buffer.len() as u32;
-        let code = unsafe {
-            RegEnumValueW(
-                key.raw_handle(),
-                index,
-                name_buffer.as_mut_ptr(),
-                &mut name_len_again,
-                std::ptr::null_mut(),
-                &mut kind_again,
-                bytes.as_mut_ptr(),
-                &mut data_len,
-            )
-        };
-        if code == 259 {
-            break;
+        let code = call(
+            index,
+            &mut name_buffer,
+            &mut name_len_again,
+            &mut kind_again,
+            Some(&mut bytes),
+            &mut data_len,
+        );
+        if code != 0
+            || name_len_again != name_len
+            || name_buffer[..name_len as usize] != first_name
+            || kind_again != kind
+            || data_len != size
+        {
+            return Err("Registry value changed while being enumerated; try again".into());
         }
-        if code != 0 {
-            return Err(std::io::Error::from_raw_os_error(code).to_string());
-        }
-        bytes.truncate(data_len as usize);
-        name_buffer.truncate(name_len as usize);
-        values.push((
-            String::from_utf16_lossy(&name_buffer),
-            RawValue {
-                kind: kind_again,
-                bytes,
-            },
-        ));
+        values.push((name, RawValue { kind, bytes }));
         if values.len() >= MAX_TREE_VALUES {
             return Err("Registry key holds too many values".into());
         }
@@ -2395,6 +2420,154 @@ pub fn admin_check() -> bool {
 #[cfg(test)]
 mod typed_tests {
     use super::*;
+    #[test]
+    fn enum_values_refuses_changed_second_observation() {
+        for fault in [
+            "gone", "denied", "longer", "shorter", "renamed", "type", "size",
+        ] {
+            let mut calls = 0;
+            let result = enum_raw_values_with(
+                MAX_EXPORT_BYTES,
+                |index, name, name_len, kind, data, size| {
+                    assert_eq!(index, 0);
+                    assert_eq!(*name_len as usize, name.len());
+                    calls += 1;
+                    name[..3].copy_from_slice(&[65, 66, 67]);
+                    *name_len = 3;
+                    *kind = 3;
+                    *size = 2;
+                    if let Some(data) = data {
+                        data.copy_from_slice(&[7, 8]);
+                        match fault {
+                            "gone" => return 259,
+                            "denied" => return 5,
+                            "longer" => {
+                                name[3] = 68;
+                                *name_len = 4;
+                            }
+                            "shorter" => *name_len = 2,
+                            "renamed" => name[0] = 90,
+                            "type" => *kind = 4,
+                            "size" => *size = 1,
+                            _ => unreachable!(),
+                        }
+                    }
+                    0
+                },
+            );
+            assert_eq!(calls, 2, "{fault}");
+            assert!(result.unwrap_err().contains("changed"), "{fault}");
+        }
+    }
+
+    #[test]
+    fn enum_values_keeps_default_and_named_values_in_order() {
+        let mut calls = Vec::new();
+        let values = enum_raw_values_with(
+            MAX_EXPORT_BYTES,
+            |index, name, name_len, kind, data, size| {
+                assert_eq!(*name_len as usize, name.len());
+                calls.push((index, data.is_some()));
+                match index {
+                    0 => {
+                        *name_len = 0;
+                        *kind = 0;
+                        *size = 0;
+                        if let Some(data) = data {
+                            assert!(data.is_empty());
+                        }
+                    }
+                    1 => {
+                        name[..2].copy_from_slice(&[0xD83D, 0xDE00]);
+                        *name_len = 2;
+                        *kind = 3;
+                        *size = 3;
+                        if let Some(data) = data {
+                            data.copy_from_slice(&[1, 0, 2]);
+                        }
+                    }
+                    _ => return 259,
+                }
+                0
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            [(0, false), (0, true), (1, false), (1, true), (2, false)]
+        );
+        assert_eq!(
+            values,
+            [
+                (
+                    String::new(),
+                    RawValue {
+                        kind: 0,
+                        bytes: vec![]
+                    }
+                ),
+                (
+                    "😀".into(),
+                    RawValue {
+                        kind: 3,
+                        bytes: vec![1, 0, 2]
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn enum_values_refuses_bad_first_observations_before_payload_reads() {
+        for fault in ["denied", "name_length", "invalid_utf16", "too_large"] {
+            let mut calls = 0;
+            let result = enum_raw_values_with(
+                MAX_EXPORT_BYTES,
+                |index, name, name_len, kind, data, size| {
+                    assert_eq!(index, 0);
+                    assert!(data.is_none());
+                    calls += 1;
+                    name[0] = 65;
+                    *name_len = 1;
+                    *kind = 3;
+                    *size = 1;
+                    match fault {
+                        "denied" => return 5,
+                        "name_length" => *name_len = name.len() as u32,
+                        "invalid_utf16" => name[0] = 0xD800,
+                        "too_large" => *size = MAX_QUERY_VALUE_BYTES as u32 + 1,
+                        _ => unreachable!(),
+                    }
+                    0
+                },
+            );
+            assert_eq!(calls, 1, "{fault}");
+            assert!(result.is_err(), "{fault}");
+        }
+    }
+
+    #[test]
+    fn enum_values_refuses_duplicate_and_cumulative_limit_without_partial_list() {
+        for (duplicate, limit, expected) in [
+            (true, MAX_EXPORT_BYTES, "repeated"),
+            (false, 5, "too large"),
+        ] {
+            let mut calls = Vec::new();
+            let result = enum_raw_values_with(limit, |index, name, name_len, kind, data, size| {
+                calls.push((index, data.is_some()));
+                name[0] = if duplicate || index == 0 { 65 } else { 66 };
+                *name_len = 1;
+                *kind = 3;
+                *size = 1;
+                if let Some(data) = data {
+                    data[0] = 7;
+                }
+                0
+            });
+            assert_eq!(calls, [(0, false), (0, true), (1, false)]);
+            assert!(result.unwrap_err().contains(expected));
+        }
+    }
 
     #[test]
     fn protected_key_port_matches_core_cases() {

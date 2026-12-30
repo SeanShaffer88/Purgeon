@@ -1,5 +1,23 @@
 # Development record
 
+## 2026-12-30: Bounded registry value enumeration
+
+An indexed Windows registry enumeration obtains metadata, then reads the value
+data. A changed name, type, size or second-call failure now aborts the whole
+read rather than returning a truncated name or a partial list. Exact duplicate
+names, invalid UTF-16 names and excessive cumulative data also fail closed.
+The cumulative raw UTF-16 name plus value-data budget is 64 MiB per enumeration;
+the existing 1 MiB per-value limit remains. This bounds the raw data retained,
+not total process memory. Named and unnamed values retain their original order.
+
+The scripted tests exercise the production decision function without opening or
+changing the Windows registry. They do not prove native API behavior, detect
+every possible concurrent edit (including equal-size data changes), or provide
+an atomic registry snapshot. Native read-only and release qualification remain
+separate requirements.
+
+Reference: https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regenumvaluew
+
 ## 2026-12-08: Typed registry, service and elevation operations (migration Batch 1)
 
 The core's reg.exe, sc.exe and net.exe call sites now use typed native
