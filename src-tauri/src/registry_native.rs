@@ -23,7 +23,15 @@ fn validate_value_name(name: &str) -> Result<(), String> {
 }
 
 pub fn read_value(key: &RegKey, name: &str) -> Result<Option<RawValue>, String> {
-    validate_value_name(name)?;
+    read_value_bounded(key, name, 32768, Some(11))
+}
+
+fn read_value_bounded(
+    key: &RegKey,
+    name: &str,
+    limit: usize,
+    max_kind: Option<u32>,
+) -> Result<Option<RawValue>, String> {
     #[link(name = "advapi32")]
     extern "system" {
         fn RegQueryValueExW(
@@ -35,45 +43,61 @@ pub fn read_value(key: &RegKey, name: &str) -> Result<Option<RawValue>, String> 
             size: *mut u32,
         ) -> i32;
     }
-    let name = wide(name);
-    let mut kind = 0;
-    let mut size = 0;
-    let code = unsafe {
+    read_value_with(name, limit, max_kind, |name, kind, data, size| unsafe {
         RegQueryValueExW(
             key.raw_handle(),
             name.as_ptr(),
             std::ptr::null_mut(),
-            &mut kind,
-            std::ptr::null_mut(),
-            &mut size,
+            kind,
+            data.map_or(std::ptr::null_mut(), |buffer| buffer.as_mut_ptr()),
+            size,
         )
-    };
+    })
+}
+
+/// Both callers must reject an observed metadata change rather than treating
+/// a changed value as a verified before-state. Equal-size data changes are
+/// still possible: this is not an atomic snapshot.
+fn read_value_with(
+    name: &str,
+    limit: usize,
+    max_kind: Option<u32>,
+    mut call: impl FnMut(&[u16], &mut u32, Option<&mut [u8]>, &mut u32) -> i32,
+) -> Result<Option<RawValue>, String> {
+    validate_value_name(name)?;
+    let name = wide(name);
+    let mut kind = 0;
+    let mut size = 0;
+    let code = call(&name, &mut kind, None, &mut size);
     if code == 2 {
         return Ok(None);
     }
     if code != 0 {
         return Err(std::io::Error::from_raw_os_error(code).to_string());
     }
-    if size > 32768 || kind > 11 {
-        return Err("Registry original is too large or has an unsupported raw type".into());
+    if size as usize > limit || max_kind.is_some_and(|max| kind > max) {
+        return Err(if max_kind.is_some() {
+            "Registry original is too large or has an unsupported raw type"
+        } else {
+            "Registry value is too large to read"
+        }
+        .into());
     }
     let mut bytes = vec![0; size as usize];
-    let code = unsafe {
-        RegQueryValueExW(
-            key.raw_handle(),
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut kind,
-            bytes.as_mut_ptr(),
-            &mut size,
-        )
-    };
-    if code != 0 || size as usize > bytes.len() || kind > 11 {
-        return Err("Registry value changed while being read; prepare again".into());
+    let mut kind_again = kind;
+    let mut size_again = size;
+    let code = call(&name, &mut kind_again, Some(&mut bytes), &mut size_again);
+    if code != 0 || size_again != size || kind_again != kind {
+        return Err(if max_kind.is_some() {
+            "Registry value changed while being read; prepare again"
+        } else {
+            "Registry value changed while being read; try again"
+        }
+        .into());
     }
-    bytes.truncate(size as usize);
     Ok(Some(RawValue { kind, bytes }))
 }
+
 fn no_link(key: &RegKey) -> Result<(), String> {
     if read_value(key, "SymbolicLinkValue")?.is_some_and(|v| v.kind == 6) {
         return Err("Registry symbolic links cannot be used by privileged operations".into());
@@ -351,56 +375,7 @@ fn hive_root(hive: &str, caller_sid: &str, access: u32) -> Result<RegKey, String
 /// Reads one raw value with the query cap (the compiled-operation reader in
 /// this module caps at 32 KiB; inventory values can be larger).
 fn read_raw(key: &RegKey, name: &str) -> Result<Option<RawValue>, String> {
-    validate_value_name(name)?;
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegQueryValueExW(
-            key: *mut c_void,
-            name: *const u16,
-            reserved: *mut u32,
-            kind: *mut u32,
-            data: *mut u8,
-            size: *mut u32,
-        ) -> i32;
-    }
-    let name = wide(name);
-    let mut kind = 0;
-    let mut size = 0;
-    let code = unsafe {
-        RegQueryValueExW(
-            key.raw_handle(),
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut kind,
-            std::ptr::null_mut(),
-            &mut size,
-        )
-    };
-    if code == 2 {
-        return Ok(None);
-    }
-    if code != 0 {
-        return Err(std::io::Error::from_raw_os_error(code).to_string());
-    }
-    if size as usize > MAX_QUERY_VALUE_BYTES {
-        return Err("Registry value is too large to read".into());
-    }
-    let mut bytes = vec![0; size as usize];
-    let code = unsafe {
-        RegQueryValueExW(
-            key.raw_handle(),
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut kind,
-            bytes.as_mut_ptr(),
-            &mut size,
-        )
-    };
-    if code != 0 || size as usize > bytes.len() {
-        return Err("Registry value changed while being read; try again".into());
-    }
-    bytes.truncate(size as usize);
-    Ok(Some(RawValue { kind, bytes }))
+    read_value_bounded(key, name, MAX_QUERY_VALUE_BYTES, None)
 }
 
 fn enum_subkey_names(key: &RegKey) -> Result<Vec<String>, String> {
@@ -2452,6 +2427,80 @@ pub fn admin_check() -> bool {
 #[cfg(test)]
 mod typed_tests {
     use super::*;
+    #[test]
+    fn bounded_value_read_preserves_absence_and_refuses_unreadable_metadata() {
+        for (status, kind, size, max_kind, reason) in [
+            (2, 0, 0, Some(11), None),
+            (5, 0, 0, None, Some("access")),
+            (0, 12, 0, Some(11), Some("unsupported")),
+            (0, 3, 9, None, Some("too large")),
+        ] {
+            let mut calls = 0;
+            let actual = read_value_with("Test", 8, max_kind, |name, ty, data, len| {
+                assert_eq!(name, [84, 101, 115, 116, 0]);
+                assert!(data.is_none());
+                *ty = kind;
+                *len = size;
+                calls += 1;
+                status
+            });
+            assert_eq!(calls, 1);
+            match reason {
+                None => assert_eq!(actual.unwrap(), None),
+                Some("access") => assert!(actual.is_err()),
+                Some(text) => assert!(actual.unwrap_err().contains(text)),
+            }
+        }
+        assert!(read_value_with("Test\0Alias", 8, None, |_, _, _, _| {
+            panic!("invalid name touched the registry")
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn bounded_value_read_rejects_type_size_and_second_call_failures() {
+        for fault in ["gone", "denied", "shrunk", "grew", "type"] {
+            let mut calls = 0;
+            let actual = read_value_with("", 8, None, |name, kind, data, size| {
+                assert_eq!(name, [0]);
+                calls += 1;
+                *kind = 3;
+                *size = 2;
+                if let Some(data) = data {
+                    data.copy_from_slice(&[7, 8]);
+                    match fault {
+                        "gone" => return 2,
+                        "denied" => return 5,
+                        "shrunk" => *size = 1,
+                        "grew" => *size = 3,
+                        "type" => *kind = 4,
+                        _ => unreachable!(),
+                    }
+                }
+                0
+            });
+            assert_eq!(calls, 2);
+            assert!(actual.unwrap_err().contains("changed"), "{fault}");
+        }
+        let actual = read_value_with("", 8, None, |name, kind, data, size| {
+            assert_eq!(name, [0]);
+            *kind = 12;
+            *size = 0;
+            if let Some(data) = data {
+                assert!(data.is_empty());
+            }
+            0
+        })
+        .unwrap();
+        assert_eq!(
+            actual,
+            Some(RawValue {
+                kind: 12,
+                bytes: Vec::new()
+            })
+        );
+    }
+
     #[test]
     fn value_names_with_nul_are_refused_before_any_registry_access() {
         for name in ["\0", "Expected\0Other", "Expected\0"] {

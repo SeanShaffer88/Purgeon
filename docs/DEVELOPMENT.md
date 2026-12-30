@@ -36,6 +36,15 @@ falls back to a system key. This is a test-only mechanism: no installed or
 production registry operation, privilege change, or full guest qualification
 is implied. The test must run on Windows and retain its actual results.
 
+
+The compiled and inventory single-value readers now share their bounded
+two-call logic while retaining their distinct size and raw-type policy.
+A conflicting observed type or byte count, including a smaller second
+result, refuses the read rather than being accepted as the verified state.
+The tests distinguish missing values, first/second failures and valid empty
+data. The native application-hive fixture also exercises the 32 KiB compiled
+reader limit and direct subkey enumeration. This is not an atomic snapshot.
+
 Reference: https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regloadappkeyw
 
 Reference: https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regenumvaluew
