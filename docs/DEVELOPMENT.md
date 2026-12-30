@@ -1,5 +1,21 @@
 # Development record
 
+
+## 2026-12-30: Typed service status and ordered observations
+
+Service absence and an already-marked-for-deletion result now depend on the
+actual SCM error code (1060 and 1072), not digits in a localized message.
+Other errors remain errors. Single-use plan consumption, the recovery lease,
+SCM access rights, and the query/change order are unchanged.
+
+The private scripted service checks require exact read and mutation handle
+identities, ordering, and close operations. They test refusal of changed
+state, ambiguous errors, failed observations, and unverified configuration.
+A successful deletion request or true marked-for-deletion status means SCM
+accepted or previously accepted the request, not that final removal occurred.
+The tests open no real SCM handle and change no service or registry key.
+Native Windows behaviour and release eligibility remain separate gates.
+
 ## 2026-12-30: Bounded registry value enumeration
 
 An indexed Windows registry enumeration obtains metadata, then reads the value

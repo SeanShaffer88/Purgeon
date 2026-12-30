@@ -2350,10 +2350,6 @@ extern "system" {
     fn DeleteService(service: *mut c_void) -> i32;
 }
 
-fn last_os_error() -> String {
-    std::io::Error::last_os_error().to_string()
-}
-
 struct ScHandle(*mut c_void);
 
 impl Drop for ScHandle {
@@ -2364,10 +2360,10 @@ impl Drop for ScHandle {
     }
 }
 
-fn open_manager(access: u32) -> Result<ScHandle, String> {
+fn open_manager(access: u32) -> Result<ScHandle, std::io::Error> {
     let handle = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), access) };
     if handle.is_null() {
-        return Err(last_os_error());
+        return Err(std::io::Error::last_os_error());
     }
     Ok(ScHandle(handle))
 }
@@ -2379,12 +2375,13 @@ fn validate_service_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn open_service(manager: &ScHandle, name: &str, access: u32) -> Result<ScHandle, String> {
-    validate_service_name(name)?;
+fn open_service(manager: &ScHandle, name: &str, access: u32) -> Result<ScHandle, std::io::Error> {
+    validate_service_name(name)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     let wide_name = wide(name);
     let handle = unsafe { OpenServiceW(manager.0, wide_name.as_ptr(), access) };
     if handle.is_null() {
-        return Err(last_os_error());
+        return Err(std::io::Error::last_os_error());
     }
     Ok(ScHandle(handle))
 }
@@ -2498,20 +2495,129 @@ fn parse_service_action(request: &ServiceRequest) -> Result<(String, ServiceActi
     }
 }
 
+// The SCM status decisions must use the native numeric code, not the
+// localized display message or digits embedded in an unrelated error.
+const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
+
+trait ServiceIo {
+    type Manager;
+    type Service;
+    fn open_manager(&mut self, access: u32) -> Result<Self::Manager, std::io::Error>;
+    fn open_service(
+        &mut self,
+        manager: &Self::Manager,
+        name: &str,
+        access: u32,
+    ) -> Result<Self::Service, std::io::Error>;
+    fn query_start_mode(&mut self, service: &Self::Service) -> Result<String, String>;
+    fn change_start_type(
+        &mut self,
+        service: &Self::Service,
+        start_type: u32,
+    ) -> Result<(), std::io::Error>;
+    fn change_delayed_start(
+        &mut self,
+        service: &Self::Service,
+        delayed: bool,
+    ) -> Result<(), std::io::Error>;
+    fn delete(&mut self, service: &Self::Service) -> Result<(), std::io::Error>;
+}
+
+struct NativeServiceIo;
+impl ServiceIo for NativeServiceIo {
+    type Manager = ScHandle;
+    type Service = ScHandle;
+    fn open_manager(&mut self, access: u32) -> Result<ScHandle, std::io::Error> {
+        open_manager(access)
+    }
+    fn open_service(
+        &mut self,
+        manager: &ScHandle,
+        name: &str,
+        access: u32,
+    ) -> Result<ScHandle, std::io::Error> {
+        open_service(manager, name, access)
+    }
+    fn query_start_mode(&mut self, service: &ScHandle) -> Result<String, String> {
+        query_start_mode(service)
+    }
+    fn change_start_type(
+        &mut self,
+        service: &ScHandle,
+        start_type: u32,
+    ) -> Result<(), std::io::Error> {
+        let ok = unsafe {
+            ChangeServiceConfigW(
+                service.0,
+                SERVICE_NO_CHANGE,
+                start_type,
+                SERVICE_NO_CHANGE,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    fn change_delayed_start(
+        &mut self,
+        service: &ScHandle,
+        delayed: bool,
+    ) -> Result<(), std::io::Error> {
+        let mut info = ServiceDelayedAutoStartInfo {
+            delayed_auto_start: if delayed { 1 } else { 0 },
+        };
+        let ok = unsafe {
+            ChangeServiceConfig2W(
+                service.0,
+                3,
+                &mut info as *mut ServiceDelayedAutoStartInfo as *mut c_void,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    fn delete(&mut self, service: &ScHandle) -> Result<(), std::io::Error> {
+        let ok = unsafe { DeleteService(service.0) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+fn observe_service<I: ServiceIo>(
+    io: &mut I,
+    manager: &I::Manager,
+    name: &str,
+) -> Result<(bool, Option<String>), String> {
+    match io.open_service(manager, name, SERVICE_QUERY_CONFIG) {
+        Ok(service) => Ok((true, Some(io.query_start_mode(&service)?))),
+        Err(error) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
+            Ok((false, None))
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub fn prepare_service(request: ServiceRequest) -> Result<PlanView, String> {
     let (name, action) = parse_service_action(&request)?;
     let sid = broker::current_sid()?;
-    let manager = open_manager(SC_MANAGER_CONNECT)?;
-    let (existed, before_mode) = match open_service(&manager, &name, SERVICE_QUERY_CONFIG) {
-        Ok(service) => (true, Some(query_start_mode(&service)?)),
-        Err(error) => {
-            if error.contains("1060") {
-                (false, None)
-            } else {
-                return Err(error);
-            }
-        }
-    };
+    let mut io = NativeServiceIo;
+    let manager = io
+        .open_manager(SC_MANAGER_CONNECT)
+        .map_err(|error| error.to_string())?;
+    let (existed, before_mode) = observe_service(&mut io, &manager, &name)?;
     let summary = match &action {
         ServiceAction::SetStartMode { .. } => {
             format!("Set the start mode of service {name}")
@@ -2554,18 +2660,22 @@ pub fn execute_service(id: &str, recovery_token: Option<&str>) -> Result<OpResul
     if let Some(token) = recovery_token {
         crate::recovery_lease::validate(token)?;
     }
-    let manager = open_manager(SC_MANAGER_CONNECT)?;
-    // Recheck the prepared state before changing anything.
-    let (now_existed, now_mode) = match open_service(&manager, &name, SERVICE_QUERY_CONFIG) {
-        Ok(service) => (true, Some(query_start_mode(&service)?)),
-        Err(error) => {
-            if error.contains("1060") {
-                (false, None)
-            } else {
-                return Err(error);
-            }
-        }
-    };
+    apply_service(&mut NativeServiceIo, &name, action, existed, before_mode)
+}
+
+// This private decision function receives only the consumed prepared state.
+// No SCM mutation is performed until the exact prepared state is observed again.
+fn apply_service(
+    io: &mut impl ServiceIo,
+    name: &str,
+    action: ServiceAction,
+    existed: bool,
+    before_mode: Option<String>,
+) -> Result<OpResult, String> {
+    let manager = io
+        .open_manager(SC_MANAGER_CONNECT)
+        .map_err(|error| error.to_string())?;
+    let (now_existed, now_mode) = observe_service(io, &manager, name)?;
     if now_existed != existed || now_mode != before_mode {
         return Err("Service state changed after preparation; review again".into());
     }
@@ -2579,52 +2689,24 @@ pub fn execute_service(id: &str, recovery_token: Option<&str>) -> Result<OpResul
             start_type,
             delayed,
         } => {
-            let service = match open_service(
-                &manager,
-                &name,
-                SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG,
-            ) {
-                Ok(service) => service,
-                Err(error) => return Ok(op_error(error)),
-            };
-            if Some(query_start_mode(&service)?) != before_mode {
+            let service =
+                match io.open_service(&manager, name, SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG)
+                {
+                    Ok(service) => service,
+                    Err(error) => return Ok(op_error(error.to_string())),
+                };
+            if Some(io.query_start_mode(&service)?) != before_mode {
                 return Err("Service state changed before configuration; review again".into());
             }
-            let ok = unsafe {
-                ChangeServiceConfigW(
-                    service.0,
-                    SERVICE_NO_CHANGE,
-                    start_type,
-                    SERVICE_NO_CHANGE,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                )
-            };
-            if ok == 0 {
-                return Ok(op_error(last_os_error()));
+            if let Err(error) = io.change_start_type(&service, start_type) {
+                return Ok(op_error(error.to_string()));
             }
-            let mut info = ServiceDelayedAutoStartInfo {
-                delayed_auto_start: if delayed { 1 } else { 0 },
-            };
-            let ok = unsafe {
-                ChangeServiceConfig2W(
-                    service.0,
-                    3,
-                    &mut info as *mut ServiceDelayedAutoStartInfo as *mut c_void,
-                )
-            };
-            if ok == 0 {
+            if let Err(error) = io.change_delayed_start(&service, delayed) {
                 return Ok(op_error(format!(
-                    "Service start mode may have changed, but delayed-start configuration failed: {}. Review before retrying.",
-                    last_os_error()
+                    "Service start mode may have changed, but delayed-start configuration failed: {error}. Review before retrying."
                 )));
             }
-            match query_start_mode(&service) {
+            match io.query_start_mode(&service) {
                 Ok(mode) if mode == service_mode_name(start_type, delayed) => Ok(OpResult {
                     ok: true,
                     error: None,
@@ -2635,26 +2717,24 @@ pub fn execute_service(id: &str, recovery_token: Option<&str>) -> Result<OpResul
             }
         }
         ServiceAction::Delete => {
-            let service = match open_service(&manager, &name, SERVICE_DELETE | SERVICE_QUERY_CONFIG)
-            {
-                Ok(service) => service,
-                Err(error) => return Ok(op_error(error)),
-            };
-            if Some(query_start_mode(&service)?) != before_mode {
+            let service =
+                match io.open_service(&manager, name, SERVICE_DELETE | SERVICE_QUERY_CONFIG) {
+                    Ok(service) => service,
+                    Err(error) => return Ok(op_error(error.to_string())),
+                };
+            if Some(io.query_start_mode(&service)?) != before_mode {
                 return Err("Service state changed before deletion; review again".into());
             }
-            let ok = unsafe { DeleteService(service.0) };
-            if ok == 0 {
-                let error = last_os_error();
-                // ERROR_SERVICE_MARKED_FOR_DELETE (1072): the service is
-                // already on its way out, which is the requested end state.
-                if error.contains("1072") {
+            if let Err(error) = io.delete(&service) {
+                // A genuine MARKED_FOR_DELETE means the request was accepted
+                // earlier. It does not establish that the SCM has finalized it.
+                if error.raw_os_error() == Some(ERROR_SERVICE_MARKED_FOR_DELETE) {
                     return Ok(OpResult {
                         ok: true,
                         error: None,
                     });
                 }
-                return Ok(op_error(error));
+                return Ok(op_error(error.to_string()));
             }
             Ok(OpResult {
                 ok: true,
@@ -4863,5 +4943,438 @@ mod typed_tests {
             ),
             "open denied",
         );
+    }
+    // Ordered synthetic SCM observations. The fake handles own only a
+    // script, not an SCM handle, service name, or host authorization.
+    #[derive(Debug)]
+    enum ServiceStep {
+        Manager(u32, Result<u32, std::io::Error>),
+        Open(u32, u32, Result<u32, std::io::Error>),
+        Query(u32, Result<String, String>),
+        ChangeType(u32, u32, Result<(), std::io::Error>),
+        ChangeDelayed(u32, bool, Result<(), std::io::Error>),
+        Delete(u32, Result<(), std::io::Error>),
+        Close(u32),
+    }
+
+    type ServiceSteps = std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<ServiceStep>>>;
+
+    struct ScriptedServiceHandle {
+        id: u32,
+        steps: ServiceSteps,
+    }
+
+    impl Drop for ScriptedServiceHandle {
+        fn drop(&mut self) {
+            // Don't double panic when an earlier scripted assertion already
+            // diagnosed an unexpected effect.
+            if std::thread::panicking() {
+                return;
+            }
+            let next = self.steps.borrow_mut().pop_front();
+            assert!(
+                matches!(next.as_ref(), Some(ServiceStep::Close(id)) if *id == self.id),
+                "unexpected handle close: {next:?}"
+            );
+        }
+    }
+
+    struct ScriptedServiceIo(ServiceSteps);
+
+    impl ScriptedServiceIo {
+        fn new(steps: Vec<ServiceStep>) -> Self {
+            Self(std::rc::Rc::new(std::cell::RefCell::new(steps.into())))
+        }
+        fn next(&mut self) -> ServiceStep {
+            self.0
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected SCM effect")
+        }
+        fn handle(&self, id: u32) -> ScriptedServiceHandle {
+            ScriptedServiceHandle {
+                id,
+                steps: self.0.clone(),
+            }
+        }
+        fn finish(&self) {
+            assert!(
+                self.0.borrow().is_empty(),
+                "unobserved SCM effects: {:?}",
+                self.0.borrow()
+            );
+        }
+    }
+
+    impl ServiceIo for ScriptedServiceIo {
+        type Manager = ScriptedServiceHandle;
+        type Service = ScriptedServiceHandle;
+        fn open_manager(&mut self, access: u32) -> Result<Self::Manager, std::io::Error> {
+            match self.next() {
+                ServiceStep::Manager(expected, result) => {
+                    assert_eq!(access, expected);
+                    result.map(|id| self.handle(id))
+                }
+                other => panic!("unexpected SCM manager open: {other:?}"),
+            }
+        }
+        fn open_service(
+            &mut self,
+            manager: &Self::Manager,
+            name: &str,
+            access: u32,
+        ) -> Result<Self::Service, std::io::Error> {
+            assert_eq!(name, "SyntheticService");
+            match self.next() {
+                ServiceStep::Open(expected_manager, expected_access, result) => {
+                    assert_eq!(manager.id, expected_manager);
+                    assert_eq!(access, expected_access);
+                    result.map(|id| self.handle(id))
+                }
+                other => panic!("unexpected service open: {other:?}"),
+            }
+        }
+        fn query_start_mode(&mut self, service: &Self::Service) -> Result<String, String> {
+            match self.next() {
+                ServiceStep::Query(expected, result) => {
+                    assert_eq!(service.id, expected);
+                    result
+                }
+                other => panic!("unexpected service query: {other:?}"),
+            }
+        }
+        fn change_start_type(
+            &mut self,
+            service: &Self::Service,
+            start_type: u32,
+        ) -> Result<(), std::io::Error> {
+            match self.next() {
+                ServiceStep::ChangeType(expected, expected_type, result) => {
+                    assert_eq!(service.id, expected);
+                    assert_eq!(start_type, expected_type);
+                    result
+                }
+                other => panic!("unexpected service configuration: {other:?}"),
+            }
+        }
+        fn change_delayed_start(
+            &mut self,
+            service: &Self::Service,
+            delayed: bool,
+        ) -> Result<(), std::io::Error> {
+            match self.next() {
+                ServiceStep::ChangeDelayed(expected, expected_delayed, result) => {
+                    assert_eq!(service.id, expected);
+                    assert_eq!(delayed, expected_delayed);
+                    result
+                }
+                other => panic!("unexpected delayed service configuration: {other:?}"),
+            }
+        }
+        fn delete(&mut self, service: &Self::Service) -> Result<(), std::io::Error> {
+            match self.next() {
+                ServiceStep::Delete(expected, result) => {
+                    assert_eq!(service.id, expected);
+                    result
+                }
+                other => panic!("unexpected service deletion: {other:?}"),
+            }
+        }
+    }
+
+    fn service_manager() -> ServiceStep {
+        ServiceStep::Manager(SC_MANAGER_CONNECT, Ok(1))
+    }
+    fn service_observed(mode: &str) -> Vec<ServiceStep> {
+        vec![
+            service_manager(),
+            ServiceStep::Open(1, SERVICE_QUERY_CONFIG, Ok(2)),
+            ServiceStep::Query(2, Ok(mode.into())),
+            ServiceStep::Close(2),
+        ]
+    }
+    fn service_mutation(access: u32) -> Vec<ServiceStep> {
+        let mut steps = service_observed("demand");
+        steps.extend([
+            ServiceStep::Open(1, access | SERVICE_QUERY_CONFIG, Ok(3)),
+            ServiceStep::Query(3, Ok("demand".into())),
+        ]);
+        steps
+    }
+    fn service_finish(steps: &mut Vec<ServiceStep>, mutation: bool) {
+        if mutation {
+            steps.push(ServiceStep::Close(3));
+        }
+        steps.push(ServiceStep::Close(1));
+    }
+    fn scripted_service(
+        action: ServiceAction,
+        prior: Option<&str>,
+        steps: Vec<ServiceStep>,
+    ) -> Result<OpResult, String> {
+        let mut io = ScriptedServiceIo::new(steps);
+        let result = apply_service(
+            &mut io,
+            "SyntheticService",
+            action,
+            prior.is_some(),
+            prior.map(str::to_string),
+        );
+        io.finish();
+        result
+    }
+    fn service_set_action() -> ServiceAction {
+        ServiceAction::SetStartMode {
+            start_type: 2,
+            delayed: true,
+        }
+    }
+    fn misleading_service_error() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "synthetic unrelated error containing 1060 and 1072",
+        )
+    }
+
+    #[test]
+    fn service_observation_accepts_only_typed_missing_status_and_closes_read_handle() {
+        for (error, missing) in [
+            (
+                std::io::Error::from_raw_os_error(ERROR_SERVICE_DOES_NOT_EXIST),
+                true,
+            ),
+            (std::io::Error::from_raw_os_error(5), false),
+            (misleading_service_error(), false),
+        ] {
+            let mut io = ScriptedServiceIo::new(vec![
+                service_manager(),
+                ServiceStep::Open(1, SERVICE_QUERY_CONFIG, Err(error)),
+                ServiceStep::Close(1),
+            ]);
+            let manager = io.open_manager(SC_MANAGER_CONNECT).unwrap();
+            let observation = observe_service(&mut io, &manager, "SyntheticService");
+            if missing {
+                assert_eq!(observation.unwrap(), (false, None));
+            } else {
+                assert!(observation.is_err());
+            }
+            drop(manager);
+            io.finish();
+        }
+        for observation in [Ok("auto".into()), Err("query denied".into())] {
+            let expected = observation.clone().map(|mode| (true, Some(mode)));
+            let mut io = ScriptedServiceIo::new(vec![
+                service_manager(),
+                ServiceStep::Open(1, SERVICE_QUERY_CONFIG, Ok(2)),
+                ServiceStep::Query(2, observation),
+                ServiceStep::Close(2),
+                ServiceStep::Close(1),
+            ]);
+            let manager = io.open_manager(SC_MANAGER_CONNECT).unwrap();
+            assert_eq!(
+                observe_service(&mut io, &manager, "SyntheticService"),
+                expected
+            );
+            drop(manager);
+            io.finish();
+        }
+    }
+
+    #[test]
+    fn service_preparation_recheck_refuses_changed_missing_and_unreadable_state() {
+        let mut missing = vec![
+            service_manager(),
+            ServiceStep::Open(
+                1,
+                SERVICE_QUERY_CONFIG,
+                Err(std::io::Error::from_raw_os_error(
+                    ERROR_SERVICE_DOES_NOT_EXIST,
+                )),
+            ),
+        ];
+        service_finish(&mut missing, false);
+        assert!(
+            scripted_service(ServiceAction::Delete, Some("demand"), missing)
+                .unwrap_err()
+                .contains("state changed after preparation")
+        );
+        let mut missing = vec![
+            service_manager(),
+            ServiceStep::Open(
+                1,
+                SERVICE_QUERY_CONFIG,
+                Err(std::io::Error::from_raw_os_error(
+                    ERROR_SERVICE_DOES_NOT_EXIST,
+                )),
+            ),
+        ];
+        service_finish(&mut missing, false);
+        assert_failure(
+            scripted_service(ServiceAction::Delete, None, missing),
+            "The specified service does not exist as an installed service. (os error 1060)",
+        );
+        let mut changed = service_observed("disabled");
+        service_finish(&mut changed, false);
+        assert!(
+            scripted_service(service_set_action(), Some("demand"), changed)
+                .unwrap_err()
+                .contains("state changed after preparation")
+        );
+        let mut appeared = service_observed("demand");
+        service_finish(&mut appeared, false);
+        assert!(scripted_service(ServiceAction::Delete, None, appeared)
+            .unwrap_err()
+            .contains("state changed after preparation"));
+        let error = misleading_service_error();
+        let expected = error.to_string();
+        assert_eq!(
+            scripted_service(
+                ServiceAction::Delete,
+                None,
+                vec![
+                    service_manager(),
+                    ServiceStep::Open(1, SERVICE_QUERY_CONFIG, Err(error)),
+                    ServiceStep::Close(1),
+                ]
+            )
+            .unwrap_err(),
+            expected
+        );
+        let error = std::io::Error::from_raw_os_error(5);
+        let expected = error.to_string();
+        assert_eq!(
+            scripted_service(
+                service_set_action(),
+                Some("demand"),
+                vec![ServiceStep::Manager(SC_MANAGER_CONNECT, Err(error)),]
+            )
+            .unwrap_err(),
+            expected
+        );
+    }
+
+    #[test]
+    fn service_mutation_rechecks_same_handle_and_stops_before_any_effect_on_failure() {
+        for (action, access, message) in [
+            (
+                service_set_action(),
+                SERVICE_CHANGE_CONFIG,
+                "state changed before configuration",
+            ),
+            (
+                ServiceAction::Delete,
+                SERVICE_DELETE,
+                "state changed before deletion",
+            ),
+        ] {
+            let mut steps = service_observed("demand");
+            steps.extend([
+                ServiceStep::Open(1, access | SERVICE_QUERY_CONFIG, Ok(3)),
+                ServiceStep::Query(3, Ok("disabled".into())),
+            ]);
+            service_finish(&mut steps, true);
+            assert!(scripted_service(action, Some("demand"), steps)
+                .unwrap_err()
+                .contains(message));
+            let mut steps = service_observed("demand");
+            steps.extend([
+                ServiceStep::Open(1, access | SERVICE_QUERY_CONFIG, Ok(3)),
+                ServiceStep::Query(3, Err("query denied".into())),
+            ]);
+            service_finish(&mut steps, true);
+            assert_eq!(
+                scripted_service(action, Some("demand"), steps).unwrap_err(),
+                "query denied"
+            );
+            let error = std::io::Error::from_raw_os_error(5);
+            let expected = error.to_string();
+            let mut steps = service_observed("demand");
+            steps.push(ServiceStep::Open(
+                1,
+                access | SERVICE_QUERY_CONFIG,
+                Err(error),
+            ));
+            service_finish(&mut steps, false);
+            assert_failure(scripted_service(action, Some("demand"), steps), &expected);
+        }
+    }
+
+    #[test]
+    fn service_configuration_stops_on_each_failure_and_verifies_same_handle_success() {
+        let error = std::io::Error::from_raw_os_error(5);
+        let expected = error.to_string();
+        let mut steps = service_mutation(SERVICE_CHANGE_CONFIG);
+        steps.push(ServiceStep::ChangeType(3, 2, Err(error)));
+        service_finish(&mut steps, true);
+        assert_failure(
+            scripted_service(service_set_action(), Some("demand"), steps),
+            &expected,
+        );
+        let error = std::io::Error::from_raw_os_error(5);
+        let expected = format!("Service start mode may have changed, but delayed-start configuration failed: {error}. Review before retrying.");
+        let mut steps = service_mutation(SERVICE_CHANGE_CONFIG);
+        steps.extend([
+            ServiceStep::ChangeType(3, 2, Ok(())),
+            ServiceStep::ChangeDelayed(3, true, Err(error)),
+        ]);
+        service_finish(&mut steps, true);
+        assert_failure(
+            scripted_service(service_set_action(), Some("demand"), steps),
+            &expected,
+        );
+        for (observation, verified) in [
+            (Ok("delayed-auto".into()), true),
+            (Ok("auto".into()), false),
+            (Err("readback denied".into()), false),
+        ] {
+            let mut steps = service_mutation(SERVICE_CHANGE_CONFIG);
+            steps.extend([
+                ServiceStep::ChangeType(3, 2, Ok(())),
+                ServiceStep::ChangeDelayed(3, true, Ok(())),
+                ServiceStep::Query(3, observation),
+            ]);
+            service_finish(&mut steps, true);
+            let result = scripted_service(service_set_action(), Some("demand"), steps);
+            if verified {
+                assert_verified(result);
+            } else {
+                assert_failure(
+                    result,
+                    "Service start mode could not be verified after the change",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn service_delete_success_or_typed_marked_for_delete_only() {
+        for (outcome, accepted) in [
+            (Ok(()), true),
+            (
+                Err(std::io::Error::from_raw_os_error(
+                    ERROR_SERVICE_MARKED_FOR_DELETE,
+                )),
+                true,
+            ),
+            (
+                Err(std::io::Error::from_raw_os_error(
+                    ERROR_SERVICE_DOES_NOT_EXIST,
+                )),
+                false,
+            ),
+            (Err(std::io::Error::from_raw_os_error(5)), false),
+            (Err(misleading_service_error()), false),
+        ] {
+            let expected = outcome.as_ref().err().map(ToString::to_string);
+            let mut steps = service_mutation(SERVICE_DELETE);
+            steps.push(ServiceStep::Delete(3, outcome));
+            service_finish(&mut steps, true);
+            let result = scripted_service(ServiceAction::Delete, Some("demand"), steps);
+            if accepted {
+                assert_verified(result);
+            } else {
+                assert_failure(result, expected.as_deref().unwrap());
+            }
+        }
     }
 }
