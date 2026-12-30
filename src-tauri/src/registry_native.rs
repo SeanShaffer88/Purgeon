@@ -3301,7 +3301,17 @@ mod typed_tests {
             let raw = RawValue { kind: 1, bytes };
             let rhs = reg_value_rhs(&raw);
             assert!(rhs.starts_with("hex(1):"));
-            assert_eq!(parse_reg_data(&rhs).unwrap(), Some(raw));
+            // The exporter wraps long byte lists across physical lines.
+            // Exercise the full import parser, including continuation handling.
+            if raw.bytes.len() > 25 {
+                assert!(rhs.contains("\\\r\n"));
+            }
+            let document = format!(
+                "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\PrivateFixture]\r\n@={rhs}\r\n"
+            );
+            let sections = parse_reg_text(&document).unwrap();
+            assert_eq!(sections.len(), 1);
+            assert_eq!(sections[0].values, [(String::new(), Some(raw))]);
         }
     }
 
