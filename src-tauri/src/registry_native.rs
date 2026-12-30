@@ -3552,6 +3552,51 @@ mod typed_tests {
     }
 
     #[test]
+    fn registry_export_plan_commits_only_owned_synthetic_file_through_actual_command() {
+        let root = std::env::temp_dir().join(format!(
+            "purgeon-reg-export-fixture-{}",
+            broker::random_id().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let document = "Windows Registry Editor Version 5.00\r\n[HKCU\\Software\\PrivateFixture]\r\n@=dword:00000001\r\n";
+        let bytes = encode_backup_text(document, MAX_IMPORT_BYTES).unwrap();
+        let new_plan = |path: &Path| {
+            store_plan(Pending {
+                kind: PendingKind::Export {
+                    destination: crate::atomic_file::RegistryExportDestination::selected(
+                        path.to_path_buf(),
+                        &root,
+                    )
+                    .unwrap(),
+                    bytes: bytes.clone(),
+                },
+                caller_sid: broker::current_sid().unwrap(),
+                prepared: Instant::now(),
+            })
+            .unwrap()
+        };
+        let file = root.join("backup.reg");
+        let id = new_plan(&file);
+        assert!(!file.exists());
+        let actual =
+            tauri::async_runtime::block_on(crate::execute_registry_export(id.clone())).unwrap();
+        assert!(actual.ok, "{:?}", actual.error);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert!(tauri::async_runtime::block_on(crate::execute_registry_export(id)).is_err());
+
+        let collision = root.join("collision.reg");
+        let id = new_plan(&collision);
+        std::fs::write(&collision, b"existing inert file").unwrap();
+        let actual = tauri::async_runtime::block_on(crate::execute_registry_export(id)).unwrap();
+        assert!(!actual.ok);
+        assert!(actual.error.unwrap().contains("already exists"));
+        assert_eq!(std::fs::read(&collision).unwrap(), b"existing inert file");
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(collision).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn registry_backup_encoding_refuses_unimportable_size() {
         let text = "a\u{1f642}";
         let bytes = encode_backup_text(text, 8).unwrap();

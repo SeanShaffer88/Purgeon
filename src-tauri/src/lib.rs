@@ -453,6 +453,64 @@ async fn execute_service_config(
     .await
     .map_err(|e| e.to_string())?
 }
+#[cfg(test)]
+mod typed_registry_binding_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_registry_service_requests_and_unissued_plans_refuse_at_command_boundary() {
+        let query = registry_native::QueryRequest {
+            key: "HKCU\\Software\\PrivateFixture".into(),
+            names: Some(vec!["value\0alias".into()]),
+        };
+        assert!(registry_query(query).unwrap_err().contains("NUL"));
+        let write = registry_native::WriteRequest::DeleteValue {
+            key: "HKCU\\Software\\PrivateFixture".into(),
+            name: Some("value\0alias".into()),
+        };
+        assert!(prepare_registry_write(write).unwrap_err().contains("NUL"));
+        assert!(
+            prepare_service_config(registry_native::ServiceRequest::Delete {
+                name: "invalid\0alias".into(),
+            })
+            .unwrap_err()
+            .contains("Invalid service name")
+        );
+        assert!(
+            prepare_service_config(registry_native::ServiceRequest::SetStartMode {
+                name: "PrivateFixture".into(),
+                mode: "not-a-mode".into(),
+            })
+            .unwrap_err()
+            .contains("Unsupported service start mode")
+        );
+
+        // The invented ID cannot be issued by the native random-ID budget.
+        // These actual async wrappers must refuse before opening any system
+        // registry or service handle and before any recovery-token validation.
+        let id = || "synthetic-unissued-plan-fixture".to_string();
+        let token = || Some("synthetic-invalid-recovery-token".to_string());
+        tauri::async_runtime::block_on(async {
+            assert!(execute_registry_write(id(), token())
+                .await
+                .unwrap_err()
+                .contains("missing"));
+            assert!(execute_registry_export(id())
+                .await
+                .unwrap_err()
+                .contains("missing"));
+            assert!(execute_registry_import(id(), token())
+                .await
+                .unwrap_err()
+                .contains("missing"));
+            assert!(execute_service_config(id(), token())
+                .await
+                .unwrap_err()
+                .contains("missing"));
+        });
+    }
+}
+
 #[tauri::command]
 fn admin_check() -> bool {
     registry_native::admin_check()
