@@ -1203,14 +1203,71 @@ pub fn execute_write(id: &str, recovery_token: Option<&str>) -> Result<OpResult,
         crate::recovery_lease::validate(token)?;
     }
     let sid = pending.caller_sid.clone();
+    apply_prepared_write(
+        &mut NativeRegistryWriteIo,
+        &request,
+        &short,
+        &sid,
+        target,
+        &before,
+    )
+}
+
+// Private execution seam: production uses the exact existing held-key helpers.
+// Plan consumption, caller binding and recovery lease checks remain above.
+trait RegistryWriteIo {
+    type Key;
+    fn open(&mut self, short: &str, sid: &str, access: u32) -> Result<Option<Self::Key>, String>;
+    fn create(&mut self, short: &str, sid: &str) -> Result<Self::Key, String>;
+    fn read_raw(&mut self, key: &Self::Key, name: &str) -> Result<Option<RawValue>, String>;
+    fn set_raw(&mut self, key: &Self::Key, name: &str, raw: &RawValue) -> Result<(), String>;
+    fn delete_value(&mut self, key: &Self::Key, name: &str) -> std::io::Result<()>;
+    fn capture_tree_hash(&mut self, short: &str, sid: &str) -> Result<Option<String>, String>;
+    fn delete_tree(&mut self, short: &str, sid: &str) -> Result<(), String>;
+}
+
+struct NativeRegistryWriteIo;
+impl RegistryWriteIo for NativeRegistryWriteIo {
+    type Key = RegKey;
+    fn open(&mut self, short: &str, sid: &str, access: u32) -> Result<Option<Self::Key>, String> {
+        open(short, sid, access)
+    }
+    fn create(&mut self, short: &str, sid: &str) -> Result<Self::Key, String> {
+        create(short, sid)
+    }
+    fn read_raw(&mut self, key: &Self::Key, name: &str) -> Result<Option<RawValue>, String> {
+        read_raw(key, name)
+    }
+    fn set_raw(&mut self, key: &Self::Key, name: &str, raw: &RawValue) -> Result<(), String> {
+        set_raw(key, name, raw)
+    }
+    fn delete_value(&mut self, key: &Self::Key, name: &str) -> std::io::Result<()> {
+        key.delete_value(name)
+    }
+    fn capture_tree_hash(&mut self, short: &str, sid: &str) -> Result<Option<String>, String> {
+        capture_tree_hash(short, sid)
+    }
+    fn delete_tree(&mut self, short: &str, sid: &str) -> Result<(), String> {
+        delete_tree(short, sid)
+    }
+}
+
+fn apply_prepared_write(
+    io: &mut impl RegistryWriteIo,
+    request: &WriteRequest,
+    short: &str,
+    sid: &str,
+    target: Option<RawValue>,
+    before: &Before,
+) -> Result<OpResult, String> {
     // Recheck the prepared state before touching anything.
-    match (&request, &before) {
+    match (request, before) {
         (
             WriteRequest::SetValue { name, .. } | WriteRequest::DeleteValue { name, .. },
             Before::Value { key_existed, raw },
         ) => {
-            let (now_existed, now_raw) = match open(&short, &sid, KEY_READ)? {
-                Some(key) => (true, read_raw(&key, name.as_deref().unwrap_or(""))?),
+            let (now_existed, now_raw) = match io.open(short, sid, KEY_READ)? {
+                Some(key) => (true, io.read_raw(&key, name.as_deref().unwrap_or(""))?),
                 None => (false, None),
             };
             if now_existed != *key_existed || now_raw != *raw {
@@ -1218,29 +1275,29 @@ pub fn execute_write(id: &str, recovery_token: Option<&str>) -> Result<OpResult,
             }
         }
         (WriteRequest::DeleteKey { .. }, Before::Key { tree_hash, .. }) => {
-            if capture_tree_hash(&short, &sid)? != *tree_hash {
+            if io.capture_tree_hash(short, sid)? != *tree_hash {
                 return Err("Registry state changed after preparation; review again".into());
             }
         }
         (WriteRequest::CreateKey { .. }, Before::Create { existed }) => {
-            if open(&short, &sid, KEY_READ)?.is_some() != *existed {
+            if io.open(short, sid, KEY_READ)?.is_some() != *existed {
                 return Err("Registry state changed after preparation; review again".into());
             }
         }
         _ => return Err("Registry plan state does not match".into()),
     }
-    match &request {
+    match request {
         WriteRequest::SetValue { name, .. } => {
             let target = target.ok_or("Registry plan is missing its value")?;
             let name = name.as_deref().unwrap_or("");
-            let key = match open(&short, &sid, KEY_SET_VALUE)? {
+            let key = match io.open(short, sid, KEY_SET_VALUE)? {
                 Some(key) => key,
-                None => create(&short, &sid)?,
+                None => io.create(short, sid)?,
             };
-            if let Err(error) = set_raw(&key, name, &target) {
+            if let Err(error) = io.set_raw(&key, name, &target) {
                 return Ok(op_error(error));
             }
-            match read_raw(&key, name) {
+            match io.read_raw(&key, name) {
                 Ok(actual) if actual.as_ref() == Some(&target) => Ok(OpResult {
                     ok: true,
                     error: None,
@@ -1251,18 +1308,18 @@ pub fn execute_write(id: &str, recovery_token: Option<&str>) -> Result<OpResult,
             }
         }
         WriteRequest::DeleteValue { name, .. } => {
-            let Before::Value { raw, .. } = &before else {
+            let Before::Value { raw, .. } = before else {
                 return Err("Registry plan state does not match".into());
             };
             if raw.is_none() {
                 return Ok(op_error(NOT_FOUND_TEXT.into()));
             }
             let name = name.as_deref().unwrap_or("");
-            let Some(key) = open(&short, &sid, KEY_SET_VALUE)? else {
+            let Some(key) = io.open(short, sid, KEY_SET_VALUE)? else {
                 return Ok(op_error(NOT_FOUND_TEXT.into()));
             };
-            match key.delete_value(name) {
-                Ok(()) => match read_raw(&key, name) {
+            match io.delete_value(&key, name) {
+                Ok(()) => match io.read_raw(&key, name) {
                     Ok(None) => Ok(OpResult {
                         ok: true,
                         error: None,
@@ -1278,16 +1335,16 @@ pub fn execute_write(id: &str, recovery_token: Option<&str>) -> Result<OpResult,
             }
         }
         WriteRequest::DeleteKey { .. } => {
-            let Before::Key { existed, .. } = &before else {
+            let Before::Key { existed, .. } = before else {
                 return Err("Registry plan state does not match".into());
             };
             if !existed {
                 return Ok(op_error(NOT_FOUND_TEXT.into()));
             }
-            if let Err(error) = delete_tree(&short, &sid) {
+            if let Err(error) = io.delete_tree(short, sid) {
                 return Ok(op_error(error));
             }
-            match open(&short, &sid, KEY_READ) {
+            match io.open(short, sid, KEY_READ) {
                 Ok(None) => Ok(OpResult {
                     ok: true,
                     error: None,
@@ -1298,10 +1355,10 @@ pub fn execute_write(id: &str, recovery_token: Option<&str>) -> Result<OpResult,
             }
         }
         WriteRequest::CreateKey { .. } => {
-            if let Err(error) = create(&short, &sid) {
+            if let Err(error) = io.create(short, sid) {
                 return Ok(op_error(error));
             }
-            match open(&short, &sid, KEY_READ) {
+            match io.open(short, sid, KEY_READ) {
                 Ok(Some(_)) => Ok(OpResult {
                     ok: true,
                     error: None,
@@ -2730,5 +2787,488 @@ mod typed_tests {
             .unwrap_err()
             .contains("missing or already used"));
         assert_eq!(std::fs::read(&file).unwrap().as_slice(), data);
+    }
+
+    const FIXTURE_KEY: &str = r"HKCU\Software\PurgeonSynthetic";
+    const FIXTURE_SID: &str = "synthetic-caller";
+
+    // The only backend under these tests is a closed script of in-memory
+    // observations and results. An unexpected call or leftover expected call
+    // fails the test; no Windows handle or recovery authorization is fabricated.
+    #[derive(Debug)]
+    enum Step {
+        Open(u32, Result<Option<u32>, String>),
+        Create(Result<u32, String>),
+        Read(u32, String, Result<Option<RawValue>, String>),
+        Set(u32, String, RawValue, Result<(), String>),
+        DeleteValue(u32, String, std::io::Result<()>),
+        TreeHash(Result<Option<String>, String>),
+        DeleteTree(Result<(), String>),
+    }
+
+    struct ScriptedRegistry(std::collections::VecDeque<Step>);
+    impl ScriptedRegistry {
+        fn next(&mut self) -> Step {
+            self.0.pop_front().expect("unexpected registry effect")
+        }
+        fn scope(short: &str, sid: &str) {
+            assert_eq!(short, FIXTURE_KEY);
+            assert_eq!(sid, FIXTURE_SID);
+        }
+    }
+    impl RegistryWriteIo for ScriptedRegistry {
+        type Key = u32;
+        fn open(&mut self, short: &str, sid: &str, access: u32) -> Result<Option<u32>, String> {
+            Self::scope(short, sid);
+            match self.next() {
+                Step::Open(expected, result) => {
+                    assert_eq!(access, expected);
+                    result
+                }
+                other => panic!("unexpected open; scripted {other:?}"),
+            }
+        }
+        fn create(&mut self, short: &str, sid: &str) -> Result<u32, String> {
+            Self::scope(short, sid);
+            match self.next() {
+                Step::Create(result) => result,
+                other => panic!("unexpected create; scripted {other:?}"),
+            }
+        }
+        fn read_raw(&mut self, key: &u32, name: &str) -> Result<Option<RawValue>, String> {
+            match self.next() {
+                Step::Read(expected, expected_name, result) => {
+                    assert_eq!(*key, expected);
+                    assert_eq!(name, expected_name);
+                    result
+                }
+                other => panic!("unexpected read; scripted {other:?}"),
+            }
+        }
+        fn set_raw(&mut self, key: &u32, name: &str, raw: &RawValue) -> Result<(), String> {
+            match self.next() {
+                Step::Set(expected, expected_name, expected_raw, result) => {
+                    assert_eq!(*key, expected);
+                    assert_eq!(name, expected_name);
+                    assert_eq!(*raw, expected_raw);
+                    result
+                }
+                other => panic!("unexpected set; scripted {other:?}"),
+            }
+        }
+        fn delete_value(&mut self, key: &u32, name: &str) -> std::io::Result<()> {
+            match self.next() {
+                Step::DeleteValue(expected, expected_name, result) => {
+                    assert_eq!(*key, expected);
+                    assert_eq!(name, expected_name);
+                    result
+                }
+                other => panic!("unexpected value deletion; scripted {other:?}"),
+            }
+        }
+        fn capture_tree_hash(&mut self, short: &str, sid: &str) -> Result<Option<String>, String> {
+            Self::scope(short, sid);
+            match self.next() {
+                Step::TreeHash(result) => result,
+                other => panic!("unexpected tree observation; scripted {other:?}"),
+            }
+        }
+        fn delete_tree(&mut self, short: &str, sid: &str) -> Result<(), String> {
+            Self::scope(short, sid);
+            match self.next() {
+                Step::DeleteTree(result) => result,
+                other => panic!("unexpected tree deletion; scripted {other:?}"),
+            }
+        }
+    }
+
+    fn scripted_write(
+        request: WriteRequest,
+        before: Before,
+        target: Option<RawValue>,
+        steps: Vec<Step>,
+    ) -> Result<OpResult, String> {
+        let mut io = ScriptedRegistry(steps.into());
+        let result =
+            apply_prepared_write(&mut io, &request, FIXTURE_KEY, FIXTURE_SID, target, &before);
+        assert!(io.0.is_empty(), "expected effects not observed: {:?}", io.0);
+        result
+    }
+    fn value(n: u8) -> RawValue {
+        RawValue {
+            kind: 3,
+            bytes: vec![n],
+        }
+    }
+    fn set_request() -> WriteRequest {
+        WriteRequest::SetValue {
+            key: FIXTURE_KEY.into(),
+            name: None,
+            value_type: "REG_BINARY".into(),
+            data: "02".into(),
+        }
+    }
+    fn delete_request() -> WriteRequest {
+        WriteRequest::DeleteValue {
+            key: FIXTURE_KEY.into(),
+            name: Some("owned-value".into()),
+        }
+    }
+    fn tree_request() -> WriteRequest {
+        WriteRequest::DeleteKey {
+            key: FIXTURE_KEY.into(),
+        }
+    }
+    fn create_request() -> WriteRequest {
+        WriteRequest::CreateKey {
+            key: FIXTURE_KEY.into(),
+        }
+    }
+    fn prior_value(exists: bool, raw: Option<RawValue>) -> Before {
+        Before::Value {
+            key_existed: exists,
+            raw,
+        }
+    }
+    fn assert_failure(result: Result<OpResult, String>, expected: &str) {
+        let result = result.unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.error.as_deref(), Some(expected));
+    }
+    fn assert_verified(result: Result<OpResult, String>) {
+        let result = result.unwrap();
+        assert!(result.ok);
+        assert!(result.error.is_none());
+    }
+
+    #[test]
+    fn prepared_write_refuses_changed_or_unreadable_state_before_any_mutation() {
+        for steps in [
+            vec![Step::Open(KEY_READ, Ok(None))],
+            vec![
+                Step::Open(KEY_READ, Ok(Some(10))),
+                Step::Read(10, "".into(), Ok(Some(value(9)))),
+            ],
+        ] {
+            assert!(scripted_write(
+                set_request(),
+                prior_value(true, Some(value(1))),
+                Some(value(2)),
+                steps
+            )
+            .unwrap_err()
+            .contains("changed after preparation"));
+        }
+        for (steps, expected) in [
+            (
+                vec![Step::Open(KEY_READ, Err("access denied".into()))],
+                "access denied",
+            ),
+            (
+                vec![
+                    Step::Open(KEY_READ, Ok(Some(10))),
+                    Step::Read(10, "".into(), Err("read failed".into())),
+                ],
+                "read failed",
+            ),
+        ] {
+            assert_eq!(
+                scripted_write(
+                    set_request(),
+                    prior_value(true, Some(value(1))),
+                    Some(value(2)),
+                    steps
+                )
+                .unwrap_err(),
+                expected
+            );
+        }
+        assert!(scripted_write(
+            tree_request(),
+            Before::Key {
+                existed: true,
+                tree_hash: Some("before".into())
+            },
+            None,
+            vec![Step::TreeHash(Ok(Some("after".into())))]
+        )
+        .unwrap_err()
+        .contains("changed after preparation"));
+        assert_eq!(
+            scripted_write(
+                tree_request(),
+                Before::Key {
+                    existed: true,
+                    tree_hash: Some("before".into())
+                },
+                None,
+                vec![Step::TreeHash(Err("tree unreadable".into()))]
+            )
+            .unwrap_err(),
+            "tree unreadable"
+        );
+        assert!(scripted_write(
+            create_request(),
+            Before::Create { existed: false },
+            None,
+            vec![Step::Open(KEY_READ, Ok(Some(10)))]
+        )
+        .unwrap_err()
+        .contains("changed after preparation"));
+        assert_eq!(
+            scripted_write(
+                set_request(),
+                Before::Create { existed: true },
+                Some(value(2)),
+                vec![]
+            )
+            .unwrap_err(),
+            "Registry plan state does not match"
+        );
+    }
+
+    #[test]
+    fn set_value_uses_same_write_handle_for_exact_readback_and_never_reports_unverified_success() {
+        let before_steps = || {
+            vec![
+                Step::Open(KEY_READ, Ok(Some(10))),
+                Step::Read(10, "".into(), Ok(Some(value(1)))),
+            ]
+        };
+        for (observation, verified) in [
+            (Ok(Some(value(2))), true),
+            (Ok(Some(value(3))), false),
+            (Ok(None), false),
+            (Err("readback denied".into()), false),
+        ] {
+            let mut steps = before_steps();
+            steps.extend([
+                Step::Open(KEY_SET_VALUE, Ok(Some(20))),
+                Step::Set(20, "".into(), value(2), Ok(())),
+                Step::Read(20, "".into(), observation),
+            ]);
+            let result = scripted_write(
+                set_request(),
+                prior_value(true, Some(value(1))),
+                Some(value(2)),
+                steps,
+            );
+            if verified {
+                assert_verified(result);
+            } else {
+                assert_failure(result, "Registry write could not be verified after writing");
+            }
+        }
+        let mut steps = before_steps();
+        steps.extend([
+            Step::Open(KEY_SET_VALUE, Ok(Some(20))),
+            Step::Set(20, "".into(), value(2), Err("write denied".into())),
+        ]);
+        assert_failure(
+            scripted_write(
+                set_request(),
+                prior_value(true, Some(value(1))),
+                Some(value(2)),
+                steps,
+            ),
+            "write denied",
+        );
+        assert_eq!(
+            scripted_write(
+                set_request(),
+                prior_value(true, Some(value(1))),
+                None,
+                before_steps()
+            )
+            .unwrap_err(),
+            "Registry plan is missing its value"
+        );
+        assert_verified(scripted_write(
+            set_request(),
+            prior_value(false, None),
+            Some(value(2)),
+            vec![
+                Step::Open(KEY_READ, Ok(None)),
+                Step::Open(KEY_SET_VALUE, Ok(None)),
+                Step::Create(Ok(30)),
+                Step::Set(30, "".into(), value(2), Ok(())),
+                Step::Read(30, "".into(), Ok(Some(value(2)))),
+            ],
+        ));
+        assert_eq!(
+            scripted_write(
+                set_request(),
+                prior_value(false, None),
+                Some(value(2)),
+                vec![
+                    Step::Open(KEY_READ, Ok(None)),
+                    Step::Open(KEY_SET_VALUE, Ok(None)),
+                    Step::Create(Err("create denied".into())),
+                ]
+            )
+            .unwrap_err(),
+            "create denied"
+        );
+    }
+
+    #[test]
+    fn delete_value_requires_existing_exact_value_and_verifies_same_handle_absence() {
+        let before_steps = || {
+            vec![
+                Step::Open(KEY_READ, Ok(Some(10))),
+                Step::Read(10, "owned-value".into(), Ok(Some(value(1)))),
+            ]
+        };
+        assert_failure(
+            scripted_write(
+                delete_request(),
+                prior_value(false, None),
+                None,
+                vec![Step::Open(KEY_READ, Ok(None))],
+            ),
+            NOT_FOUND_TEXT,
+        );
+        let mut steps = before_steps();
+        steps.push(Step::Open(KEY_SET_VALUE, Ok(None)));
+        assert_failure(
+            scripted_write(
+                delete_request(),
+                prior_value(true, Some(value(1))),
+                None,
+                steps,
+            ),
+            NOT_FOUND_TEXT,
+        );
+        for (observation, verified) in [
+            (Ok(None), true),
+            (Ok(Some(value(1))), false),
+            (Err("readback denied".into()), false),
+        ] {
+            let mut steps = before_steps();
+            steps.extend([
+                Step::Open(KEY_SET_VALUE, Ok(Some(20))),
+                Step::DeleteValue(20, "owned-value".into(), Ok(())),
+                Step::Read(20, "owned-value".into(), observation),
+            ]);
+            let result = scripted_write(
+                delete_request(),
+                prior_value(true, Some(value(1))),
+                None,
+                steps,
+            );
+            if verified {
+                assert_verified(result);
+            } else {
+                assert_failure(result, "Registry value is still present after deletion");
+            }
+        }
+        for code in [2, 5] {
+            let error = std::io::Error::from_raw_os_error(code);
+            let expected = if code == 2 {
+                NOT_FOUND_TEXT.into()
+            } else {
+                error.to_string()
+            };
+            let mut steps = before_steps();
+            steps.extend([
+                Step::Open(KEY_SET_VALUE, Ok(Some(20))),
+                Step::DeleteValue(20, "owned-value".into(), Err(error)),
+            ]);
+            assert_failure(
+                scripted_write(
+                    delete_request(),
+                    prior_value(true, Some(value(1))),
+                    None,
+                    steps,
+                ),
+                &expected,
+            );
+        }
+    }
+
+    #[test]
+    fn tree_delete_and_key_create_report_verified_results_only_after_rechecking() {
+        let prior_tree = || Before::Key {
+            existed: true,
+            tree_hash: Some("before".into()),
+        };
+        assert_failure(
+            scripted_write(
+                tree_request(),
+                Before::Key {
+                    existed: false,
+                    tree_hash: None,
+                },
+                None,
+                vec![Step::TreeHash(Ok(None))],
+            ),
+            NOT_FOUND_TEXT,
+        );
+        assert_failure(
+            scripted_write(
+                tree_request(),
+                prior_tree(),
+                None,
+                vec![
+                    Step::TreeHash(Ok(Some("before".into()))),
+                    Step::DeleteTree(Err("delete denied".into())),
+                ],
+            ),
+            "delete denied",
+        );
+        for (observation, verified) in [
+            (Ok(None), true),
+            (Ok(Some(20)), false),
+            (Err("readback denied".into()), false),
+        ] {
+            let result = scripted_write(
+                tree_request(),
+                prior_tree(),
+                None,
+                vec![
+                    Step::TreeHash(Ok(Some("before".into()))),
+                    Step::DeleteTree(Ok(())),
+                    Step::Open(KEY_READ, observation),
+                ],
+            );
+            if verified {
+                assert_verified(result);
+            } else {
+                assert_failure(result, "Registry key is still present after deletion");
+            }
+        }
+        assert_failure(
+            scripted_write(
+                create_request(),
+                Before::Create { existed: false },
+                None,
+                vec![
+                    Step::Open(KEY_READ, Ok(None)),
+                    Step::Create(Err("create denied".into())),
+                ],
+            ),
+            "create denied",
+        );
+        for (observation, verified) in [
+            (Ok(Some(20)), true),
+            (Ok(None), false),
+            (Err("readback denied".into()), false),
+        ] {
+            let result = scripted_write(
+                create_request(),
+                Before::Create { existed: false },
+                None,
+                vec![
+                    Step::Open(KEY_READ, Ok(None)),
+                    Step::Create(Ok(20)),
+                    Step::Open(KEY_READ, observation),
+                ],
+            );
+            if verified {
+                assert_verified(result);
+            } else {
+                assert_failure(result, "Registry key could not be verified after creation");
+            }
+        }
     }
 }
