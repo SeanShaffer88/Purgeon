@@ -25,6 +25,19 @@ single-write and whole-import preflight reassert this rule before effects.
 The synthetic tests verify that a late invalid import name cannot allow an
 earlier effect through the decision function.
 
+
+For direct native API coverage, a separate test creates an entirely new private
+Windows application hive in a fresh checkout-owned directory. It passes only
+the returned process-locked handle to the readers/writers, with no HKCU/HKLM
+key path or real installed data. It checks unnamed and named raw values,
+missing values, rejected ambiguous names, exact enumeration and deletion,
+and persistence after closing/reopening read-only. A failed fixture never
+falls back to a system key. This is a test-only mechanism: no installed or
+production registry operation, privilege change, or full guest qualification
+is implied. The test must run on Windows and retain its actual results.
+
+Reference: https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regloadappkeyw
+
 Reference: https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regenumvaluew
 
 ## 2026-12-08: Typed registry, service and elevation operations (migration Batch 1)

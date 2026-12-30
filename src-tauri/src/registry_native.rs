@@ -3058,6 +3058,100 @@ mod typed_tests {
             .contains("Unsupported service start mode"));
     }
 
+    // An application hive is a new ordinary test file, opened by a private
+    // handle. It is not mounted under HKCU/HKLM. Never substitute a real key
+    // or an existing hive if Windows refuses the fixture.
+    #[test]
+    fn native_registry_values_in_private_application_hive() {
+        use std::os::windows::fs::MetadataExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .unwrap();
+        let root = parent.join(format!(
+            "purgeon-private-hive-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let root_canonical = root.canonicalize().unwrap();
+        assert_eq!(root_canonical, root);
+        let metadata = std::fs::symlink_metadata(&root).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.file_attributes() & 0x400, 0);
+        let file = root.join("fixture.hiv");
+        assert_eq!(
+            std::fs::symlink_metadata(&file).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let default = RawValue {
+            kind: 3,
+            bytes: vec![1, 0, 2],
+        };
+        let named = RawValue {
+            kind: 4,
+            bytes: 123u32.to_le_bytes().to_vec(),
+        };
+        {
+            let hive = RegKey::load_app_key_with_flags(
+                &file,
+                KEY_READ | KEY_SET_VALUE,
+                REG_PROCESS_APPKEY,
+            )
+            .unwrap();
+            assert!(enum_raw_values(&hive).unwrap().is_empty());
+            assert!(read_raw(&hive, "missing").unwrap().is_none());
+            assert!(read_value(&hive, "missing").unwrap().is_none());
+            // Each mutation targets only this private handle, not a named
+            // operating-system hive. Exercise the actual native adapters.
+            set_raw(&hive, "", &default).unwrap();
+            write(&hive, "Named", Some(&named)).unwrap();
+            assert_eq!(read_raw(&hive, "").unwrap(), Some(default.clone()));
+            assert_eq!(read_value(&hive, "Named").unwrap(), Some(named.clone()));
+            let observed: std::collections::HashMap<_, _> =
+                enum_raw_values(&hive).unwrap().into_iter().collect();
+            assert_eq!(observed.len(), 2);
+            assert_eq!(observed.get(""), Some(&default));
+            assert_eq!(observed.get("Named"), Some(&named));
+            assert!(read_raw(&hive, "Named\0Alias").is_err());
+            assert!(set_raw(&hive, "Named\0Alias", &default).is_err());
+            assert!(write(&hive, "Named\0Alias", None).is_err());
+            assert_eq!(read_raw(&hive, "Named").unwrap(), Some(named.clone()));
+            write(&hive, "Named", None).unwrap();
+            assert!(read_raw(&hive, "Named").unwrap().is_none());
+            assert_eq!(
+                enum_raw_values(&hive).unwrap(),
+                [(String::new(), default.clone())]
+            );
+        }
+        // Close every owned handle before reopening the same app hive read-only.
+        {
+            let hive =
+                RegKey::load_app_key_with_flags(&file, KEY_READ, REG_PROCESS_APPKEY).unwrap();
+            assert_eq!(read_raw(&hive, "").unwrap(), Some(default));
+            assert!(read_raw(&hive, "Named").unwrap().is_none());
+        }
+        // Remove only direct, ordinary files created in the fresh fixture root.
+        // No recursive deletion. Unexpected directory/reparse entries hold the
+        // fixture for inspection rather than expanding cleanup scope.
+        for item in std::fs::read_dir(&root).unwrap() {
+            let item = item.unwrap();
+            let metadata = std::fs::symlink_metadata(item.path()).unwrap();
+            assert!(metadata.is_file());
+            assert_eq!(metadata.file_attributes() & 0x400, 0);
+            let name = item.file_name();
+            let name = name.to_str().unwrap();
+            assert!(
+                name == "fixture.hiv" || name.starts_with("fixture.hiv."),
+                "unexpected fixture entry"
+            );
+            std::fs::remove_file(item.path()).unwrap();
+        }
+        std::fs::remove_dir(&root).unwrap();
+    }
+
     // This fixture uses only checkout-owned files. It never creates a registry
     // key, runs an export of an existing key, or executes an admitted import.
     #[test]
