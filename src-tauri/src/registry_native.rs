@@ -210,7 +210,26 @@ pub fn can_mutate(path: &str, caller_sid: &str) -> Result<(), String> {
     Ok(())
 }
 pub fn create(path: &str, caller_sid: &str) -> Result<RegKey, String> {
-    let (mut key, parts) = root_and_parts(path, caller_sid)?;
+    create_with_leaf_policy(path, caller_sid, false)
+}
+
+fn create_with_leaf_policy(
+    path: &str,
+    caller_sid: &str,
+    require_new_leaf: bool,
+) -> Result<RegKey, String> {
+    let (key, parts) = root_and_parts(path, caller_sid)?;
+    create_from_root(key, &parts, require_new_leaf)
+}
+
+fn create_from_root(
+    mut key: RegKey,
+    parts: &[String],
+    require_new_leaf: bool,
+) -> Result<RegKey, String> {
+    if parts.is_empty() {
+        return Err("Registry key has no leaf".into());
+    }
     for (index, part) in parts.iter().enumerate() {
         let rights = KEY_READ
             | KEY_WOW64_64KEY
@@ -222,6 +241,9 @@ pub fn create(path: &str, caller_sid: &str) -> Result<RegKey, String> {
         match key.open_subkey_with_options_flags(part, REG_OPTION_OPEN_LINK, rights) {
             Ok(next) => {
                 no_link(&next)?;
+                if require_new_leaf && index + 1 == parts.len() {
+                    return Err("Registry key appeared before creation; review again".into());
+                }
                 key = next;
             }
             Err(error) if error.raw_os_error() == Some(2) => {
@@ -1192,66 +1214,8 @@ pub fn prepare_write(request: WriteRequest) -> Result<PlanView, String> {
     if matches!(request, WriteRequest::DeleteKey { .. }) && is_protected_key(request.key()) {
         return Err("Protected Windows key, left in place".into());
     }
-    let mut target = None;
-    let (before, prior) = match &request {
-        WriteRequest::SetValue {
-            name,
-            value_type,
-            data,
-            ..
-        } => {
-            target = Some(parse_typed_value(value_type, data)?);
-            let (key_existed, raw) = match open(&short, &sid, KEY_READ)? {
-                Some(key) => (true, read_raw(&key, name.as_deref().unwrap_or(""))?),
-                None => (false, None),
-            };
-            let prior = PriorView {
-                key_existed,
-                value_existed: Some(raw.is_some()),
-                value_kind: raw.as_ref().map(|raw| render_value(raw).0),
-                data: raw.as_ref().map(|raw| render_value(raw).1),
-            };
-            (Before::Value { key_existed, raw }, Some(prior))
-        }
-        WriteRequest::DeleteValue { name, .. } => {
-            let (key_existed, raw) = match open(&short, &sid, KEY_READ)? {
-                Some(key) => (true, read_raw(&key, name.as_deref().unwrap_or(""))?),
-                None => (false, None),
-            };
-            let prior = PriorView {
-                key_existed,
-                value_existed: Some(raw.is_some()),
-                value_kind: raw.as_ref().map(|raw| render_value(raw).0),
-                data: raw.as_ref().map(|raw| render_value(raw).1),
-            };
-            (Before::Value { key_existed, raw }, Some(prior))
-        }
-        WriteRequest::DeleteKey { .. } => {
-            let tree_hash = capture_tree_hash(&short, &sid)?;
-            let existed = tree_hash.is_some();
-            (
-                Before::Key { existed, tree_hash },
-                Some(PriorView {
-                    key_existed: existed,
-                    value_existed: None,
-                    value_kind: None,
-                    data: None,
-                }),
-            )
-        }
-        WriteRequest::CreateKey { .. } => {
-            let existed = open(&short, &sid, KEY_READ)?.is_some();
-            (
-                Before::Create { existed },
-                Some(PriorView {
-                    key_existed: existed,
-                    value_existed: None,
-                    value_kind: None,
-                    data: None,
-                }),
-            )
-        }
-    };
+    let (target, before, prior) =
+        observe_prepared_write(&mut NativeRegistryWriteIo, &request, &short, &sid)?;
     let summary = request.summary();
     let id = store_plan(Pending {
         kind: PendingKind::Write {
@@ -1264,6 +1228,77 @@ pub fn prepare_write(request: WriteRequest) -> Result<PlanView, String> {
         prepared: Instant::now(),
     })?;
     Ok(PlanView { id, summary, prior })
+}
+
+/// Build a prior-state description using the same read-only backend used for
+/// the later write recheck. No mutations, lease consumption or plan storage.
+fn observe_prepared_write(
+    io: &mut impl RegistryWriteIo,
+    request: &WriteRequest,
+    short: &str,
+    sid: &str,
+) -> Result<(Option<RawValue>, Before, Option<PriorView>), String> {
+    let mut target = None;
+    let (before, prior) = match request {
+        WriteRequest::SetValue {
+            name,
+            value_type,
+            data,
+            ..
+        } => {
+            target = Some(parse_typed_value(value_type, data)?);
+            let (key_existed, raw) = match io.open(short, sid, KEY_READ)? {
+                Some(key) => (true, io.read_raw(&key, name.as_deref().unwrap_or(""))?),
+                None => (false, None),
+            };
+            let prior = PriorView {
+                key_existed,
+                value_existed: Some(raw.is_some()),
+                value_kind: raw.as_ref().map(|raw| render_value(raw).0),
+                data: raw.as_ref().map(|raw| render_value(raw).1),
+            };
+            (Before::Value { key_existed, raw }, Some(prior))
+        }
+        WriteRequest::DeleteValue { name, .. } => {
+            let (key_existed, raw) = match io.open(short, sid, KEY_READ)? {
+                Some(key) => (true, io.read_raw(&key, name.as_deref().unwrap_or(""))?),
+                None => (false, None),
+            };
+            let prior = PriorView {
+                key_existed,
+                value_existed: Some(raw.is_some()),
+                value_kind: raw.as_ref().map(|raw| render_value(raw).0),
+                data: raw.as_ref().map(|raw| render_value(raw).1),
+            };
+            (Before::Value { key_existed, raw }, Some(prior))
+        }
+        WriteRequest::DeleteKey { .. } => {
+            let tree_hash = io.capture_tree_hash(short, sid)?;
+            let existed = tree_hash.is_some();
+            (
+                Before::Key { existed, tree_hash },
+                Some(PriorView {
+                    key_existed: existed,
+                    value_existed: None,
+                    value_kind: None,
+                    data: None,
+                }),
+            )
+        }
+        WriteRequest::CreateKey { .. } => {
+            let existed = io.open(short, sid, KEY_READ)?.is_some();
+            (
+                Before::Create { existed },
+                Some(PriorView {
+                    key_existed: existed,
+                    value_existed: None,
+                    value_kind: None,
+                    data: None,
+                }),
+            )
+        }
+    };
+    Ok((target, before, prior))
 }
 
 fn delete_tree(short: &str, sid: &str) -> Result<(), String> {
@@ -1311,6 +1346,7 @@ trait RegistryWriteIo {
     type Key;
     fn open(&mut self, short: &str, sid: &str, access: u32) -> Result<Option<Self::Key>, String>;
     fn create(&mut self, short: &str, sid: &str) -> Result<Self::Key, String>;
+    fn create_missing(&mut self, short: &str, sid: &str) -> Result<Self::Key, String>;
     fn read_raw(&mut self, key: &Self::Key, name: &str) -> Result<Option<RawValue>, String>;
     fn set_raw(&mut self, key: &Self::Key, name: &str, raw: &RawValue) -> Result<(), String>;
     fn delete_value(&mut self, key: &Self::Key, name: &str) -> std::io::Result<()>;
@@ -1326,6 +1362,9 @@ impl RegistryWriteIo for NativeRegistryWriteIo {
     }
     fn create(&mut self, short: &str, sid: &str) -> Result<Self::Key, String> {
         create(short, sid)
+    }
+    fn create_missing(&mut self, short: &str, sid: &str) -> Result<Self::Key, String> {
+        create_with_leaf_policy(short, sid, true)
     }
     fn read_raw(&mut self, key: &Self::Key, name: &str) -> Result<Option<RawValue>, String> {
         read_raw(key, name)
@@ -1382,11 +1421,20 @@ fn apply_prepared_write(
     match request {
         WriteRequest::SetValue { name, .. } => {
             let target = target.ok_or("Registry plan is missing its value")?;
+            let Before::Value { key_existed, raw } = before else {
+                return Err("Registry plan state does not match".into());
+            };
             let name = name.as_deref().unwrap_or("");
             let key = match io.open(short, sid, KEY_SET_VALUE)? {
-                Some(key) => key,
-                None => io.create(short, sid)?,
+                Some(key) if *key_existed => key,
+                None if !*key_existed => io.create_missing(short, sid)?,
+                _ => return Err("Registry key changed before writing; review again".into()),
             };
+            // The earlier read-only handle can differ from the actual write
+            // handle. Recheck the exact held key immediately before mutation.
+            if io.read_raw(&key, name)? != *raw {
+                return Err("Registry value changed before writing; review again".into());
+            }
             if let Err(error) = io.set_raw(&key, name, &target) {
                 return Ok(op_error(error));
             }
@@ -1411,6 +1459,9 @@ fn apply_prepared_write(
             let Some(key) = io.open(short, sid, KEY_SET_VALUE)? else {
                 return Ok(op_error(NOT_FOUND_TEXT.into()));
             };
+            if io.read_raw(&key, name)? != *raw {
+                return Err("Registry value changed before deletion; review again".into());
+            }
             match io.delete_value(&key, name) {
                 Ok(()) => match io.read_raw(&key, name) {
                     Ok(None) => Ok(OpResult {
@@ -1448,7 +1499,18 @@ fn apply_prepared_write(
             }
         }
         WriteRequest::CreateKey { .. } => {
-            if let Err(error) = io.create(short, sid) {
+            let Before::Create { existed } = before else {
+                return Err("Registry plan state does not match".into());
+            };
+            if *existed {
+                // The earlier observation confirmed it exists; this request
+                // is a no-op and must not recreate a subsequently removed key.
+                return Ok(OpResult {
+                    ok: true,
+                    error: None,
+                });
+            }
+            if let Err(error) = io.create_missing(short, sid) {
                 return Ok(op_error(error));
             }
             match io.open(short, sid, KEY_READ) {
@@ -3684,6 +3746,25 @@ mod typed_tests {
             let mut child_names = enum_subkey_names(&hive).unwrap();
             child_names.sort();
             assert_eq!(child_names, ["First", "Second"]);
+            let private_root = || {
+                hive.open_subkey_with_flags("", KEY_READ | KEY_CREATE_SUB_KEY | KEY_SET_VALUE)
+                    .unwrap()
+            };
+            let parts = ["Exclusive".to_string(), "Leaf".to_string()];
+            let fresh = create_from_root(private_root(), &parts, true).unwrap();
+            set_raw(&fresh, "Marker", &default).unwrap();
+            assert!(create_from_root(private_root(), &parts, true).is_err());
+            let existing = create_from_root(private_root(), &parts, false).unwrap();
+            assert_eq!(
+                read_raw(&existing, "Marker").unwrap(),
+                Some(default.clone())
+            );
+            assert!(create_from_root(private_root(), &[], true).is_err());
+            drop(existing);
+            drop(fresh);
+            // Only a named child of this synthetic application-hive handle.
+            hive.delete_subkey_all("Exclusive").unwrap();
+            assert_eq!(enum_subkey_names(&hive).unwrap().len(), 2);
             // One additional private value exceeds the compiled reader's
             // 32 KiB cap while remaining within the inventory reader's cap.
             let larger = RawValue {
@@ -3962,6 +4043,7 @@ mod typed_tests {
     enum Step {
         Open(u32, Result<Option<u32>, String>),
         Create(Result<u32, String>),
+        CreateMissing(Result<u32, String>),
         Read(u32, String, Result<Option<RawValue>, String>),
         Set(u32, String, RawValue, Result<(), String>),
         DeleteValue(u32, String, std::io::Result<()>),
@@ -3996,6 +4078,13 @@ mod typed_tests {
             match self.next() {
                 Step::Create(result) => result,
                 other => panic!("unexpected create; scripted {other:?}"),
+            }
+        }
+        fn create_missing(&mut self, short: &str, sid: &str) -> Result<u32, String> {
+            Self::scope(short, sid);
+            match self.next() {
+                Step::CreateMissing(result) => result,
+                other => panic!("unexpected create-missing; scripted {other:?}"),
             }
         }
         fn read_raw(&mut self, key: &u32, name: &str) -> Result<Option<RawValue>, String> {
@@ -4191,6 +4280,124 @@ mod typed_tests {
     }
 
     #[test]
+    fn read_only_preparation_captures_exact_prior_observations_without_effects() {
+        let mut io = ScriptedRegistry(
+            vec![
+                Step::Open(KEY_READ, Ok(Some(10))),
+                Step::Read(10, "".into(), Ok(Some(value(1)))),
+            ]
+            .into(),
+        );
+        let (target, before, prior) =
+            observe_prepared_write(&mut io, &set_request(), FIXTURE_KEY, FIXTURE_SID).unwrap();
+        assert_eq!(target, Some(value(2)));
+        assert!(
+            matches!(before, Before::Value { key_existed: true, raw: Some(ref raw) } if raw == &value(1))
+        );
+        let prior = prior.unwrap();
+        assert!(prior.key_existed);
+        assert_eq!(prior.value_existed, Some(true));
+        assert_eq!(prior.value_kind.as_deref(), Some("Binary"));
+        assert_eq!(prior.data.as_deref(), Some("01"));
+        assert!(io.0.is_empty());
+
+        let mut io = ScriptedRegistry(vec![Step::Open(KEY_READ, Ok(None))].into());
+        let (target, before, prior) =
+            observe_prepared_write(&mut io, &delete_request(), FIXTURE_KEY, FIXTURE_SID).unwrap();
+        assert!(target.is_none());
+        assert!(matches!(
+            before,
+            Before::Value {
+                key_existed: false,
+                raw: None
+            }
+        ));
+        assert_eq!(prior.unwrap().value_existed, Some(false));
+        assert!(io.0.is_empty());
+
+        for hash in [Some("known-tree".to_string()), None] {
+            let mut io = ScriptedRegistry(vec![Step::TreeHash(Ok(hash.clone()))].into());
+            let (_, before, prior) =
+                observe_prepared_write(&mut io, &tree_request(), FIXTURE_KEY, FIXTURE_SID).unwrap();
+            assert!(
+                matches!(before, Before::Key { existed, tree_hash } if existed == hash.is_some() && tree_hash == hash)
+            );
+            assert_eq!(prior.unwrap().key_existed, hash.is_some());
+            assert!(io.0.is_empty());
+        }
+        for key in [Some(10), None] {
+            let mut io = ScriptedRegistry(vec![Step::Open(KEY_READ, Ok(key))].into());
+            let (_, before, prior) =
+                observe_prepared_write(&mut io, &create_request(), FIXTURE_KEY, FIXTURE_SID)
+                    .unwrap();
+            assert!(matches!(before, Before::Create { existed } if existed == key.is_some()));
+            assert_eq!(prior.unwrap().key_existed, key.is_some());
+            assert!(io.0.is_empty());
+        }
+    }
+
+    #[test]
+    fn registry_value_mutation_refuses_key_or_value_changes_on_write_handle() {
+        for last in [
+            vec![Step::Open(KEY_SET_VALUE, Ok(None))],
+            vec![
+                Step::Open(KEY_SET_VALUE, Ok(Some(20))),
+                Step::Read(20, "".into(), Ok(Some(value(9)))),
+            ],
+        ] {
+            let mut steps = vec![
+                Step::Open(KEY_READ, Ok(Some(10))),
+                Step::Read(10, "".into(), Ok(Some(value(1)))),
+            ];
+            steps.extend(last);
+            assert!(scripted_write(
+                set_request(),
+                prior_value(true, Some(value(1))),
+                Some(value(2)),
+                steps
+            )
+            .is_err());
+        }
+        for last in [
+            vec![Step::Open(KEY_SET_VALUE, Ok(Some(20)))],
+            vec![
+                Step::Open(KEY_SET_VALUE, Ok(None)),
+                Step::CreateMissing(Ok(30)),
+                Step::Read(30, "".into(), Ok(Some(value(9)))),
+            ],
+        ] {
+            let mut steps = vec![Step::Open(KEY_READ, Ok(None))];
+            steps.extend(last);
+            assert!(scripted_write(
+                set_request(),
+                prior_value(false, None),
+                Some(value(2)),
+                steps
+            )
+            .is_err());
+        }
+        assert!(scripted_write(
+            delete_request(),
+            prior_value(true, Some(value(1))),
+            None,
+            vec![
+                Step::Open(KEY_READ, Ok(Some(10))),
+                Step::Read(10, "owned-value".into(), Ok(Some(value(1)))),
+                Step::Open(KEY_SET_VALUE, Ok(Some(20))),
+                Step::Read(20, "owned-value".into(), Ok(Some(value(9))))
+            ]
+        )
+        .is_err());
+        // A create request for an already existing key is a true no-op.
+        assert_verified(scripted_write(
+            create_request(),
+            Before::Create { existed: true },
+            None,
+            vec![Step::Open(KEY_READ, Ok(Some(10)))],
+        ));
+    }
+
+    #[test]
     fn set_value_uses_same_write_handle_for_exact_readback_and_never_reports_unverified_success() {
         let before_steps = || {
             vec![
@@ -4207,6 +4414,7 @@ mod typed_tests {
             let mut steps = before_steps();
             steps.extend([
                 Step::Open(KEY_SET_VALUE, Ok(Some(20))),
+                Step::Read(20, "".into(), Ok(Some(value(1)))),
                 Step::Set(20, "".into(), value(2), Ok(())),
                 Step::Read(20, "".into(), observation),
             ]);
@@ -4225,6 +4433,7 @@ mod typed_tests {
         let mut steps = before_steps();
         steps.extend([
             Step::Open(KEY_SET_VALUE, Ok(Some(20))),
+            Step::Read(20, "".into(), Ok(Some(value(1)))),
             Step::Set(20, "".into(), value(2), Err("write denied".into())),
         ]);
         assert_failure(
@@ -4253,7 +4462,8 @@ mod typed_tests {
             vec![
                 Step::Open(KEY_READ, Ok(None)),
                 Step::Open(KEY_SET_VALUE, Ok(None)),
-                Step::Create(Ok(30)),
+                Step::CreateMissing(Ok(30)),
+                Step::Read(30, "".into(), Ok(None)),
                 Step::Set(30, "".into(), value(2), Ok(())),
                 Step::Read(30, "".into(), Ok(Some(value(2)))),
             ],
@@ -4266,7 +4476,7 @@ mod typed_tests {
                 vec![
                     Step::Open(KEY_READ, Ok(None)),
                     Step::Open(KEY_SET_VALUE, Ok(None)),
-                    Step::Create(Err("create denied".into())),
+                    Step::CreateMissing(Err("create denied".into())),
                 ]
             )
             .unwrap_err(),
@@ -4310,6 +4520,7 @@ mod typed_tests {
             let mut steps = before_steps();
             steps.extend([
                 Step::Open(KEY_SET_VALUE, Ok(Some(20))),
+                Step::Read(20, "owned-value".into(), Ok(Some(value(1)))),
                 Step::DeleteValue(20, "owned-value".into(), Ok(())),
                 Step::Read(20, "owned-value".into(), observation),
             ]);
@@ -4335,6 +4546,7 @@ mod typed_tests {
             let mut steps = before_steps();
             steps.extend([
                 Step::Open(KEY_SET_VALUE, Ok(Some(20))),
+                Step::Read(20, "owned-value".into(), Ok(Some(value(1)))),
                 Step::DeleteValue(20, "owned-value".into(), Err(error)),
             ]);
             assert_failure(
@@ -4407,7 +4619,7 @@ mod typed_tests {
                 None,
                 vec![
                     Step::Open(KEY_READ, Ok(None)),
-                    Step::Create(Err("create denied".into())),
+                    Step::CreateMissing(Err("create denied".into())),
                 ],
             ),
             "create denied",
@@ -4423,7 +4635,7 @@ mod typed_tests {
                 None,
                 vec![
                     Step::Open(KEY_READ, Ok(None)),
-                    Step::Create(Ok(20)),
+                    Step::CreateMissing(Ok(20)),
                     Step::Open(KEY_READ, observation),
                 ],
             );
