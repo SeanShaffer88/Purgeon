@@ -1918,34 +1918,88 @@ pub fn execute_import(id: &str, recovery_token: Option<&str>) -> Result<OpResult
     }
     let sid = pending.caller_sid.clone();
     recheck_import_file(&file, &file_hash)?;
-    for section in &sections {
-        let short = short_key(&section.path)?;
+    apply_import_sections(&mut NativeRegistryWriteIo, &sections, &sid)
+}
+
+// An import can leave a partially applied tree even when an individual
+// mutation reports failure. Never imply rollback or safe automatic retry.
+fn import_partial(error: String) -> OpResult {
+    op_error(format!(
+        "{error}. Registry import outcome uncertain; may be partially applied; review state before retrying"
+    ))
+}
+
+// Same private IO boundary as the single-write path. The one-shot plan,
+// recovery lease and bounded file recheck remain above this function.
+fn apply_import_sections(
+    io: &mut impl RegistryWriteIo,
+    sections: &[RegSection],
+    sid: &str,
+) -> Result<OpResult, String> {
+    // Reassert the lexical and protected-delete gates for the entire
+    // prepared plan before any effect. Preparation already enforces scope
+    // and the closed raw-type/size policy for every value.
+    let mut shorts = Vec::with_capacity(sections.len());
+    for section in sections {
+        shorts.push(short_key(&section.path)?);
+        if section.delete && is_protected_key(&section.path) {
+            return Ok(op_error("Protected Windows key, left in place".into()));
+        }
+    }
+    let mut attempted = false;
+    for (section, short) in sections.iter().zip(shorts.iter()) {
         if section.delete {
-            if is_protected_key(&section.path) {
-                return Ok(op_error("Protected Windows key, left in place".into()));
-            }
-            if open(&short, &sid, KEY_READ)?.is_some() {
-                if let Err(error) = delete_tree(&short, &sid) {
-                    return Ok(op_error(error));
+            let exists = match io.open(short, sid, KEY_READ) {
+                Ok(key) => key.is_some(),
+                Err(error) if attempted => return Ok(import_partial(error)),
+                Err(error) => return Err(error),
+            };
+            if exists {
+                attempted = true;
+                if let Err(error) = io.delete_tree(short, sid) {
+                    return Ok(import_partial(error));
+                }
+                if !matches!(io.open(short, sid, KEY_READ), Ok(None)) {
+                    return Ok(import_partial(
+                        "Registry key deletion could not be verified".into(),
+                    ));
                 }
             }
             continue;
         }
-        let key = match create(&short, &sid) {
+        // Creation may mutate even if it subsequently reports failure.
+        attempted = true;
+        let key = match io.create(short, sid) {
             Ok(key) => key,
-            Err(error) => return Ok(op_error(error)),
+            Err(error) => return Ok(import_partial(error)),
         };
+        if section.values.is_empty() && !matches!(io.open(short, sid, KEY_READ), Ok(Some(_))) {
+            return Ok(import_partial(
+                "Registry key creation could not be verified".into(),
+            ));
+        }
         for (name, value) in &section.values {
             let outcome = match value {
-                Some(raw) => set_raw(&key, name, raw),
-                None => match key.delete_value(name) {
+                Some(raw) => io.set_raw(&key, name, raw),
+                None => match io.delete_value(&key, name) {
                     Ok(()) => Ok(()),
                     Err(error) if error.raw_os_error() == Some(2) => Ok(()),
                     Err(error) => Err(error.to_string()),
                 },
             };
             if let Err(error) = outcome {
-                return Ok(op_error(error));
+                return Ok(import_partial(error));
+            }
+            // Observe each requested value immediately on the exact opened
+            // key. Later sections may intentionally change the same value;
+            // this is not a final tree snapshot or a transaction.
+            match io.read_raw(&key, name) {
+                Ok(actual) if actual.as_ref() == value.as_ref() => {}
+                _ => {
+                    return Ok(import_partial(
+                        "Registry value import could not be verified".into(),
+                    ));
+                }
             }
         }
     }
@@ -3374,5 +3428,223 @@ mod typed_tests {
                 assert_failure(result, "Registry key could not be verified after creation");
             }
         }
+    }
+    fn import_section(values: Vec<(String, Option<RawValue>)>) -> RegSection {
+        RegSection {
+            path: FIXTURE_KEY.into(),
+            delete: false,
+            values,
+        }
+    }
+
+    fn import_tree_delete() -> RegSection {
+        RegSection {
+            path: FIXTURE_KEY.into(),
+            delete: true,
+            values: vec![],
+        }
+    }
+
+    fn scripted_import(sections: &[RegSection], steps: Vec<Step>) -> Result<OpResult, String> {
+        let mut io = ScriptedRegistry(steps.into());
+        let result = apply_import_sections(&mut io, sections, FIXTURE_SID);
+        assert!(io.0.is_empty(), "expected effects not observed: {:?}", io.0);
+        result
+    }
+
+    fn assert_partial_import(result: Result<OpResult, String>, reason: &str) {
+        let result = result.unwrap();
+        assert!(!result.ok);
+        let error = result.error.unwrap();
+        assert!(error.contains(reason), "{error}");
+        assert!(
+            error.contains("may be partially applied; review state before retrying"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn import_requires_exact_ordered_readback_and_stops_at_later_failure() {
+        let sections = [
+            import_section(vec![
+                ("first".into(), Some(value(1))),
+                ("later".into(), Some(value(2))),
+            ]),
+            import_section(vec![("last".into(), Some(value(3)))]),
+        ];
+        let first = || {
+            vec![
+                Step::Create(Ok(20)),
+                Step::Set(20, "first".into(), value(1), Ok(())),
+                Step::Read(20, "first".into(), Ok(Some(value(1)))),
+            ]
+        };
+        let mut complete = first();
+        complete.extend([
+            Step::Set(20, "later".into(), value(2), Ok(())),
+            Step::Read(20, "later".into(), Ok(Some(value(2)))),
+            Step::Create(Ok(21)),
+            Step::Set(21, "last".into(), value(3), Ok(())),
+            Step::Read(21, "last".into(), Ok(Some(value(3)))),
+        ]);
+        assert_verified(scripted_import(&sections, complete));
+        let mut later_failure = first();
+        later_failure.push(Step::Set(
+            20,
+            "later".into(),
+            value(2),
+            Err("later write denied".into()),
+        ));
+        assert_partial_import(
+            scripted_import(&sections, later_failure),
+            "later write denied",
+        );
+        for observation in [Ok(None), Ok(Some(value(9))), Err("read denied".into())] {
+            let mut later_unverified = first();
+            later_unverified.extend([
+                Step::Set(20, "later".into(), value(2), Ok(())),
+                Step::Read(20, "later".into(), observation),
+            ]);
+            assert_partial_import(
+                scripted_import(&sections, later_unverified),
+                "Registry value import could not be verified",
+            );
+        }
+    }
+
+    #[test]
+    fn import_idempotent_value_deletion_requires_observed_absence() {
+        let sections = [import_section(vec![("gone".into(), None)])];
+        for absent_error in [false, true] {
+            for (observation, verified) in [
+                (Ok(None), true),
+                (Ok(Some(value(1))), false),
+                (Err("read denied".into()), false),
+            ] {
+                let deletion = if absent_error {
+                    Err(std::io::Error::from_raw_os_error(2))
+                } else {
+                    Ok(())
+                };
+                let result = scripted_import(
+                    &sections,
+                    vec![
+                        Step::Create(Ok(20)),
+                        Step::DeleteValue(20, "gone".into(), deletion),
+                        Step::Read(20, "gone".into(), observation),
+                    ],
+                );
+                if verified {
+                    assert_verified(result);
+                } else {
+                    assert_partial_import(result, "Registry value import could not be verified");
+                }
+            }
+        }
+        assert_partial_import(
+            scripted_import(
+                &sections,
+                vec![
+                    Step::Create(Ok(20)),
+                    Step::DeleteValue(20, "gone".into(), Err(std::io::Error::from_raw_os_error(5))),
+                ],
+            ),
+            "Registry import outcome uncertain",
+        );
+    }
+
+    #[test]
+    fn import_tree_absence_and_empty_key_creation_are_verified() {
+        let deletion = [import_tree_delete()];
+        assert_verified(scripted_import(
+            &deletion,
+            vec![Step::Open(KEY_READ, Ok(None))],
+        ));
+        assert_partial_import(
+            scripted_import(
+                &deletion,
+                vec![
+                    Step::Open(KEY_READ, Ok(Some(20))),
+                    Step::DeleteTree(Err("tree delete denied".into())),
+                ],
+            ),
+            "tree delete denied",
+        );
+        for (observation, verified) in [
+            (Ok(None), true),
+            (Ok(Some(20)), false),
+            (Err("read denied".into()), false),
+        ] {
+            let result = scripted_import(
+                &deletion,
+                vec![
+                    Step::Open(KEY_READ, Ok(Some(20))),
+                    Step::DeleteTree(Ok(())),
+                    Step::Open(KEY_READ, observation),
+                ],
+            );
+            if verified {
+                assert_verified(result);
+            } else {
+                assert_partial_import(result, "Registry key deletion could not be verified");
+            }
+        }
+        let creation = [import_section(vec![])];
+        assert_partial_import(
+            scripted_import(&creation, vec![Step::Create(Err("create denied".into()))]),
+            "create denied",
+        );
+        for (observation, verified) in [
+            (Ok(Some(20)), true),
+            (Ok(None), false),
+            (Err("read denied".into()), false),
+        ] {
+            let result = scripted_import(
+                &creation,
+                vec![Step::Create(Ok(20)), Step::Open(KEY_READ, observation)],
+            );
+            if verified {
+                assert_verified(result);
+            } else {
+                assert_partial_import(result, "Registry key creation could not be verified");
+            }
+        }
+    }
+
+    #[test]
+    fn import_preflight_and_later_observation_failure_cannot_report_success() {
+        let sections = [
+            import_section(vec![("first".into(), Some(value(1)))]),
+            RegSection {
+                path: r"HKLM\Software\Microsoft\Windows".into(),
+                delete: true,
+                values: vec![],
+            },
+        ];
+        assert_failure(
+            scripted_import(&sections, vec![]),
+            "Protected Windows key, left in place",
+        );
+        let denied_deletion = [import_tree_delete()];
+        assert_eq!(
+            scripted_import(
+                &denied_deletion,
+                vec![Step::Open(KEY_READ, Err("open denied".into()))]
+            )
+            .unwrap_err(),
+            "open denied",
+        );
+        let sections = [import_section(vec![]), import_tree_delete()];
+        assert_partial_import(
+            scripted_import(
+                &sections,
+                vec![
+                    Step::Create(Ok(20)),
+                    Step::Open(KEY_READ, Ok(Some(20))),
+                    Step::Open(KEY_READ, Err("open denied".into())),
+                ],
+            ),
+            "open denied",
+        );
     }
 }
