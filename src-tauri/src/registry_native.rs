@@ -13,7 +13,17 @@ pub struct RawValue {
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
+/// Windows accepts NUL-terminated value names. An interior NUL would make the
+/// requested name and the actual Windows target different.
+fn validate_value_name(name: &str) -> Result<(), String> {
+    if name.contains('\0') {
+        return Err("Registry value name cannot contain a NUL character".into());
+    }
+    Ok(())
+}
+
 pub fn read_value(key: &RegKey, name: &str) -> Result<Option<RawValue>, String> {
+    validate_value_name(name)?;
     #[link(name = "advapi32")]
     extern "system" {
         fn RegQueryValueExW(
@@ -212,6 +222,7 @@ pub fn create(path: &str, caller_sid: &str) -> Result<RegKey, String> {
     Ok(key)
 }
 pub fn write(key: &RegKey, name: &str, raw: Option<&RawValue>) -> Result<(), String> {
+    validate_value_name(name)?;
     if let Some(raw) = raw {
         let kind = match raw.kind {
             0 => REG_NONE,
@@ -340,6 +351,7 @@ fn hive_root(hive: &str, caller_sid: &str, access: u32) -> Result<RegKey, String
 /// Reads one raw value with the query cap (the compiled-operation reader in
 /// this module caps at 32 KiB; inventory values can be larger).
 fn read_raw(key: &RegKey, name: &str) -> Result<Option<RawValue>, String> {
+    validate_value_name(name)?;
     #[link(name = "advapi32")]
     extern "system" {
         fn RegQueryValueExW(
@@ -504,6 +516,7 @@ fn enum_raw_values_with(
         let first_name = name_buffer[..name_len as usize].to_vec();
         let name = String::from_utf16(&first_name)
             .map_err(|_| "Registry value name is not valid UTF-16")?;
+        validate_value_name(&name)?;
         if !seen.insert(name.clone()) {
             return Err("Registry enumeration repeated a value; try again".into());
         }
@@ -726,6 +739,7 @@ fn writable_raw_type(raw: &RawValue) -> Result<winreg::enums::RegType, String> {
 }
 
 fn set_raw(key: &RegKey, name: &str, raw: &RawValue) -> Result<(), String> {
+    validate_value_name(name)?;
     let kind = writable_raw_type(raw)?;
     key.set_raw_value(
         name,
@@ -1008,6 +1022,14 @@ pub struct QueryResult {
 }
 
 pub fn query(request: QueryRequest) -> Result<QueryResult, String> {
+    if let Some(names) = &request.names {
+        if names.len() > 1024 {
+            return Err("Too many registry values requested".into());
+        }
+        for name in names {
+            validate_value_name(name)?;
+        }
+    }
     let sid = broker::current_sid()?;
     let short = short_key(&request.key)?;
     let Some(key) = open(&short, &sid, KEY_READ)? else {
@@ -1030,9 +1052,6 @@ pub fn query(request: QueryRequest) -> Result<QueryResult, String> {
             }
         }
         Some(names) => {
-            if names.len() > 1024 {
-                return Err("Too many registry values requested".into());
-            }
             for name in names {
                 match read_raw(&key, name)? {
                     // The PowerShell reader this replaces returned nothing
@@ -1085,6 +1104,13 @@ pub enum WriteRequest {
 }
 
 impl WriteRequest {
+    fn validate_name(&self) -> Result<(), String> {
+        if let Self::SetValue { name, .. } | Self::DeleteValue { name, .. } = self {
+            validate_value_name(name.as_deref().unwrap_or(""))?;
+        }
+        Ok(())
+    }
+
     fn key(&self) -> &str {
         match self {
             WriteRequest::SetValue { key, .. }
@@ -1120,6 +1146,7 @@ fn capture_tree_hash(short: &str, sid: &str) -> Result<Option<String>, String> {
 }
 
 pub fn prepare_write(request: WriteRequest) -> Result<PlanView, String> {
+    request.validate_name()?;
     let sid = broker::current_sid()?;
     let short = short_key(request.key())?;
     if matches!(request, WriteRequest::DeleteKey { .. }) && is_protected_key(request.key()) {
@@ -1285,6 +1312,7 @@ fn apply_prepared_write(
     target: Option<RawValue>,
     before: &Before,
 ) -> Result<OpResult, String> {
+    request.validate_name()?;
     // Recheck the prepared state before touching anything.
     match (request, before) {
         (
@@ -1689,6 +1717,7 @@ fn parse_reg_text(text: &str) -> Result<Vec<RegSection>, String> {
         } else {
             return Err("Unsupported registry value syntax".into());
         };
+        validate_value_name(&name)?;
         let value = parse_reg_data(rhs)?;
         section.values.push((name, value));
         if sections.iter().map(|s| s.values.len()).sum::<usize>() > MAX_TREE_VALUES {
@@ -1969,6 +1998,9 @@ fn apply_import_sections(
         shorts.push(short_key(&section.path)?);
         if section.delete && is_protected_key(&section.path) {
             return Ok(op_error("Protected Windows key, left in place".into()));
+        }
+        for (name, _) in &section.values {
+            validate_value_name(name)?;
         }
     }
     let mut attempted = false;
@@ -2420,6 +2452,78 @@ pub fn admin_check() -> bool {
 #[cfg(test)]
 mod typed_tests {
     use super::*;
+    #[test]
+    fn value_names_with_nul_are_refused_before_any_registry_access() {
+        for name in ["\0", "Expected\0Other", "Expected\0"] {
+            assert!(validate_value_name(name).is_err());
+            assert!(query(QueryRequest {
+                key: FIXTURE_KEY.into(),
+                names: Some(vec!["Ordinary".into(), name.into()]),
+            })
+            .unwrap_err()
+            .contains("NUL"));
+            for request in [
+                WriteRequest::SetValue {
+                    key: FIXTURE_KEY.into(),
+                    name: Some(name.into()),
+                    value_type: "REG_SZ".into(),
+                    data: "synthetic".into(),
+                },
+                WriteRequest::DeleteValue {
+                    key: FIXTURE_KEY.into(),
+                    name: Some(name.into()),
+                },
+            ] {
+                assert!(prepare_write(request.clone()).unwrap_err().contains("NUL"));
+                let mut io = ScriptedRegistry(std::collections::VecDeque::new());
+                let before = Before::Value {
+                    key_existed: false,
+                    raw: None,
+                };
+                let result = apply_prepared_write(
+                    &mut io,
+                    &request,
+                    FIXTURE_KEY,
+                    FIXTURE_SID,
+                    None,
+                    &before,
+                );
+                assert!(result.unwrap_err().contains("NUL"));
+                assert!(io.0.is_empty());
+            }
+        }
+        for name in ["", "Normal value", "Value with a backslash \\", "日本語"] {
+            assert!(validate_value_name(name).is_ok());
+        }
+    }
+
+    #[test]
+    fn import_rejects_late_nul_name_before_first_effect() {
+        let sections = [
+            RegSection {
+                path: FIXTURE_KEY.into(),
+                delete: false,
+                values: vec![(
+                    "Normal".into(),
+                    Some(RawValue {
+                        kind: 3,
+                        bytes: vec![1],
+                    }),
+                )],
+            },
+            RegSection {
+                path: FIXTURE_KEY.into(),
+                delete: false,
+                values: vec![("Same\0Different".into(), None)],
+            },
+        ];
+        let mut io = ScriptedRegistry(std::collections::VecDeque::new());
+        assert!(apply_import_sections(&mut io, &sections, FIXTURE_SID)
+            .unwrap_err()
+            .contains("NUL"));
+        assert!(io.0.is_empty());
+    }
+
     #[test]
     fn enum_values_refuses_changed_second_observation() {
         for fault in [

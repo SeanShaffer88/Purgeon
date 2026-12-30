@@ -16,6 +16,15 @@ every possible concurrent edit (including equal-size data changes), or provide
 an atomic registry snapshot. Native read-only and release qualification remain
 separate requirements.
 
+
+Registry value names containing an embedded NUL are also rejected. Windows
+uses a NUL-terminated name; the supplied name must not refer to a different
+value than the one displayed for review. The default (empty) name remains
+valid. Preparation rejects invalid names before reading an actual key; the
+single-write and whole-import preflight reassert this rule before effects.
+The synthetic tests verify that a late invalid import name cannot allow an
+earlier effect through the decision function.
+
 Reference: https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regenumvaluew
 
 ## 2026-12-08: Typed registry, service and elevation operations (migration Batch 1)
