@@ -2310,10 +2310,15 @@ fn open_manager(access: u32) -> Result<ScHandle, String> {
     Ok(ScHandle(handle))
 }
 
-fn open_service(manager: &ScHandle, name: &str, access: u32) -> Result<ScHandle, String> {
-    if name.is_empty() || name.len() > 256 || name.contains(['\0', '\\', '/']) {
+fn validate_service_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.encode_utf16().count() > 256 || name.contains(['\0', '\\', '/']) {
         return Err("Invalid service name".into());
     }
+    Ok(())
+}
+
+fn open_service(manager: &ScHandle, name: &str, access: u32) -> Result<ScHandle, String> {
+    validate_service_name(name)?;
     let wide_name = wide(name);
     let handle = unsafe { OpenServiceW(manager.0, wide_name.as_ptr(), access) };
     if handle.is_null() {
@@ -2323,57 +2328,78 @@ fn open_service(manager: &ScHandle, name: &str, access: u32) -> Result<ScHandle,
 }
 
 fn query_start_mode(service: &ScHandle) -> Result<String, String> {
+    query_start_mode_with(
+        |buffer, size, needed| {
+            let pointer = buffer.map_or(std::ptr::null_mut(), |words| words.as_mut_ptr().cast());
+            let ok = unsafe { QueryServiceConfigW(service.0, pointer, size, needed) };
+            if ok == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        },
+        || {
+            let mut info = ServiceDelayedAutoStartInfo {
+                delayed_auto_start: 0,
+            };
+            let mut needed = 0;
+            let ok = unsafe {
+                QueryServiceConfig2W(
+                    service.0,
+                    3,
+                    &mut info as *mut ServiceDelayedAutoStartInfo as *mut u8,
+                    std::mem::size_of::<ServiceDelayedAutoStartInfo>() as u32,
+                    &mut needed,
+                )
+            };
+            if ok == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(info.delayed_auto_start != 0)
+            }
+        },
+    )
+}
+
+/// A failed delayed-auto query is not evidence of ordinary automatic start.
+/// Use an aligned buffer sized for the complete SDK structure and reject
+/// unknown/failed observations before preparing any SCM mutation.
+fn query_start_mode_with(
+    mut query: impl FnMut(Option<&mut [usize]>, u32, &mut u32) -> Result<(), std::io::Error>,
+    query_delayed: impl FnOnce() -> Result<bool, std::io::Error>,
+) -> Result<String, String> {
     let mut needed = 0;
-    unsafe { QueryServiceConfigW(service.0, std::ptr::null_mut(), 0, &mut needed) };
-    if needed == 0 || needed > 1024 * 1024 {
-        return Err(last_os_error());
+    match query(None, 0, &mut needed) {
+        Err(error) if error.raw_os_error() == Some(122) => {}
+        Err(error) => return Err(error.to_string()),
+        Ok(()) => return Err("Service configuration size was not established".into()),
     }
-    let mut buffer = vec![0u8; needed as usize];
-    let ok = unsafe {
-        QueryServiceConfigW(
-            service.0,
-            buffer.as_mut_ptr() as *mut QueryServiceConfigW,
-            needed,
-            &mut needed,
-        )
+    if needed < std::mem::size_of::<QueryServiceConfigW>() as u32 || needed > 1024 * 1024 {
+        return Err("Service configuration size is invalid".into());
+    }
+    let mut buffer = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+    query(Some(&mut buffer), needed, &mut needed).map_err(|error| error.to_string())?;
+    // The SDK structure is aligned by the pointer-sized words above. Read
+    // only the fixed numeric field; never dereference returned string pointers.
+    let start_type = unsafe {
+        std::ptr::addr_of!((*buffer.as_ptr().cast::<QueryServiceConfigW>()).start_type).read()
     };
-    if ok == 0 {
-        return Err(last_os_error());
-    }
-    let config = unsafe { &*(buffer.as_ptr() as *const QueryServiceConfigW) };
-    let start_type = config.start_type;
-    if start_type != 2 {
-        return Ok(match start_type {
-            0 => "boot",
-            1 => "system",
-            3 => "demand",
-            4 => "disabled",
-            _ => "unknown",
+    match start_type {
+        0 | 1 | 3 | 4 => Ok(service_mode_name(start_type, false)),
+        2 => {
+            let delayed = query_delayed().map_err(|error| {
+                format!("Service delayed start mode could not be verified: {error}")
+            })?;
+            Ok(service_mode_name(start_type, delayed))
         }
-        .to_string());
+        _ => Err("Unknown service start type".into()),
     }
-    let mut info = ServiceDelayedAutoStartInfo {
-        delayed_auto_start: 0,
-    };
-    let mut needed2 = 0;
-    let ok = unsafe {
-        QueryServiceConfig2W(
-            service.0,
-            3,
-            &mut info as *mut ServiceDelayedAutoStartInfo as *mut u8,
-            std::mem::size_of::<ServiceDelayedAutoStartInfo>() as u32,
-            &mut needed2,
-        )
-    };
-    if ok != 0 && info.delayed_auto_start != 0 {
-        return Ok("delayed-auto".to_string());
-    }
-    Ok("auto".to_string())
 }
 
 fn parse_service_action(request: &ServiceRequest) -> Result<(String, ServiceAction), String> {
     match request {
         ServiceRequest::SetStartMode { name, mode } => {
+            validate_service_name(name)?;
             let action = match mode.as_str() {
                 "boot" => ServiceAction::SetStartMode {
                     start_type: 0,
@@ -2403,13 +2429,16 @@ fn parse_service_action(request: &ServiceRequest) -> Result<(String, ServiceActi
             };
             Ok((name.clone(), action))
         }
-        ServiceRequest::Delete { name } => Ok((name.clone(), ServiceAction::Delete)),
+        ServiceRequest::Delete { name } => {
+            validate_service_name(name)?;
+            Ok((name.clone(), ServiceAction::Delete))
+        }
     }
 }
 
 pub fn prepare_service(request: ServiceRequest) -> Result<PlanView, String> {
-    let sid = broker::current_sid()?;
     let (name, action) = parse_service_action(&request)?;
+    let sid = broker::current_sid()?;
     let manager = open_manager(SC_MANAGER_CONNECT)?;
     let (existed, before_mode) = match open_service(&manager, &name, SERVICE_QUERY_CONFIG) {
         Ok(service) => (true, Some(query_start_mode(&service)?)),
@@ -2496,6 +2525,9 @@ pub fn execute_service(id: &str, recovery_token: Option<&str>) -> Result<OpResul
                 Ok(service) => service,
                 Err(error) => return Ok(op_error(error)),
             };
+            if Some(query_start_mode(&service)?) != before_mode {
+                return Err("Service state changed before configuration; review again".into());
+            }
             let ok = unsafe {
                 ChangeServiceConfigW(
                     service.0,
@@ -2525,7 +2557,10 @@ pub fn execute_service(id: &str, recovery_token: Option<&str>) -> Result<OpResul
                 )
             };
             if ok == 0 {
-                return Ok(op_error(last_os_error()));
+                return Ok(op_error(format!(
+                    "Service start mode may have changed, but delayed-start configuration failed: {}. Review before retrying.",
+                    last_os_error()
+                )));
             }
             match query_start_mode(&service) {
                 Ok(mode) if mode == service_mode_name(start_type, delayed) => Ok(OpResult {
@@ -2538,10 +2573,14 @@ pub fn execute_service(id: &str, recovery_token: Option<&str>) -> Result<OpResul
             }
         }
         ServiceAction::Delete => {
-            let service = match open_service(&manager, &name, SERVICE_DELETE) {
+            let service = match open_service(&manager, &name, SERVICE_DELETE | SERVICE_QUERY_CONFIG)
+            {
                 Ok(service) => service,
                 Err(error) => return Ok(op_error(error)),
             };
+            if Some(query_start_mode(&service)?) != before_mode {
+                return Err("Service state changed before deletion; review again".into());
+            }
             let ok = unsafe { DeleteService(service.0) };
             if ok == 0 {
                 let error = last_os_error();
@@ -3193,6 +3232,98 @@ mod typed_tests {
             r"HKCU\Software\PurgeonTest",
         ] {
             assert!(!is_protected_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn service_mode_query_refuses_missing_and_unverified_observations_without_scm() {
+        fn observation(
+            start_type: u32,
+            delayed: Result<bool, std::io::Error>,
+        ) -> Result<String, String> {
+            query_start_mode_with(
+                |buffer, size, needed| {
+                    let required = std::mem::size_of::<QueryServiceConfigW>() as u32;
+                    if let Some(words) = buffer {
+                        assert!(size >= required);
+                        assert_eq!(
+                            words.as_ptr() as usize % std::mem::align_of::<QueryServiceConfigW>(),
+                            0
+                        );
+                        unsafe {
+                            std::ptr::addr_of_mut!(
+                                (*words.as_mut_ptr().cast::<QueryServiceConfigW>()).start_type
+                            )
+                            .write(start_type);
+                        }
+                        Ok(())
+                    } else {
+                        assert_eq!(size, 0);
+                        *needed = required;
+                        Err(std::io::Error::from_raw_os_error(122))
+                    }
+                },
+                || delayed,
+            )
+        }
+        for (kind, expected) in [(0, "boot"), (1, "system"), (3, "demand"), (4, "disabled")] {
+            assert_eq!(
+                observation(kind, Err(std::io::Error::from_raw_os_error(5))).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(observation(2, Ok(false)).unwrap(), "auto");
+        assert_eq!(observation(2, Ok(true)).unwrap(), "delayed-auto");
+        assert!(observation(2, Err(std::io::Error::from_raw_os_error(5)))
+            .unwrap_err()
+            .contains("could not be verified"));
+        assert!(observation(99, Ok(false)).is_err());
+        for size in [0, 4, 1024 * 1024 + 1] {
+            assert!(query_start_mode_with(
+                |buffer, _, needed| {
+                    assert!(buffer.is_none());
+                    *needed = size;
+                    Err(std::io::Error::from_raw_os_error(122))
+                },
+                || panic!("no delayed observation should be made"),
+            )
+            .is_err());
+        }
+        for status in [Ok(()), Err(std::io::Error::from_raw_os_error(5))] {
+            let mut first = Some(status);
+            assert!(query_start_mode_with(
+                |buffer, _, _| {
+                    assert!(buffer.is_none());
+                    first.take().unwrap()
+                },
+                || panic!("no delayed observation should be made"),
+            )
+            .is_err());
+        }
+        assert!(query_start_mode_with(
+            |buffer, _, needed| {
+                if buffer.is_none() {
+                    *needed = std::mem::size_of::<QueryServiceConfigW>() as u32;
+                    Err(std::io::Error::from_raw_os_error(122))
+                } else {
+                    Err(std::io::Error::from_raw_os_error(5))
+                }
+            },
+            || panic!("no delayed observation should be made"),
+        )
+        .is_err());
+        for name in [
+            "".to_string(),
+            "one\0alias".to_string(),
+            "one/two".to_string(),
+            "x".repeat(257),
+        ] {
+            assert!(parse_service_action(&ServiceRequest::Delete { name: name.clone() }).is_err());
+            assert!(prepare_service(ServiceRequest::SetStartMode {
+                name,
+                mode: "auto".to_string()
+            })
+            .is_err());
         }
     }
 
