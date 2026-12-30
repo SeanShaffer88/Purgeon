@@ -1648,8 +1648,10 @@ fn decode_reg_bytes(bytes: &[u8]) -> Result<String, String> {
     Ok(text)
 }
 
-/// Segment-wise "at or under" test with the CurrentControlSet alias treated
-/// as equal to any ControlSetNNN segment, as Windows itself treats it.
+/// Segment-wise "at or under" test. A CurrentControlSet alias is not proof
+/// that an explicitly numbered ControlSet is the approved target. Exports
+/// produced by this app retain the requested path spelling; mismatched legacy
+/// aliases are refused rather than silently broadening the import scope.
 fn key_within(section: &str, target: &str) -> Result<bool, String> {
     let segments = |path: &str| -> Result<Vec<String>, String> {
         let (hive, rest) = split_key(path)?;
@@ -1662,20 +1664,7 @@ fn key_within(section: &str, target: &str) -> Result<bool, String> {
     if section_parts.len() < target_parts.len() {
         return Ok(false);
     }
-    let segment_matches = |a: &str, b: &str| {
-        a == b
-            || (a == "currentcontrolset" && is_control_set(b))
-            || (b == "currentcontrolset" && is_control_set(a))
-    };
-    fn is_control_set(segment: &str) -> bool {
-        segment.len() == 13
-            && segment.starts_with("controlset")
-            && segment[10..].bytes().all(|b| b.is_ascii_digit())
-    }
-    Ok(section_parts
-        .iter()
-        .zip(&target_parts)
-        .all(|(a, b)| segment_matches(a, b)))
+    Ok(section_parts.iter().zip(&target_parts).all(|(a, b)| a == b))
 }
 
 // --- registry_export / registry_import -----------------------------------------
@@ -1770,6 +1759,11 @@ pub fn prepare_import(request: FileRequest, data_root: &Path) -> Result<PlanView
     for section in &sections {
         if !key_within(&section.path, &request.key)? {
             return Err("Registry file contents differ from the approved target key".into());
+        }
+        // Reject the entire plan before execution could modify an earlier
+        // section and only then reach this protected tree deletion.
+        if section.delete && is_protected_key(&section.path) {
+            return Err("Protected Windows key, left in place".into());
         }
     }
     let summary = format!(
@@ -2296,11 +2290,26 @@ mod typed_tests {
             r"HKLM\SYSTEM\CurrentControlSet\Services\X"
         )
         .expect("within"));
-        assert!(key_within(
+        assert!(!key_within(
             r"HKLM\SYSTEM\ControlSet001\Services\X",
             r"HKLM\SYSTEM\CurrentControlSet\Services\X"
         )
-        .expect("within alias"));
+        .expect("numbered control set is not the approved alias"));
+        assert!(!key_within(
+            r"HKLM\SYSTEM\CurrentControlSet\Services\X",
+            r"HKLM\SYSTEM\ControlSet001\Services\X"
+        )
+        .expect("alias is not the approved numbered control set"));
+        assert!(!key_within(
+            r"HKCU\Software\PurgeonTest\ControlSet001",
+            r"HKCU\Software\PurgeonTest\CurrentControlSet"
+        )
+        .expect("unrelated path segment is never an alias"));
+        assert!(key_within(
+            r"HKEY_LOCAL_MACHINE\system\controlset001\Services\X\Child",
+            r"HKLM\SYSTEM\ControlSet001\Services\X"
+        )
+        .expect("same explicit scope matches case-insensitively"));
         assert!(!key_within(
             r"HKLM\SYSTEM\CurrentControlSet\Services\Y",
             r"HKLM\SYSTEM\CurrentControlSet\Services\X"
@@ -2317,5 +2326,325 @@ mod typed_tests {
         assert!(short_key(r"HKU\.DEFAULT\X").is_err());
         assert!(short_key(r"HKLM\SOFTWARE\..\X").is_err());
         assert!(short_key("HKLM\\SOFTWARE\\X/Y").is_err());
+    }
+
+    #[test]
+    fn typed_registry_text_and_raw_encodings_preserve_expected_values() {
+        for (kind, data, expected_kind, rendered) in [
+            ("REG_SZ", "caf\u{e9} \"x\"", 1, "caf\u{e9} \"x\""),
+            (
+                "REG_EXPAND_SZ",
+                "%SYNTHETIC%\\Folder",
+                2,
+                "%SYNTHETIC%\\Folder",
+            ),
+            ("REG_DWORD", "0Xffffffff", 4, "-1"),
+            (
+                "REG_QWORD",
+                "0x8000000000000000",
+                11,
+                "-9223372036854775808",
+            ),
+            ("REG_MULTI_SZ", "one\\0\\0three", 7, "one\\0\\0three"),
+            ("REG_MULTI_SZ", "", 7, ""),
+        ] {
+            let raw = parse_typed_value(kind, data).unwrap();
+            assert_eq!(raw.kind, expected_kind);
+            assert_eq!(render_value(&raw).1, rendered);
+            let rhs = reg_value_rhs(&raw);
+            let joined = rhs.replace(",\\\r\n  ", ",");
+            assert_eq!(parse_reg_data(&joined).unwrap(), Some(raw));
+        }
+        let malformed_integer = RawValue {
+            kind: 4,
+            bytes: vec![1, 2],
+        };
+        assert_eq!(render_value(&malformed_integer).1, "0102");
+        let unknown = RawValue {
+            kind: 12,
+            bytes: vec![0xaf],
+        };
+        assert_eq!(render_value(&unknown), ("Unknown".into(), "af".into()));
+        let none = RawValue {
+            kind: 0,
+            bytes: vec![1],
+        };
+        assert_eq!(parse_reg_data(&reg_value_rhs(&none)).unwrap(), Some(none));
+        assert!(parse_reg_data("-").unwrap().is_none());
+    }
+
+    #[test]
+    fn typed_registry_values_refuse_invalid_and_overlong_text() {
+        for (kind, data) in [
+            ("REG_SZ", "embedded\0nul"),
+            ("REG_EXPAND_SZ", "embedded\0nul"),
+            ("REG_MULTI_SZ", "one\\0two\0three"),
+            ("REG_DWORD", "not a number"),
+            ("REG_DWORD", "0x100000000"),
+            ("REG_DWORD", "-2147483649"),
+            ("REG_QWORD", "not a number"),
+            ("REG_QWORD", "0xz"),
+            ("REG_QWORD", "18446744073709551616"),
+            ("REG_QWORD", "-9223372036854775809"),
+            ("REG_BINARY", "00gg"),
+        ] {
+            assert!(parse_typed_value(kind, data).is_err(), "{kind}");
+        }
+        assert!(parse_typed_value("REG_BINARY", &"00".repeat(MAX_QUERY_VALUE_BYTES + 1)).is_err());
+        assert!(parse_typed_value("REG_MULTI_SZ", &"a".repeat(MAX_QUERY_VALUE_BYTES / 2)).is_err());
+    }
+
+    #[test]
+    fn registry_file_decoder_and_parser_reject_corrupt_or_out_of_scope_syntax() {
+        let text = "Windows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\SOFTWARE\\PurgeonTest]\r\n@=\"caf\u{e9}\"\r\n";
+        for little in [true, false] {
+            let mut bytes = if little {
+                vec![0xff, 0xfe]
+            } else {
+                vec![0xfe, 0xff]
+            };
+            for word in text.encode_utf16() {
+                bytes.extend_from_slice(&if little {
+                    word.to_le_bytes()
+                } else {
+                    word.to_be_bytes()
+                });
+            }
+            assert_eq!(decode_reg_bytes(&bytes).unwrap(), text);
+        }
+        let mut utf8 = vec![0xef, 0xbb, 0xbf];
+        utf8.extend_from_slice(text.as_bytes());
+        assert_eq!(decode_reg_bytes(&utf8).unwrap(), text);
+        for invalid in [
+            &[0xff, 0xfe, 1][..],
+            &[0xff, 0xfe, 0x00, 0xd8][..],
+            &[0xff][..],
+            b"x\0y",
+        ] {
+            assert!(decode_reg_bytes(invalid).is_err());
+        }
+        assert!(parse_reg_text("").is_err());
+        assert!(parse_reg_text("REGEDIT4\n").is_err());
+        let header = "Windows Registry Editor Version 5.00\n";
+        assert!(parse_reg_text(header).is_err());
+        for body in [
+            "@=\"outside a key\"",
+            "[HKCU\\Software\\PurgeonTest",
+            "[HKCU\\Software\\PurgeonTest]\nnot quoted=\"x\"",
+            "[HKCU\\Software\\PurgeonTest]\n\"Name\"",
+            "[HKCU\\Software\\PurgeonTest]\n@=dword:zz",
+            "[HKCU\\Software\\PurgeonTest]\n@=hex(2:01",
+            "[HKCU\\Software\\PurgeonTest]\n@=hex(zz):01",
+            "[HKCU\\Software\\PurgeonTest]\n@=hex(2)01",
+            "[HKCU\\Software\\PurgeonTest]\n@=hex:zz",
+            "[HKCU\\Software\\PurgeonTest]\n@=\"invalid",
+        ] {
+            assert!(
+                parse_reg_text(&format!("{header}{body}")).is_err(),
+                "{body}"
+            );
+        }
+        let sections =
+            parse_reg_text(&format!("{header};comment\n[-HKCU\\Software\\PurgeonTest]")).unwrap();
+        assert!(sections[0].delete);
+        assert!(sections[0].values.is_empty());
+        assert!(key_within(
+            r"HKCU\Software\PurgeonTest\Child",
+            r"HKCU\Software\PurgeonTest"
+        )
+        .unwrap());
+        assert!(!key_within(
+            r"HKCU\Software\PurgeonTestSuffix",
+            r"HKCU\Software\PurgeonTest"
+        )
+        .unwrap());
+        assert!(!key_within(r"HKCU\Software", r"HKCU\Software\PurgeonTest").unwrap());
+        assert!(!key_within(r"HKLM\Software\PurgeonTest", r"HKCU\Software\PurgeonTest").unwrap());
+        assert!(parse_reg_text(&format!(
+            "{header}{}",
+            "[HKCU\\Software\\PurgeonTest]\n".repeat(MAX_IMPORT_SECTIONS + 1)
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn protected_key_policy_covers_aliases_and_shared_container_boundaries() {
+        for key in [
+            "",
+            r"Unknown\Software\PurgeonTest",
+            r"HKCC\Software\PurgeonTest",
+            r"HKLM\Software\Wow6432Node",
+            r"Registry::HKEY_LOCAL_MACHINE\Software\Wow6432Node\Microsoft\Windows",
+            r"HKEY_CLASSES_ROOT\.abc",
+            r"HKCR\Directory\Shell",
+            r"HKU\S-1-0-0\Software\Microsoft\Windows",
+        ] {
+            assert!(is_protected_key(key), "{key}");
+        }
+        for key in [
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\App Paths\Example.exe",
+            r"HKCR\CLSID\{11111111-2222-3333-4444-555555555555}",
+            r"HKCU\Software\PurgeonTest",
+        ] {
+            assert!(!is_protected_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn service_start_mode_contract_is_closed_and_round_trips_without_scm() {
+        for (mode, start_type, delayed) in [
+            ("boot", 0, false),
+            ("system", 1, false),
+            ("auto", 2, false),
+            ("delayed-auto", 2, true),
+            ("demand", 3, false),
+            ("disabled", 4, false),
+        ] {
+            let request = ServiceRequest::SetStartMode {
+                name: "SyntheticService".into(),
+                mode: mode.into(),
+            };
+            let (name, action) = parse_service_action(&request).unwrap();
+            assert_eq!(name, "SyntheticService");
+            assert_eq!(
+                action,
+                ServiceAction::SetStartMode {
+                    start_type,
+                    delayed
+                }
+            );
+            assert_eq!(service_mode_name(start_type, delayed), mode);
+        }
+        assert_eq!(service_mode_name(100, false), "unknown");
+        let (_, action) = parse_service_action(&ServiceRequest::Delete {
+            name: "SyntheticService".into(),
+        })
+        .unwrap();
+        assert_eq!(action, ServiceAction::Delete);
+        assert!(parse_service_action(&ServiceRequest::SetStartMode {
+            name: "SyntheticService".into(),
+            mode: "arbitrary".into()
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn invalid_registry_and_service_requests_fail_before_native_access() {
+        let key = r"HKCU\Software\PurgeonTest".to_string();
+        let request = WriteRequest::SetValue {
+            key,
+            name: None,
+            value_type: "REG_DWORD".into(),
+            data: "not a number".into(),
+        };
+        assert_eq!(
+            request.summary(),
+            "Set value (Default) under HKCU\\Software\\PurgeonTest"
+        );
+        assert_eq!(
+            prepare_write(request).unwrap_err(),
+            "Invalid DWORD registry data"
+        );
+        let protected = WriteRequest::DeleteKey {
+            key: r"HKLM\Software\Microsoft\Windows".into(),
+        };
+        assert_eq!(
+            prepare_write(protected).unwrap_err(),
+            "Protected Windows key, left in place"
+        );
+        assert!(query(QueryRequest {
+            key: r"HKU\.DEFAULT\PurgeonTest".into(),
+            names: None
+        })
+        .is_err());
+        let invalid = ServiceRequest::SetStartMode {
+            name: "SyntheticService".into(),
+            mode: "invalid".into(),
+        };
+        assert!(prepare_service(invalid)
+            .unwrap_err()
+            .contains("Unsupported service start mode"));
+    }
+
+    // This fixture uses only checkout-owned files. It never creates a registry
+    // key, runs an export of an existing key, or executes an admitted import.
+    #[test]
+    fn registry_import_admission_contains_file_and_key_and_consumes_wrong_kind_plan() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = parent.join(format!(
+            "purgeon-reg-admission-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                for name in ["fixture.reg", "fixture.txt"] {
+                    let path = self.0.join(name);
+                    if path.is_file() {
+                        std::fs::remove_file(path).unwrap();
+                    }
+                }
+                std::fs::remove_dir(&self.0).unwrap();
+            }
+        }
+        let scratch = Scratch(root);
+        let file = scratch.0.join("fixture.reg");
+        let path_text = file.to_str().unwrap().to_string();
+        let key = r"HKCU\Software\PurgeonTest";
+        let request = || FileRequest {
+            key: key.into(),
+            file: path_text.clone(),
+        };
+        assert!(
+            validate_reg_file(scratch.0.join("fixture.txt").to_str().unwrap(), &scratch.0)
+                .unwrap_err()
+                .contains(".reg extension")
+        );
+        assert!(validate_reg_file(&path_text, &scratch.0.join("missing")).is_err());
+        assert_eq!(validate_reg_file(&path_text, &scratch.0).unwrap(), file);
+        assert!(
+            prepare_import(request(), &scratch.0).is_err(),
+            "missing file is not import evidence"
+        );
+        std::fs::write(&file, b"not a registry export").unwrap();
+        assert!(prepare_import(request(), &scratch.0).is_err());
+        std::fs::write(&file, b"Windows Registry Editor Version 5.00\n[HKCU\\Software\\PurgeonTestSuffix]\n@=\"fixture\"\n").unwrap();
+        assert!(prepare_import(request(), &scratch.0)
+            .unwrap_err()
+            .contains("approved target key"));
+        let protected_request = FileRequest {
+            key: r"HKLM\Software\Microsoft\Windows".into(),
+            file: path_text.clone(),
+        };
+        let denied = b"Windows Registry Editor Version 5.00\n[HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\PurgeonTest.exe]\n@=\"fixture\"\n[-HKLM\\Software\\Microsoft\\Windows]\n";
+        std::fs::write(&file, denied).unwrap();
+        assert_eq!(
+            prepare_import(protected_request, &scratch.0).unwrap_err(),
+            "Protected Windows key, left in place"
+        );
+        assert_eq!(std::fs::read(&file).unwrap().as_slice(), denied);
+        let data =
+            b"Windows Registry Editor Version 5.00\n[HKCU\\Software\\PurgeonTest]\n@=\"fixture\"\n";
+        std::fs::write(&file, data).unwrap();
+        let plan = prepare_import(request(), &scratch.0).unwrap();
+        assert_eq!(
+            plan.summary,
+            "Import 1 key section(s) into HKCU\\Software\\PurgeonTest"
+        );
+        assert!(plan.prior.is_none());
+        // Wrong-kind dispatch consumes the one-shot plan without touching the
+        // registry, and its second use must fail before any operation.
+        assert_eq!(
+            execute_export(&plan.id).unwrap_err(),
+            "Registry plan kind does not match"
+        );
+        assert!(execute_import(&plan.id, None)
+            .unwrap_err()
+            .contains("missing or already used"));
+        assert_eq!(std::fs::read(&file).unwrap().as_slice(), data);
     }
 }

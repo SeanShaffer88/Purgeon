@@ -6,6 +6,7 @@ Windows x64 release candidate. Version 1.7.0 remains the published stable releas
 - Partial, missing, cancelled or stale scans are explicitly distinguished from a clean result. Hidden selections and expired reviews do not authorize cleanup.
 - Legacy cleanup is kept separate and subject to its existing restrictions. Unknown removal outcomes are not counted as successful cleanup or automatically recovered.
 - Windows-managed permanent cleanup remains unavailable where exact reviewed scope cannot be proved. Protected profile data and unrelated files remain outside the permitted direct-file scope.
+- Registry import refuses a protected key deletion before any section can run. A numbered ControlSet and the CurrentControlSet alias no longer substitute for each other in the approved scope; mismatched legacy files require review.
 
 ## Qualification limits
 
