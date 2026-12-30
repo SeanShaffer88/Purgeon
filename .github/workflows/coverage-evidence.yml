@@ -124,7 +124,7 @@ jobs:
         with:
           toolchain: 1.99.0
           targets: x86_64-pc-windows-msvc
-          components: llvm-tools-preview
+          components: rustfmt, llvm-tools-preview
 
       - name: Install JavaScript dependencies
         run: npm ci
