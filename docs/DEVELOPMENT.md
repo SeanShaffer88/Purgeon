@@ -1,5 +1,31 @@
 # Development record
 
+## 2026-12-30: Hold supplied recovery lease through native execution
+
+Registry write, registry import and service configuration used to validate an
+optional recovery lease under the lease store lock, then release that lock
+before their synchronous native work. A concurrent release could retire the
+exclusive root handle and parent pins while the admitted operation still ran.
+
+A private single-owner guard now borrows the existing lease under the same
+admission lock and keeps it busy until the operation returns, including
+rechecks, readback and normal error exits. Competing release, validation and
+named-child admission refuse during that interval. The global mutex is not
+held across backend calls. Unknown/colliding tokens and a poisoned store fail
+closed. The no-token route and existing named-child durable marker protocol
+are unchanged. The in-process guard is not a crash journal, transaction,
+rollback mechanism, provider-level identity lock or atomicity guarantee.
+
+Planned regressions use fresh owned scratch leases and the existing private
+scripted registry/service backends: cross-thread release refusal, independent
+roots, normal exit/error/unwind, mutual exclusion with the named-child marker,
+token retirement, unchanged inert journal, and actual dispatch rechecks and
+readback while held. The original tokenless dispatch success cases remain.
+No predefined Registry or SCM effects are performed by these fixtures. The
+source-only preparation does not claim test execution, native recovery
+qualification or a release.
+
+
 
 ## 2026-12-30: Registry grammar and admission regressions
 

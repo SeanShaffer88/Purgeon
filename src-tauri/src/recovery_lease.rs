@@ -25,6 +25,7 @@ struct Lease {
     file: File,
     _parents: (files::Parents, files::Parents),
     running: bool,
+    borrowed: bool,
     quarantined: bool,
 }
 #[derive(Default)]
@@ -60,11 +61,49 @@ pub(crate) fn validate(token: &str) -> Result<(), String> {
         .get_mut(token)
         .ok_or("Unknown recovery lease")?;
     reconcile(lease)?;
-    if lease.running || lease.quarantined {
+    if lease.running || lease.borrowed || lease.quarantined {
         return Err("Recovery root busy or quarantined".into());
     }
     lease._parents.0.verify()?;
     lease._parents.1.verify()
+}
+// A synchronous in-process native operation keeps the already-held root
+// alive through its final readback. This is not a durable execution marker:
+// the existing journal and named-child protocol retain their own semantics.
+pub(crate) struct LeaseUseGuard {
+    token: String,
+}
+impl LeaseUseGuard {
+    pub(crate) fn acquire(token: &str) -> Result<Self, String> {
+        let mut state = leases()
+            .lock()
+            .map_err(|_| "Recovery lease state unavailable")?;
+        let lease = state
+            .leases
+            .get_mut(token)
+            .ok_or("Unknown recovery lease")?;
+        reconcile(lease)?;
+        if lease.running || lease.borrowed || lease.quarantined {
+            return Err("Recovery root busy or quarantined".into());
+        }
+        lease._parents.0.verify()?;
+        lease._parents.1.verify()?;
+        let guard = Self {
+            token: token.into(),
+        };
+        lease.borrowed = true;
+        Ok(guard)
+    }
+}
+impl Drop for LeaseUseGuard {
+    fn drop(&mut self) {
+        // A poisoned store remains unavailable to all admission/release calls.
+        if let Ok(mut state) = leases().lock() {
+            if let Some(lease) = state.leases.get_mut(&self.token) {
+                lease.borrowed = false;
+            }
+        }
+    }
 }
 impl ExecutionGuard {
     #[cfg(test)]
@@ -85,7 +124,7 @@ impl ExecutionGuard {
             .leases
             .get_mut(token)
             .ok_or("Unknown recovery lease")?;
-        if lease.running || lease.quarantined {
+        if lease.running || lease.borrowed || lease.quarantined {
             return Err("Recovery root busy or quarantined".into());
         }
         lease._parents.0.verify()?;
@@ -166,7 +205,7 @@ fn marker_closed(bytes: &[u8]) -> Result<bool, String> {
 }
 
 fn reconcile(lease: &mut Lease) -> Result<(), String> {
-    if !lease.quarantined || lease.running {
+    if !lease.quarantined || lease.running || lease.borrowed {
         return Ok(());
     }
     lease._parents.0.verify()?;
@@ -240,11 +279,15 @@ pub fn acquire(root: &Path) -> Result<String, String> {
     parents.verify()?;
     configured_parents.verify()?;
     let token = crate::broker::random_id()?;
+    if state.leases.contains_key(&token) {
+        return Err("Recovery lease token collision".into());
+    }
     state.leases.insert(
         token.clone(),
         Lease {
             file,
             running: false,
+            borrowed: false,
             quarantined: false,
             _parents: (parents, configured_parents),
         },
@@ -261,7 +304,7 @@ pub fn release(token: &str) -> Result<(), String> {
     if state
         .leases
         .get(token)
-        .is_some_and(|lease| lease.running || lease.quarantined)
+        .is_some_and(|lease| lease.running || lease.borrowed || lease.quarantined)
     {
         return Err("Recovery busy or quarantined; lease retained for reconciliation".into());
     }
@@ -275,6 +318,65 @@ pub fn release(token: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn synchronous_lease_use_prevents_release_through_success_error_and_unwind() {
+        let root = std::env::temp_dir().join(format!(
+            "purgeon-recovery-borrow-{}",
+            crate::broker::random_id().unwrap()
+        ));
+        let other = root.join("independent");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(root.join("pending.json"), b"owned inert journal").unwrap();
+        let token = acquire(&root).unwrap();
+        let name = crate::security::ProcessJob::recovery_name().unwrap();
+        {
+            let _held = LeaseUseGuard::acquire(&token).unwrap();
+            assert!(LeaseUseGuard::acquire(&token).is_err());
+            assert!(validate(&token).is_err());
+            assert!(ExecutionGuard::begin_named(&token, &name).is_err());
+            std::thread::scope(|scope| {
+                let competing_release = scope.spawn(|| release(&token));
+                assert!(competing_release
+                    .join()
+                    .unwrap()
+                    .unwrap_err()
+                    .contains("retained"));
+            });
+            assert!(acquire(&root).is_err());
+            let independent = acquire(&other).unwrap();
+            let independent_use = LeaseUseGuard::acquire(&independent).unwrap();
+            drop(independent_use);
+            release(&independent).unwrap();
+        }
+        validate(&token).unwrap();
+        let named = ExecutionGuard::begin_named(&token, &name).unwrap();
+        assert!(LeaseUseGuard::acquire(&token).is_err());
+        named.confirm().unwrap();
+        let fail = || -> Result<(), String> {
+            let _held = LeaseUseGuard::acquire(&token)?;
+            Err("inert operation failure".into())
+        };
+        assert_eq!(fail().unwrap_err(), "inert operation failure");
+        validate(&token).unwrap();
+        let unwind = std::panic::catch_unwind(|| {
+            let _held = LeaseUseGuard::acquire(&token).unwrap();
+            panic!("inert fixture unwind");
+        });
+        assert!(unwind.is_err());
+        validate(&token).unwrap();
+        release(&token).unwrap();
+        assert!(LeaseUseGuard::acquire(&token).is_err());
+        assert!(LeaseUseGuard::acquire("unknown").is_err());
+        assert_eq!(
+            std::fs::read(root.join("pending.json")).unwrap(),
+            b"owned inert journal"
+        );
+        assert_eq!(std::fs::read(root.join("recovery.lock")).unwrap(), b"0");
+        let successor = acquire(&root).unwrap();
+        release(&successor).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn short_spelling_keeps_configured_parent_pins() {
         use std::os::windows::ffi::OsStrExt;

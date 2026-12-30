@@ -1340,9 +1340,9 @@ fn execute_write_with_io(
     else {
         return Err("Registry plan kind does not match".into());
     };
-    if let Some(token) = recovery_token {
-        crate::recovery_lease::validate(token)?;
-    }
+    let _lease_use = recovery_token
+        .map(crate::recovery_lease::LeaseUseGuard::acquire)
+        .transpose()?;
     let sid = pending.caller_sid.clone();
     apply_prepared_write(io, &request, &short, &sid, target, &before)
 }
@@ -2196,9 +2196,9 @@ fn execute_import_with_io(
     else {
         return Err("Registry plan kind does not match".into());
     };
-    if let Some(token) = recovery_token {
-        crate::recovery_lease::validate(token)?;
-    }
+    let _lease_use = recovery_token
+        .map(crate::recovery_lease::LeaseUseGuard::acquire)
+        .transpose()?;
     let sid = pending.caller_sid.clone();
     recheck_import_file(&file, &file_hash)?;
     apply_import_sections(io, &sections, &sid)
@@ -2698,9 +2698,9 @@ fn execute_service_with_io(
     else {
         return Err("Registry plan kind does not match".into());
     };
-    if let Some(token) = recovery_token {
-        crate::recovery_lease::validate(token)?;
-    }
+    let _lease_use = recovery_token
+        .map(crate::recovery_lease::LeaseUseGuard::acquire)
+        .transpose()?;
     apply_service(io, &name, action, existed, before_mode)
 }
 
@@ -4333,7 +4333,7 @@ mod typed_tests {
             }
         }
         exercise_import_dispatch(&scratch.0, &file);
-        exercise_write_service_dispatch();
+        exercise_write_service_dispatch(&scratch.0);
     }
 
     #[test]
@@ -4379,15 +4379,28 @@ mod typed_tests {
         DeleteTree(Result<(), String>),
     }
 
-    struct ScriptedRegistry(std::collections::VecDeque<Step>, Option<String>);
+    struct ScriptedRegistry(
+        std::collections::VecDeque<Step>,
+        Option<String>,
+        Option<String>,
+    );
     impl ScriptedRegistry {
         fn new(steps: std::collections::VecDeque<Step>) -> Self {
-            Self(steps, None)
+            Self(steps, None, None)
         }
         fn with_caller(steps: std::collections::VecDeque<Step>, caller: String) -> Self {
-            Self(steps, Some(caller))
+            Self(steps, Some(caller), None)
+        }
+        fn with_held_lease(mut self, token: &str) -> Self {
+            self.2 = Some(token.into());
+            self
         }
         fn next(&mut self) -> Step {
+            if let Some(token) = &self.2 {
+                assert!(crate::recovery_lease::release(token)
+                    .unwrap_err()
+                    .contains("retained"));
+            }
             self.0.pop_front().expect("unexpected registry effect")
         }
         fn scope(&self, short: &str, sid: &str) {
@@ -5004,7 +5017,20 @@ mod typed_tests {
     // Exercise the actual consumed-plan admission path with a closed
     // backend. Only the final registry effects are substituted. All file
     // reads, digest checks, caller checks and lease refusal are real.
+    struct TestRecoveryLease(String);
+    impl TestRecoveryLease {
+        fn acquire(root: &Path) -> Self {
+            Self(crate::recovery_lease::acquire(root).unwrap())
+        }
+    }
+    impl Drop for TestRecoveryLease {
+        fn drop(&mut self) {
+            let _ = crate::recovery_lease::release(&self.0);
+        }
+    }
+
     fn exercise_import_dispatch(root: &Path, file: &Path) {
+        let lease = TestRecoveryLease::acquire(root);
         let request = || FileRequest {
             key: FIXTURE_KEY.into(),
             file: file.to_str().unwrap().to_string(),
@@ -5056,9 +5082,10 @@ mod typed_tests {
         let stale = prepare_import(request(), root).unwrap();
         std::fs::write(file, &changed).unwrap();
         assert_eq!(
-            execute_import_with_io(&stale.id, None, &mut none).unwrap_err(),
+            execute_import_with_io(&stale.id, Some(&lease.0), &mut none).unwrap_err(),
             "Registry file changed after preparation; review again"
         );
+        crate::recovery_lease::validate(&lease.0).unwrap();
         assert_eq!(std::fs::read(file).unwrap().as_slice(), changed.as_bytes());
         std::fs::write(file, &original).unwrap();
         assert!(execute_import_with_io(&stale.id, None, &mut none)
@@ -5092,22 +5119,33 @@ mod typed_tests {
 
         // A fresh, unchanged plan can reach only the scripted registry. It
         // must carry the prepared caller and exact parsed value, once.
-        let ready = prepare_import(request(), root).unwrap();
-        let mut io = ScriptedRegistry::with_caller(
-            vec![
-                Step::Create(Ok(20)),
-                Step::Set(20, "fixture".into(), value(2), Ok(())),
-                Step::Read(20, "fixture".into(), Ok(Some(value(2)))),
-            ]
-            .into(),
-            caller_sid,
-        );
-        assert_verified(execute_import_with_io(&ready.id, None, &mut io));
-        assert!(io.0.is_empty());
-        assert!(execute_import_with_io(&ready.id, None, &mut none)
-            .unwrap_err()
-            .contains("missing or already used"));
+        for use_lease in [false, true] {
+            let ready = prepare_import(request(), root).unwrap();
+            let mut io = ScriptedRegistry::with_caller(
+                vec![
+                    Step::Create(Ok(20)),
+                    Step::Set(20, "fixture".into(), value(2), Ok(())),
+                    Step::Read(20, "fixture".into(), Ok(Some(value(2)))),
+                ]
+                .into(),
+                caller_sid.clone(),
+            );
+            if use_lease {
+                io = io.with_held_lease(&lease.0);
+            }
+            assert_verified(execute_import_with_io(
+                &ready.id,
+                use_lease.then_some(lease.0.as_str()),
+                &mut io,
+            ));
+            crate::recovery_lease::validate(&lease.0).unwrap();
+            assert!(io.0.is_empty());
+            assert!(execute_import_with_io(&ready.id, None, &mut none)
+                .unwrap_err()
+                .contains("missing or already used"));
+        }
         assert_eq!(std::fs::read(file).unwrap().as_slice(), original.as_bytes());
+        crate::recovery_lease::release(&lease.0).unwrap();
     }
 
     // The guard retires only its own fixture plan if an assertion panics.
@@ -5172,7 +5210,8 @@ mod typed_tests {
     // Run these inside the existing plan-admission test so the additional
     // cases do not create another concurrently reserving registry test.
     // Only one unique plan is live at a time, even in failure cases.
-    fn exercise_write_service_dispatch() {
+    fn exercise_write_service_dispatch(root: &Path) {
+        let lease = TestRecoveryLease::acquire(root);
         let caller = broker::current_sid().unwrap();
         let mut no_write = ScriptedRegistry::new(std::collections::VecDeque::new());
         let mut no_service = ScriptedServiceIo::new(vec![]);
@@ -5250,16 +5289,18 @@ mod typed_tests {
                     Step::Read(20, "".into(), Ok(Some(value(9)))),
                 ]);
             }
-            let mut io = ScriptedRegistry::with_caller(steps.into(), caller.clone());
+            let mut io = ScriptedRegistry::with_caller(steps.into(), caller.clone())
+                .with_held_lease(&lease.0);
             let expected = if late {
                 "Registry value changed before writing; review again"
             } else {
                 "Registry state changed after preparation; review again"
             };
             assert_eq!(
-                execute_write_with_io(&stale.0, None, &mut io).unwrap_err(),
+                execute_write_with_io(&stale.0, Some(&lease.0), &mut io).unwrap_err(),
                 expected
             );
+            crate::recovery_lease::validate(&lease.0).unwrap();
             assert!(io.0.is_empty());
             assert!(execute_write_with_io(&stale.0, None, &mut no_write)
                 .unwrap_err()
@@ -5274,16 +5315,17 @@ mod typed_tests {
                 ]);
             }
             service_finish(&mut steps, late);
-            let mut io = ScriptedServiceIo::new(steps);
+            let mut io = ScriptedServiceIo::new(steps).with_held_lease(&lease.0);
             let expected = if late {
                 "Service state changed before configuration; review again"
             } else {
                 "Service state changed after preparation; review again"
             };
             assert_eq!(
-                execute_service_with_io(&stale.0, None, &mut io).unwrap_err(),
+                execute_service_with_io(&stale.0, Some(&lease.0), &mut io).unwrap_err(),
                 expected
             );
+            crate::recovery_lease::validate(&lease.0).unwrap();
             io.finish();
             assert!(execute_service_with_io(&stale.0, None, &mut no_service)
                 .unwrap_err()
@@ -5329,41 +5371,62 @@ mod typed_tests {
             .unwrap_err()
             .contains("missing or already used"));
 
-        let ready = prepare_scripted_write(&caller);
-        let mut io = ScriptedRegistry::with_caller(
-            vec![
-                Step::Open(KEY_READ, Ok(Some(10))),
-                Step::Read(10, "".into(), Ok(Some(value(1)))),
-                Step::Open(KEY_SET_VALUE, Ok(Some(20))),
-                Step::Read(20, "".into(), Ok(Some(value(1)))),
-                Step::Set(20, "".into(), value(2), Ok(())),
-                Step::Read(20, "".into(), Ok(Some(value(2)))),
-            ]
-            .into(),
-            caller,
-        );
-        assert_verified(execute_write_with_io(&ready.0, None, &mut io));
-        assert!(io.0.is_empty());
-        assert!(execute_write_with_io(&ready.0, None, &mut no_write)
-            .unwrap_err()
-            .contains("missing or already used"));
+        for use_lease in [false, true] {
+            let ready = prepare_scripted_write(&caller);
+            let mut io = ScriptedRegistry::with_caller(
+                vec![
+                    Step::Open(KEY_READ, Ok(Some(10))),
+                    Step::Read(10, "".into(), Ok(Some(value(1)))),
+                    Step::Open(KEY_SET_VALUE, Ok(Some(20))),
+                    Step::Read(20, "".into(), Ok(Some(value(1)))),
+                    Step::Set(20, "".into(), value(2), Ok(())),
+                    Step::Read(20, "".into(), Ok(Some(value(2)))),
+                ]
+                .into(),
+                caller.clone(),
+            );
+            if use_lease {
+                io = io.with_held_lease(&lease.0);
+            }
+            assert_verified(execute_write_with_io(
+                &ready.0,
+                use_lease.then_some(lease.0.as_str()),
+                &mut io,
+            ));
+            crate::recovery_lease::validate(&lease.0).unwrap();
+            assert!(io.0.is_empty());
+            assert!(execute_write_with_io(&ready.0, None, &mut no_write)
+                .unwrap_err()
+                .contains("missing or already used"));
+        }
 
-        let ready = prepare_scripted_service();
-        let mut steps = service_mutation(SERVICE_CHANGE_CONFIG);
-        steps.extend([
-            ServiceStep::ChangeType(3, 2, Ok(())),
-            ServiceStep::ChangeDelayed(3, true, Ok(())),
-            ServiceStep::Query(3, Ok("delayed-auto".into())),
-        ]);
-        service_finish(&mut steps, true);
-        let mut io = ScriptedServiceIo::new(steps);
-        assert_verified(execute_service_with_io(&ready.0, None, &mut io));
-        io.finish();
-        assert!(execute_service_with_io(&ready.0, None, &mut no_service)
-            .unwrap_err()
-            .contains("missing or already used"));
+        for use_lease in [false, true] {
+            let ready = prepare_scripted_service();
+            let mut steps = service_mutation(SERVICE_CHANGE_CONFIG);
+            steps.extend([
+                ServiceStep::ChangeType(3, 2, Ok(())),
+                ServiceStep::ChangeDelayed(3, true, Ok(())),
+                ServiceStep::Query(3, Ok("delayed-auto".into())),
+            ]);
+            service_finish(&mut steps, true);
+            let mut io = ScriptedServiceIo::new(steps);
+            if use_lease {
+                io = io.with_held_lease(&lease.0);
+            }
+            assert_verified(execute_service_with_io(
+                &ready.0,
+                use_lease.then_some(lease.0.as_str()),
+                &mut io,
+            ));
+            crate::recovery_lease::validate(&lease.0).unwrap();
+            io.finish();
+            assert!(execute_service_with_io(&ready.0, None, &mut no_service)
+                .unwrap_err()
+                .contains("missing or already used"));
+        }
         assert!(no_write.0.is_empty());
         no_service.finish();
+        crate::recovery_lease::release(&lease.0).unwrap();
     }
 
     fn scripted_import(sections: &[RegSection], steps: Vec<Step>) -> Result<OpResult, String> {
@@ -5603,13 +5666,25 @@ mod typed_tests {
         }
     }
 
-    struct ScriptedServiceIo(ServiceSteps);
+    struct ScriptedServiceIo(ServiceSteps, Option<String>);
 
     impl ScriptedServiceIo {
         fn new(steps: Vec<ServiceStep>) -> Self {
-            Self(std::rc::Rc::new(std::cell::RefCell::new(steps.into())))
+            Self(
+                std::rc::Rc::new(std::cell::RefCell::new(steps.into())),
+                None,
+            )
+        }
+        fn with_held_lease(mut self, token: &str) -> Self {
+            self.1 = Some(token.into());
+            self
         }
         fn next(&mut self) -> ServiceStep {
+            if let Some(token) = &self.1 {
+                assert!(crate::recovery_lease::release(token)
+                    .unwrap_err()
+                    .contains("retained"));
+            }
             self.0
                 .borrow_mut()
                 .pop_front()
