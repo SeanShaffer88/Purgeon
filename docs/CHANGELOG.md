@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.8.0 — Unreleased
+
+- Introduces a review-first Cleaner workspace with read-only exact file inspection, compact pagination and explicit protection and selection details.
+- Reports incomplete and stale scans without treating them as clean. Separates legacy cleanup and keeps uncertain outcomes out of success or automatic recovery.
+- Restricts cleanup to reviewed direct-file scope, protects retained profile data and leaves unsupported permanent Windows cleanup unavailable.
+
+Qualification is pending; no new production quarantine writer has been enabled.
+
 ## 1.7.0
 
 ### Added
