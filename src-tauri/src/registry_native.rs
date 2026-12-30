@@ -301,6 +301,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_QUERY_VALUE_BYTES: usize = 1024 * 1024;
+const MAX_QUERY_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TREE_KEYS: usize = 8192;
 const MAX_TREE_VALUES: usize = 65536;
 const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
@@ -441,6 +442,7 @@ fn enum_subkey_names_with(
     Err("Registry key tree is too large".into())
 }
 
+#[cfg(test)]
 fn enum_raw_values(key: &RegKey) -> Result<Vec<(String, RawValue)>, String> {
     enum_raw_values_limited(key, MAX_EXPORT_BYTES)
 }
@@ -1016,47 +1018,90 @@ pub struct QueryResult {
 }
 
 pub fn query(request: QueryRequest) -> Result<QueryResult, String> {
-    if let Some(names) = &request.names {
-        if names.len() > 1024 {
-            return Err("Too many registry values requested".into());
-        }
-        for name in names {
-            validate_value_name(name)?;
-        }
-    }
-    let sid = broker::current_sid()?;
+    validate_query_names(request.names.as_deref())?;
     let short = short_key(&request.key)?;
+    let sid = broker::current_sid()?;
     let Some(key) = open(&short, &sid, KEY_READ)? else {
         return Ok(QueryResult {
             exists: false,
             values: Vec::new(),
         });
     };
+    query_held_key(&key, request.names.as_deref(), MAX_QUERY_RESPONSE_BYTES)
+}
+
+fn validate_query_names(names: Option<&[String]>) -> Result<(), String> {
+    if let Some(names) = names {
+        if names.len() > 1024 {
+            return Err("Too many registry values requested".into());
+        }
+        let mut name_bytes = 0usize;
+        for name in names {
+            validate_value_name(name)?;
+            if name.encode_utf16().count() > 32767 {
+                return Err("Registry value name is too long".into());
+            }
+            name_bytes = name_bytes
+                .checked_add(name.len())
+                .filter(|n| *n <= MAX_QUERY_RESPONSE_BYTES)
+                .ok_or("Registry value names are too large to query")?;
+        }
+    }
+    Ok(())
+}
+
+/// Bound cumulative returned UTF-8 fields, excluding JSON framing/escaping.
+/// This is not a total process-memory bound or a consistent registry snapshot.
+fn append_query_value(
+    values: &mut Vec<ValueView>,
+    total_bytes: &mut usize,
+    name: String,
+    raw: &RawValue,
+    limit: usize,
+) -> Result<(), String> {
+    let (value_kind, data) = render_value(raw);
+    *total_bytes = total_bytes
+        .checked_add(name.len())
+        .and_then(|n| n.checked_add(value_kind.len()))
+        .and_then(|n| n.checked_add(data.len()))
+        .filter(|n| *n <= limit)
+        .ok_or("Registry query result is too large")?;
+    values.push(ValueView {
+        name,
+        value_kind,
+        data,
+    });
+    Ok(())
+}
+
+fn query_held_key(
+    key: &RegKey,
+    names: Option<&[String]>,
+    limit: usize,
+) -> Result<QueryResult, String> {
+    validate_query_names(names)?;
+    let mut total_bytes = 0usize;
     let mut values = Vec::new();
-    match &request.names {
+    match names {
         None => {}
-        Some(names) if names.is_empty() => {
-            for (name, raw) in enum_raw_values(&key)? {
-                let (value_kind, data) = render_value(&raw);
-                values.push(ValueView {
-                    name,
-                    value_kind,
-                    data,
-                });
+        Some([]) => {
+            for (name, raw) in enum_raw_values_limited(key, limit)? {
+                append_query_value(&mut values, &mut total_bytes, name, &raw, limit)?;
             }
         }
         Some(names) => {
             for name in names {
-                match read_raw(&key, name)? {
-                    // The PowerShell reader this replaces returned nothing
-                    // for a REG_NONE value, so the core treats it as absent.
+                match read_raw(key, name)? {
+                    // Preserve prior PowerShell compatibility: a named
+                    // REG_NONE query was treated as absent.
                     Some(raw) if raw.kind != 0 => {
-                        let (value_kind, data) = render_value(&raw);
-                        values.push(ValueView {
-                            name: name.clone(),
-                            value_kind,
-                            data,
-                        });
+                        append_query_value(
+                            &mut values,
+                            &mut total_bytes,
+                            name.clone(),
+                            &raw,
+                            limit,
+                        )?;
                     }
                     _ => {}
                 }
@@ -3260,6 +3305,29 @@ mod typed_tests {
         }
     }
 
+    #[test]
+    fn query_response_checks_names_and_cumulative_rendered_bytes() {
+        let names = vec!["x".to_string(); 1025];
+        assert!(validate_query_names(Some(&names))
+            .unwrap_err()
+            .contains("Too many"));
+        assert!(validate_query_names(Some(&["\0".to_string()])).is_err());
+        assert!(validate_query_names(Some(&["x".repeat(32768)])).is_err());
+        let mut values = Vec::new();
+        let mut used = 0;
+        let raw = RawValue {
+            kind: 3,
+            bytes: vec![0, 255],
+        };
+        append_query_value(&mut values, &mut used, "x".to_string(), &raw, 11).unwrap();
+        assert_eq!(used, 11);
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].data, "00ff");
+        assert!(append_query_value(&mut values, &mut used, "x".to_string(), &raw, 21).is_err());
+        assert_eq!(values.len(), 1);
+        assert_eq!(used, 11);
+    }
+
     // An application hive is a new ordinary test file, opened by a private
     // handle. It is not mounted under HKCU/HKLM. Never substitute a real key
     // or an existing hive if Windows refuses the fixture.
@@ -3339,6 +3407,32 @@ mod typed_tests {
             assert_eq!(observed.len(), 2);
             assert_eq!(observed.get(""), Some(&default));
             assert_eq!(observed.get("Named"), Some(&named));
+            assert!(query_held_key(&hive, None, 4096).unwrap().values.is_empty());
+            let listed = query_held_key(&hive, Some(&[]), 4096).unwrap();
+            assert!(listed.exists);
+            assert_eq!(listed.values.len(), 2);
+            let names = ["missing".to_string(), "Named".to_string(), String::new()];
+            let selected = query_held_key(&hive, Some(&names), 4096).unwrap();
+            assert_eq!(selected.values.len(), 2);
+            assert_eq!(selected.values[0].name, "Named");
+            assert_eq!(selected.values[0].data, "123");
+            assert_eq!(selected.values[1].data, "010002");
+            assert!(query_held_key(&hive, Some(&names), 12).is_err());
+            assert!(query_held_key(&hive, Some(&[]), 12).is_err());
+            let none = RawValue {
+                kind: 0,
+                bytes: vec![],
+            };
+            set_raw(&hive, "None", &none).unwrap();
+            assert!(query_held_key(&hive, Some(&["None".to_string()]), 4096)
+                .unwrap()
+                .values
+                .is_empty());
+            assert_eq!(
+                query_held_key(&hive, Some(&[]), 4096).unwrap().values.len(),
+                3
+            );
+            write(&hive, "None", None).unwrap();
             let (text, keys, values) =
                 export_held_tree(&hive, "HKEY_CURRENT_USER\\PrivateFixture", 4096).unwrap();
             assert_eq!((keys, values), (3, 2));
