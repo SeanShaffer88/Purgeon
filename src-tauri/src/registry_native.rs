@@ -905,7 +905,7 @@ enum PendingKind {
         before: Before,
     },
     Export {
-        file: String,
+        destination: crate::atomic_file::RegistryExportDestination,
         bytes: Vec<u8>,
     },
     Import {
@@ -1913,24 +1913,37 @@ fn validate_reg_file(file: &str, data_root: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub fn prepare_export(request: FileRequest, data_root: &Path) -> Result<PlanView, String> {
-    let sid = broker::current_sid()?;
-    let file = validate_reg_file(&request.file, data_root)?;
-    let short = short_key(&request.key)?;
-    let (text, keys, values) = export_tree(&short, &sid)?;
-    let mut bytes = vec![0xff, 0xfe];
+/// Refuse a backup larger than our own importer accepts. Count UTF-16LE
+/// payload bytes including the BOM, before allocating the encoded file.
+fn encode_backup_text(text: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let size = text
+        .encode_utf16()
+        .count()
+        .checked_mul(2)
+        .and_then(|value| value.checked_add(2))
+        .filter(|value| *value <= limit)
+        .ok_or("Registry backup would exceed the supported import limit")?;
+    let mut bytes = Vec::with_capacity(size);
+    bytes.extend_from_slice(&[0xff, 0xfe]);
     for word in text.encode_utf16() {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
+    Ok(bytes)
+}
+
+pub fn prepare_export(request: FileRequest, data_root: &Path) -> Result<PlanView, String> {
+    let sid = broker::current_sid()?;
+    let file = validate_reg_file(&request.file, data_root)?;
+    let destination = crate::atomic_file::RegistryExportDestination::selected(file, data_root)?;
+    let short = short_key(&request.key)?;
+    let (text, keys, values) = export_tree(&short, &sid)?;
+    let bytes = encode_backup_text(&text, MAX_IMPORT_BYTES)?;
     let summary = format!(
         "Export {keys} key(s) and {values} value(s) from {}",
         request.key
     );
     let id = store_plan(Pending {
-        kind: PendingKind::Export {
-            file: file.to_string_lossy().into_owned(),
-            bytes,
-        },
+        kind: PendingKind::Export { destination, bytes },
         caller_sid: sid,
         prepared: Instant::now(),
     })?;
@@ -1943,10 +1956,10 @@ pub fn prepare_export(request: FileRequest, data_root: &Path) -> Result<PlanView
 
 pub fn execute_export(id: &str) -> Result<OpResult, String> {
     let pending = take_plan(id)?;
-    let PendingKind::Export { file, bytes } = pending.kind else {
+    let PendingKind::Export { destination, bytes } = pending.kind else {
         return Err("Registry plan kind does not match".into());
     };
-    match std::fs::write(&file, &bytes) {
+    match destination.write_bytes(&bytes) {
         Ok(()) => Ok(OpResult {
             ok: true,
             error: None,
@@ -3313,6 +3326,17 @@ mod typed_tests {
             assert_eq!(sections.len(), 1);
             assert_eq!(sections[0].values, [(String::new(), Some(raw))]);
         }
+    }
+
+    #[test]
+    fn registry_backup_encoding_refuses_unimportable_size() {
+        let text = "a\u{1f642}";
+        let bytes = encode_backup_text(text, 8).unwrap();
+        assert_eq!(bytes.len(), 8);
+        assert_eq!(decode_reg_bytes(&bytes).unwrap(), text);
+        assert!(encode_backup_text(text, 7).is_err());
+        assert!(encode_backup_text("", 1).is_err());
+        assert_eq!(encode_backup_text("", 2).unwrap(), [0xff, 0xfe]);
     }
 
     #[test]
