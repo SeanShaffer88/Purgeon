@@ -60,7 +60,7 @@ test('Services preserves existing administrator and Windows confirmation guards 
   assert.deepEqual(calls, ['dialog:confirm']);
 });
 
-test('App routes keyed Startup/Services modes and keeps a permanently named icon rail', () => {
+test('App routes keyed Startup/Services modes and keeps a named responsive rail and specialized views behind disclosure', () => {
   const app = fs.readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
   assert.match(app, /view === 'startup' \|\| view === 'services'/);
   assert.match(app, /key=\{`\$\{view\}:\$\{customKey\}`\}\s+mode=\{view\}/);
@@ -71,6 +71,28 @@ test('App routes keyed Startup/Services modes and keeps a permanently named icon
   assert.match(rail, /aria-pressed=\{view === id\}/);
   assert.match(rail, /title=\{`\$\{tx\(label\)\}: \$\{title\}`\}/);
   assert.match(rail, /<ViewIcon id=\{id\} \/>/);
-  assert.match(rail, /<span className="sr-only">\{[\s\S]*?\|\| label\}<\/span>/);
+  assert.match(rail, /<span className="view-chip-label">\{[\s\S]*?\|\| label\}<\/span>/);
+  assert.match(rail, /aria-expanded=\{advancedNavOpen\}/);
+  assert.match(rail, /VIEW_CHIPS.filter\(\(\[id\]\) => isAdvancedView\(id\)\)/);
   assert.match(app, /className="group-controls">\s*<select/);
+});
+
+
+test('the actual rail preserves every existing view exactly once, separates routine and advanced views, and does not claim cleanup success', () => {
+  const app = fs.readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
+  const ast = parse(app, { ecmaVersion: 'latest', sourceType: 'module', ecmaFeatures: { jsx: true }, range: true });
+  const find = name => ast.body.flatMap(node => node.declarations || []).find(node => node.id.name === name).init;
+  const read = name => Function(`return (${app.slice(...find(name).range)});`)();
+  const chips = read('VIEW_CHIPS'), primary = read('PRIMARY_VIEW_IDS');
+  const partition = Function('VIEW_CHIPS', 'PRIMARY_VIEW_IDS', `return (${app.slice(...find('isAdvancedView').range)});`)(chips, primary);
+  assert.deepEqual(primary, ['desktop', 'store', 'junk', 'startup', 'timeline']);
+  const ids = chips.map(([id]) => id);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.ok(primary.every(id => ids.includes(id)));
+  const advanced = ids.filter(partition);
+  for (const id of ['securitySoftware','debloat','services','processes','disk','snapshots','archive','monitored']) assert.ok(advanced.includes(id), id);
+  assert.deepEqual([...primary, ...advanced].sort(), ids.sort());
+  assert.doesNotMatch(app, /Only safe categories|tick categories, then clean; files go to the Recycle Bin/);
+  assert.match(app, /actual space recovered may differ/);
+  assert.match(app, /attempt to move eligible files to the Recycle Bin/);
 });

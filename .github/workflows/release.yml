@@ -1,12 +1,12 @@
-# Every pull request builds and verifies the same two files used by tagged releases.
-# Pushing a tag like v1.0.0 publishes them as a GitHub Release; every push and PR runs safety tests.
+# Read-only release staging: build and verify exact assets on PRs, main or explicit dispatch.
+# Publication is a separate reviewed controller action; see docs/RELEASE-PROMOTION.md.
 name: Build
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -122,7 +122,7 @@ jobs:
           path: verification/pe-worker-panic.json
           if-no-files-found: warn
 
-  # Builds the app and installer on the newest supported Windows, then publishes a release on tags.
+  # Builds the app and installer on the newest supported Windows, then verifies the archived assets.
   build:
     needs: test
     runs-on: windows-latest
@@ -244,46 +244,3 @@ jobs:
           path: verified
       - name: Verify downloaded contents and hashes
         run: ./scripts/verify-windows-package.ps1 -Directory verified/release -Manifest verified/release-manifest.json -EvidenceDirectory verified/release-evidence
-
-  publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, packaged-panic, audit]
-    runs-on: windows-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: Purgeon-windows
-          path: verified
-      - name: Verify publication inputs
-        run: ./scripts/verify-windows-package.ps1 -Directory verified/release -Manifest verified/release-manifest.json -EvidenceDirectory verified/release-evidence
-      # The checksum file is generated here, from the verified release manifest,
-      # so the published release carries the standard SHA256SUMS.txt next to the
-      # two assets. It deliberately lives outside verified/release: the package
-      # verifier requires that directory to hold exactly the two assets.
-      - name: Write SHA256SUMS.txt from the verified release manifest
-        shell: pwsh
-        run: |
-          $manifest = Get-Content -LiteralPath verified/release-manifest.json -Raw | ConvertFrom-Json
-          $lines = foreach ($name in @("PurgeonPortable_$($manifest.version).paf.exe", 'Purgeon-Setup-x64.exe')) {
-            $expected = $manifest.assets.$name
-            if (!$expected) { throw "Release manifest has no hash for $name" }
-            $actual = (Get-FileHash -LiteralPath "verified/release/$name" -Algorithm SHA256).Hash
-            if ($actual -ne $expected) { throw "Asset hash mismatch: $name" }
-            '{0}  {1}' -f $expected.ToLowerInvariant(), $name
-          }
-          [IO.File]::WriteAllText("$PWD/verified/SHA256SUMS.txt", ($lines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))          
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          # Release notes are written manually in the repo (RELEASE_NOTES.md) and copied here,
-          # honestly stating whether binaries are signed or unsigned.
-          body_path: RELEASE_NOTES.md
-          fail_on_unmatched_files: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
-          files: |
-            verified/release/Purgeon-Setup-x64.exe
-            verified/release/PurgeonPortable_*.paf.exe
-            verified/SHA256SUMS.txt            

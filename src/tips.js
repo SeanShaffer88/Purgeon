@@ -37,7 +37,7 @@ export const ACTION_TIPS = {
   'view:monitored': 'Programs whose installation Purgeon recorded. Uninstalling one removes exactly what its installation created.',
   'view:debloat': 'Safe, reversible Windows tweaks: ads, telemetry, suggestions, taskbar and Explorer settings. Each can be turned back off.',
   'view:startup': 'Everything that runs without you starting it: Run entries, startup shortcuts, scheduled tasks and services. Turning one off never deletes it.',
-  'view:junk': 'Temporary files, caches, crash dumps and other files Windows and programs recreate. Cleaned files go to the Recycle Bin.',
+  'view:junk': 'Scan known folders without removing files. Review eligible files and protected or incomplete results. Recovery from existing cleanup depends on the exact remaining Recycle Bin copy.',
   'view:disk': 'What is using the space on each drive: the biggest folders and files, with each one’s share of its folder. Open a folder to look inside it. Nothing is changed here.',
   'view:processes': 'What is running right now and how much of the processor and memory each process is using. End, suspend, resume, set priorities and choose processor cores. Windows critical processes are protected.',
   'view:archive': 'A permanent record of every program removed, with how, when, and its backups. Reinstall or put leftovers back from here.',

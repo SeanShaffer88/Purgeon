@@ -1,11 +1,13 @@
-# Purgeon 1.7.0
+# Purgeon 1.8.0 — candidate
 
-Windows x64 release.
+Windows x64 release candidate. Version 1.7.0 remains the published stable release until qualification is complete.
 
-- Open **Disk Usage**, then select **What grew?** to compare two scans from PurgeonDiskGrowth. Choose an older and a newer snapshot of the same folder.
-- The report ranks folders by size change. It shows the before and after sizes. It rejects incomplete scans and scans of different folders. It only reads the snapshots and does not delete files.
-- The app has stricter rules for embedded web content. This release also updates dependencies and removes unused MSI settings. The Setup executable and PortableApps package remain the two download options.
+- Cleaner opens with a clearer review-first workspace. Inspect individual eligible files and their logical sizes without modifying them. Exact review is read-only and creates no permission to clean.
+- Partial, missing, cancelled or stale scans are explicitly distinguished from a clean result. Hidden selections and expired reviews do not authorize cleanup.
+- Legacy cleanup is kept separate and subject to its existing restrictions. Unknown removal outcomes are not counted as successful cleanup or automatically recovered.
+- Windows-managed permanent cleanup remains unavailable where exact reviewed scope cannot be proved. Protected profile data and unrelated files remain outside the permitted direct-file scope.
+- Registry import refuses protected key deletion, unsupported raw types and registry link values before any section can run. A numbered ControlSet and the CurrentControlSet alias no longer substitute for each other in the approved scope; mismatched legacy files require review. Import reads and execution rechecks are capped at 8 MiB and verify the opened local path before reading.
 
 ## Qualification limits
 
-The installers are unsigned. Windows can show a publisher warning. The new view does not perform live removal, write registry settings, or require administrator access. This release does not add new qualification for live vendor removal, Safe Mode, or elevation.
+This candidate does not enable a new production quarantine writer, nor does it establish universal recoverability. The installers are unsigned. Native Windows qualification, full coverage review and artifact/install verification are required before release. Registry import checks the opened file path and prepared content hash; it does not guarantee held-parent identity, ACL stability, complete race closure, or atomic rollback of multi-entry imports.

@@ -31,7 +31,7 @@ export function WelcomeDialog({ onClose, onGetStarted }) {
           <ul className="welcome-list">
             <li><strong>{tx("Uninstall programs:")}</strong>{tx(" Pick a program, click Uninstall, and review what Purgeon will remove before it happens.")}</li>
             <li><strong>{tx("Monitor installations:")}</strong>{tx(" Record what an installer creates, so you can remove it cleanly later (Tools › Monitor an Installation).")}</li>
-            <li><strong>{tx("Clean up:")}</strong>{tx(" Remove temporary files, caches, and Windows clutter you don't need (Cleaner view).")}</li>
+            <li><strong>{tx("Clean up:")}</strong>{tx(" Scan known folders and review eligible files (Cleaner view).")}</li>
             <li><strong>{tx("Startup & services:")}</strong>{tx(" Turn off entries that start with Windows without deleting them (Startup & Services view).")}</li>
           </ul>
         </>
@@ -238,8 +238,9 @@ export function UserGuide({ onClose }) {
       title: 'Clean up junk files',
       steps: [
         'Open the Cleaner view (Ctrl+8).',
-        'Tick the categories you want to clean (temporary files, caches, crash dumps).',
-        'Click Clean Up Selected. Files go to the Recycle Bin, so you can get them back.',
+        'Start a scan. Protected or incomplete categories cannot contribute eligible files.',
+        'Open Review files (preview) and select the exact files to inspect. This does not clean or authorize cleanup.',
+        'Existing category cleanup is separate under Advanced. Recovery requires the exact Recycle Bin copy to remain available.',
       ],
     },
     {

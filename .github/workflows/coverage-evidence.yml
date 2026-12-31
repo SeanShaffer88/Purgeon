@@ -95,7 +95,9 @@ jobs:
 
   coverage-evidence:
     needs: autofix
-    if: github.event.pull_request.number == 128
+    # PR128 retains its existing auto-fix contract. The reviewed candidate
+    # collects evidence on its exact head without any write-capable auto-fix.
+    if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && ((github.event.pull_request.number == 128 && needs.autofix.result == 'success') || (github.event.pull_request.head.ref == 'work/purgeon-trust-release-20261230' && needs.autofix.result == 'skipped')) }}
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -103,6 +105,15 @@ jobs:
         with:
           ref: ${{ needs.autofix.outputs.head_sha || github.event.pull_request.head.sha }}
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify measured source identity
+        shell: pwsh
+        env:
+          EXPECTED_HEAD: ${{ needs.autofix.outputs.head_sha || github.event.pull_request.head.sha }}
+        run: |
+          if ($env:EXPECTED_HEAD -cnotmatch '^[0-9a-f]{40}$' -or (git rev-parse HEAD).Trim() -cne $env:EXPECTED_HEAD) { throw 'Unexpected coverage checkout' }
+          if (git status --porcelain) { throw 'Coverage checkout is not clean' }
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
@@ -113,7 +124,7 @@ jobs:
         with:
           toolchain: 1.99.0
           targets: x86_64-pc-windows-msvc
-          components: llvm-tools-preview
+          components: rustfmt, llvm-tools-preview
 
       - name: Install JavaScript dependencies
         run: npm ci
@@ -141,6 +152,10 @@ jobs:
           $collectorExit = $LASTEXITCODE
           $global:LASTEXITCODE = 0
           "Node collector exit: $collectorExit" | Add-Content $env:GITHUB_STEP_SUMMARY
+          # The Node-only report is intentionally incomplete until native
+          # evidence is assembled. A failed actual workload is never accepted.
+          $execution = Get-Content coverage/pr128-node/execution.json -Raw | ConvertFrom-Json
+          if ($null -eq $execution.exitCode -or $execution.exitCode -ne 0 -or $execution.signal -or $execution.error) { throw 'Node coverage workload failed' }
 
       - name: Collect instrumented Windows Rust test evidence
         shell: pwsh
@@ -153,25 +168,50 @@ jobs:
           $wrapperSource = Join-Path $nativeEvidence 'rustc-wrapper.rs'
           $wrapperExecutable = Join-Path $nativeEvidence 'rustc-wrapper.exe'
           @'
-          use std::{env, ffi::OsString, process::Command};
+          use std::{env, ffi::OsString, path::{Path, PathBuf}, process::Command};
+
+          fn normalized_path(path: &Path) -> String {
+              let value = path.to_string_lossy().replace('\\', "/");
+              if cfg!(windows) { value.to_ascii_lowercase() } else { value }
+          }
 
           fn main() {
               let mut input = env::args_os().skip(1);
               let compiler = input.next().expect("rustc wrapper missing compiler");
               let mut args = input.collect::<Vec<OsString>>();
-              let workspace_build_script = args.windows(2).any(|pair| {
+              let is_build_script = args.windows(2).any(|pair| {
                   pair[0].to_string_lossy() == "--crate-name"
                       && pair[1].to_string_lossy() == "build_script_build"
-              }) && args.iter().any(|arg| {
-                  arg.to_string_lossy()
-                      .replace('\\', "/")
-                      .to_ascii_lowercase()
-                      .ends_with("/src-tauri/build.rs")
+              });
+              let cwd = env::current_dir().unwrap_or_default();
+              let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+              let expected = env::var_os("PURGEON_BUILD_SCRIPT").map(PathBuf::from);
+              let workspace_build_script = is_build_script && expected.as_ref().is_some_and(|expected| {
+                  let cwd_matches = expected.parent()
+                      .is_some_and(|parent| normalized_path(&cwd) == normalized_path(parent));
+                  let manifest_matches = manifest_dir.as_ref().zip(expected.parent())
+                      .is_some_and(|(dir, parent)| normalized_path(dir) == normalized_path(parent));
+                  let source_matches = args.iter().any(|arg| {
+                      let candidate = PathBuf::from(arg);
+                      if candidate.extension().is_none_or(|extension| extension != "rs") {
+                          return false;
+                      }
+                      let source = if candidate.is_absolute() { candidate.clone() } else { cwd.join(&candidate) };
+                      normalized_path(&source) == normalized_path(expected)
+                          || (candidate.file_name() == expected.file_name() && cwd_matches)
+                  });
+                  source_matches || manifest_matches
               });
               if workspace_build_script
                   && !args.iter().any(|arg| arg.to_string_lossy() == "-Cinstrument-coverage")
               {
                   args.insert(0, OsString::from("-Cinstrument-coverage"));
+              }
+              if is_build_script {
+                  eprintln!(
+                      "Coverage wrapper target build script {}",
+                      if workspace_build_script { "matched" } else { "not matched" }
+                  );
               }
               let status = Command::new(compiler)
                   .args(args)
@@ -185,6 +225,7 @@ jobs:
           $env:CARGO_TARGET_DIR = $target
           $env:RUSTFLAGS = '-Cinstrument-coverage'
           $env:LLVM_PROFILE_FILE = Join-Path $profiles '%p-%m.profraw'
+          $env:PURGEON_BUILD_SCRIPT = Join-Path (Get-Location) 'src-tauri/build.rs'
           $env:RUSTC_WRAPPER = $wrapperExecutable
           $cargoJson = Join-Path $target 'cargo.jsonl'
           $cargoLog = Join-Path $target 'cargo.stderr.log'
@@ -267,14 +308,25 @@ jobs:
           const rustVersion = native.compilerVersion.match(/^rustc\s+([^\s]+)/m)?.[1];
           const llvmVersion = native.version.match(/LLVM version\s+([0-9.]+)/i)?.[1];
           if (!rustVersion || !llvmVersion) throw new Error('Could not identify the Rust and LLVM tool versions');
+          const nodeSettings = evidence.instrumentation;
+          if (!nodeSettings || evidence.schemaVersion !== 1 || manifest.schemaVersion !== 1 ||
+              evidence.sourceTreeHash !== manifest.sourceTreeHash ||
+              evidence.instrumentationId !== manifest.instrumentationId ||
+              hash(JSON.stringify(canonical(nodeSettings))) !== manifest.instrumentationId ||
+              (manifest.instrumentation && hash(JSON.stringify(canonical(manifest.instrumentation))) !== manifest.instrumentationId) ||
+              !Array.isArray(evidence.runs) || evidence.runs.length === 0 ||
+              evidence.runs.some(run => run.sourceTreeHash !== manifest.sourceTreeHash ||
+                run.instrumentationId !== manifest.instrumentationId || run.kind !== 'node-v8')) {
+            throw new Error('Source and instrumentation identity of the original Node evidence must match before assembly');
+          }
           const instrumentation = {
-            ...manifest.instrumentation,
+            ...nodeSettings,
             rustVersion,
             llvmVersion,
             nativeFlags: ['-Cinstrument-coverage'],
             nativeBuildScript: {
               wrapperSha256: hash(fs.readFileSync(path.join(root, 'coverage/pr128-native-evidence/rustc-wrapper.rs'))),
-              policy: 'Configured workspace build_script_build receives -Cinstrument-coverage; all other compiler arguments forwarded',
+              policy: 'Only the configured src-tauri/build.rs build_script_build receives -Cinstrument-coverage; all other compiler arguments are forwarded',
             },
           };
           const instrumentationId = hash(JSON.stringify(canonical(instrumentation)));
@@ -353,7 +405,7 @@ jobs:
           for (const [filePath, change] of changedLines) {
             if (!isCritical(filePath)) continue;
             const file = files.get(filePath);
-            if (!file) continue;
+            if (!file) { touched.push({ path: filePath, status: 'missing-file-metrics' }); continue; }
             const executable = file.executableLines;
             if (executable === null) {
               touched.push({ path: filePath, status: 'unknown-denominator' });
@@ -385,7 +437,7 @@ jobs:
               const noFall = current.executableLines !== null && previous.executable > 0
                 ? current.coveredLines * previous.executable >= previous.covered * current.executableLines
                 : null;
-              if (noFall === false) aggregatesNoFall = false;
+              if (noFall !== true) aggregatesNoFall = false;
               ratioRows.push({ language, scope, currentCovered: current.coveredLines, currentExecutable: current.executableLines, baselineCovered: previous.covered, baselineExecutable: previous.executable, noFall });
             }
           }
@@ -437,7 +489,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: purgeon-pr128-coverage-evidence
+          name: ${{ github.event.pull_request.number == 128 && 'purgeon-pr128-coverage-evidence' || 'purgeon-candidate-coverage-evidence' }}
           path: |
             coverage/pr128-node/
             coverage/pr128-native-evidence/

@@ -33,6 +33,7 @@ export function createCleanerReviewController({ store, scan, now = () => perform
     if (phase === 'ready') seenPages.add(reviewedPage.index);
     snapshot = freeze({ phase, filter, candidatePage, reviewPage: reviewedPage, selectedIds: freeze(selection.selectedRows.map(row => row.id)),
       selectedCount: selection.selectedCount, selectedBytes: selection.selectedBytes, hiddenSelectedCount: selection.hiddenSelectedCount,
+      openedReviewPageCount: phase === 'ready' ? seenPages.size : 0,
       review, receipt, canPrepare: phase === 'selection' && selection.selectedCount > 0,
       canAcknowledge: phase === 'ready' && seenPages.size === reviewedPage.pages, reviewOnly: true });
     for (const listener of listeners) listener();

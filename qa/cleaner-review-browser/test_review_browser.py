@@ -129,7 +129,6 @@ def layout(page):
         buttonsInsideWidth: buttons.every(x=>x.left>=r.left-1&&x.right<=r.right+1),
         firstReviewedRowVisible: !!rowRect && Math.min(rowRect.bottom,bodyRect.bottom)-Math.max(rowRect.top,bodyRect.top) >= 12 };
     }''')
-    assert all(result.values()), result
     return result
 
 profile = None
@@ -166,7 +165,29 @@ try:
                 page.get_by_label('Filter categories').fill('nothing'); page.get_by_label('Filter categories').fill('')
                 assert stats(page)['calls'] == []
                 passed('no scan or review on mount or category filter')
-                scan(page); open_dialog(page)
+                scan(page)
+                expect(page.get_by_role('heading', name='Review cleanup')).to_be_visible()
+                table = page.get_by_role('table', name='')
+                expect(table.get_by_role('row').filter(has_text='Retained Store app data')).to_contain_text('Protected')
+                expect(table.get_by_role('row').filter(has_text='Crash dumps')).to_contain_text('Incomplete scan')
+                page.get_by_role('button', name='Temporary files', exact=True).click()
+                expect(page.get_by_role('complementary', name='Category details')).to_contain_text('Ready for file review')
+                advanced = page.locator('details.cleaner-advanced')
+                expect(advanced).not_to_have_attribute('open', '')
+                advanced.locator('summary').click()
+                expect(advanced.get_by_role('checkbox').first).not_to_be_checked()
+                advanced.get_by_role('checkbox').first.check()
+                page.get_by_label('Filter categories').fill('nothing')
+                expect(advanced.get_by_role('button', name='Clean', exact=False).last).to_be_disabled()
+                expect(advanced.get_by_role('alert')).to_contain_text('Clear the category filter')
+                page.get_by_label('Filter categories').fill('')
+                advanced.locator('summary').click()
+                advanced.locator('summary').click()
+                expect(advanced.get_by_role('checkbox').first).not_to_be_checked()
+                advanced.locator('summary').click()
+                assert stats(page)['denied'] == []
+                passed('trust workspace status, inspection, empty legacy selection, hidden selection hold and collapse reset')
+                open_dialog(page)
                 details = modal(page).locator('details')
                 summary = details.locator('summary')
                 expect(details).not_to_have_attribute('open', '')
@@ -218,14 +239,49 @@ try:
                 scan(page); open_dialog(page); passed('observed policy mismatch refuses review and same-scan revival; new scan recovers')
                 assert not stats(page)['denied'] and not errors, (stats(page), errors)
                 close_dialog(page)
-            for percent, width, height in [(100,960,720),(125,768,576),(150,640,480)]:
+            for percent, width, height in [(100,960,720),(125,768,576),(150,640,480),(175,549,412),(200,480,360)]:
                 with context(width,height) as ctx:
                     page, errors = start(ctx); scan(page); open_dialog(page)
                     modal(page).get_by_role('checkbox').first.check(); review_button(page).click(); expect(modal(page).get_by_role('heading',name='Exact selected files — all pages')).to_be_visible()
                     result=layout(page)
-                    shot=args.evidence/f'layout-{percent}.png'; page.screenshot(path=str(shot), animations='disabled'); results['captures'].append({'name':shot.name,'sha256':sha(shot.read_bytes()),'viewport':[width,height],'equivalent_percent':percent,'layout':result})
+                    shot=args.evidence/f'layout-{percent}.png'; page.screenshot(path=str(shot), animations='disabled'); results['captures'].append({'name':shot.name,'sha256':sha(shot.read_bytes()),'viewport':[width,height],'equivalent_percent':percent,'selection':'single','layout':result})
+                    assert all(result.values()), result
                     assert not stats(page)['denied'] and not errors
                     close_dialog(page); passed(f'long-path review fits {percent}% equivalent CSS viewport (not physical DPI)')
+            for percent, width, height in [(150,640,480),(175,549,412),(200,480,360)]:
+                with context(width,height) as ctx:
+                    page,errors=start(ctx);scan(page);open_dialog(page)
+                    boxes=modal(page).get_by_role('checkbox')
+                    expect(boxes).to_have_count(20)
+                    for i in range(20): boxes.nth(i).check()
+                    modal(page).get_by_role('navigation',name='Candidate file pages').get_by_role('button',name='Next page').click()
+                    boxes.nth(0).check();boxes.nth(1).check()
+                    review_button(page).click()
+                    expect(modal(page).get_by_role('heading',name='Exact selected files — all pages')).to_be_visible()
+                    nav=modal(page).get_by_role('navigation',name='Selected file review pages')
+                    previous=nav.get_by_role('button',name='Previous page')
+                    next_page=nav.get_by_role('button',name='Next page')
+                    expect(previous).to_be_disabled();expect(next_page).to_be_enabled();expect(ack_button(page)).to_be_disabled()
+                    expect(modal(page).get_by_text('1–20 of 22',exact=False)).to_be_visible()
+                    expect(modal(page).get_by_role('status').filter(has_text='Review pages opened: 1 of 2')).to_be_visible()
+                    expect(modal(page).locator('.tree tbody tr').first).to_contain_text('000_')
+                    first=layout(page); shot=args.evidence/f'layout-multi-{percent}-page1.png'
+                    page.screenshot(path=str(shot),animations='disabled');results['captures'].append({'name':shot.name,'sha256':sha(shot.read_bytes()),'viewport':[width,height],'equivalent_percent':percent,'selection':'multiple','page':1,'layout':first})
+                    assert all(first.values()),first
+                    next_page.focus();page.keyboard.press('Enter')
+                    expect(previous).to_be_focused()
+                    expect(previous).to_be_enabled();expect(next_page).to_be_disabled();expect(ack_button(page)).to_be_enabled()
+                    expect(modal(page).get_by_text('21–22 of 22',exact=False)).to_be_visible()
+                    expect(modal(page).get_by_role('status').filter(has_text='Review pages opened: 2 of 2')).to_be_visible()
+                    expect(modal(page).locator('.tree tbody tr').first).to_contain_text('020_')
+                    second=layout(page);shot=args.evidence/f'layout-multi-{percent}-page2.png'
+                    page.screenshot(path=str(shot),animations='disabled');results['captures'].append({'name':shot.name,'sha256':sha(shot.read_bytes()),'viewport':[width,height],'equivalent_percent':percent,'selection':'multiple','page':2,'layout':second})
+                    assert all(second.values()),second
+                    previous.focus();page.keyboard.press('Enter')
+                    expect(next_page).to_be_focused()
+                    expect(ack_button(page)).to_be_enabled();expect(next_page).to_be_enabled()
+                    assert not stats(page)['denied'] and not errors
+                    close_dialog(page);passed(f'multiple selected exact rows and page gate fit {percent}% equivalent CSS viewport (not physical DPI)')
             assert all(path in allowed for path in served)
             results['served_requests'] = len(served); results['blocked_page_requests'] = len(blocked)
             passed('no denied operation or page error in completed synthetic flows; exact loopback fixture routes only')

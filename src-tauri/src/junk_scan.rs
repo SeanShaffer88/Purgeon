@@ -353,11 +353,25 @@ fn scan_bounded(
 ) -> Scan {
     let start = Instant::now();
     let budget = Duration::from_millis(max_ms.clamp(1, MAX_MS));
+    scan_bounded_with(root, max_entries, canceled, drive_mapping, || {
+        start.elapsed() >= budget
+    })
+}
+
+// Private observation seam, with all filesystem reads and decision ordering
+// retained. Production uses the actual mapping and the original elapsed limit.
+fn scan_bounded_with(
+    root: String,
+    max_entries: usize,
+    canceled: impl Fn() -> bool,
+    mapping_probe: impl Fn(&str) -> Option<String>,
+    budget_exhausted: impl Fn() -> bool,
+) -> Scan {
     let mut result = Scan::new(root.clone(), Status::Complete, None);
     if canceled() {
         return result.stop(Status::Canceled, "canceled");
     }
-    let Some(mapping) = drive_mapping(&root) else {
+    let Some(mapping) = mapping_probe(&root) else {
         return result.stop(Status::Failed, "invalidRoot");
     };
     let path = PathBuf::from(&root);
@@ -366,24 +380,24 @@ fn scan_bounded(
         return result.stop(Status::Canceled, "canceled");
     }
     if let Err((status, reason)) =
-        same_mapping(&mapping, drive_mapping(&root).as_deref(), observed_root)
+        same_mapping(&mapping, mapping_probe(&root).as_deref(), observed_root)
     {
         return result.stop(status, reason);
     }
     if canceled() {
         return result.stop(Status::Canceled, "canceled");
     }
-    if start.elapsed() >= budget {
+    if budget_exhausted() {
         return result.stop(Status::Partial, "timeBudget");
     }
-    if drive_mapping(&root).as_deref() != Some(mapping.as_str()) {
+    if mapping_probe(&root).as_deref() != Some(mapping.as_str()) {
         return result.stop(Status::Partial, "rootChanged");
     }
     let root_iter = fs::read_dir(&path);
     if canceled() {
         return result.stop(Status::Canceled, "canceled");
     }
-    if drive_mapping(&root).as_deref() != Some(mapping.as_str()) {
+    if mapping_probe(&root).as_deref() != Some(mapping.as_str()) {
         return result.stop(Status::Partial, "rootChanged");
     }
     let mut iter = match root_iter {
@@ -399,7 +413,7 @@ fn scan_bounded(
         if canceled() {
             return result.stop(Status::Canceled, "canceled");
         }
-        if start.elapsed() >= budget {
+        if budget_exhausted() {
             return result.stop(Status::Partial, "timeBudget");
         }
         let Some(row) = iter.next() else {
@@ -417,7 +431,7 @@ fn scan_bounded(
         if canceled() {
             return result.stop(Status::Canceled, "canceled");
         }
-        if start.elapsed() >= budget {
+        if budget_exhausted() {
             return result.stop(Status::Partial, "timeBudget");
         }
         let entry = match row {
@@ -438,7 +452,7 @@ fn scan_bounded(
         if canceled() {
             return result.stop(Status::Canceled, "canceled");
         }
-        if start.elapsed() >= budget {
+        if budget_exhausted() {
             return result.stop(Status::Partial, "timeBudget");
         }
         let meta = match observed {
@@ -481,19 +495,19 @@ fn scan_bounded(
     if canceled() {
         return result.stop(Status::Canceled, "canceled");
     }
-    if start.elapsed() >= budget {
+    if budget_exhausted() {
         return result.stop(Status::Partial, "timeBudget");
     }
-    if drive_mapping(&root).as_deref() != Some(mapping.as_str())
+    if mapping_probe(&root).as_deref() != Some(mapping.as_str())
         || root_state(&path).is_err()
-        || drive_mapping(&root).as_deref() != Some(mapping.as_str())
+        || mapping_probe(&root).as_deref() != Some(mapping.as_str())
     {
         return result.stop(Status::Partial, "rootChanged");
     }
     if canceled() {
         return result.stop(Status::Canceled, "canceled");
     }
-    if start.elapsed() >= budget {
+    if budget_exhausted() {
         return result.stop(Status::Partial, "timeBudget");
     }
     result
@@ -621,6 +635,245 @@ mod tests {
         assert!(stopped.entries.is_empty());
     }
     #[test]
+    fn cancellation_at_each_observed_scan_checkpoint_never_returns_partial_rows() {
+        let s = Scratch::new();
+        fs::write(s.0.join("first"), b"one").unwrap();
+        fs::write(s.0.join("second"), b"two").unwrap();
+        let count = std::cell::Cell::new(0);
+        let complete = scan(s.root(), MAX_MS, || {
+            count.set(count.get() + 1);
+            false
+        });
+        assert_eq!(complete.status, Status::Complete);
+        assert_eq!(complete.entries.len(), 2);
+        assert!(count.get() > 1);
+        for stop_at in 1..=count.get() {
+            let polls = std::cell::Cell::new(0);
+            let stopped = scan(s.root(), MAX_MS, || {
+                polls.set(polls.get() + 1);
+                polls.get() >= stop_at
+            });
+            assert_eq!(stopped.status, Status::Canceled, "checkpoint {stop_at}");
+            assert_eq!(stopped.reason, Some("canceled"));
+            assert!(stopped.entries.is_empty());
+            assert_eq!(fs::read(s.0.join("first")).unwrap(), b"one");
+            assert_eq!(fs::read(s.0.join("second")).unwrap(), b"two");
+        }
+    }
+
+    // Exercise every observed production checkpoint on ordinary scratch
+    // files, substituting only the mapping observation and the clock
+    // predicate. No real drive remapping, sleep or blocked-I/O test.
+    #[test]
+    fn mapping_changes_and_time_budget_never_return_accumulated_rows() {
+        let s = Scratch::new();
+        fs::write(s.0.join("one"), b"first").unwrap();
+        fs::write(s.0.join("two"), b"second").unwrap();
+        let root = s.root();
+        let volume = drive_mapping(&root).expect("ordinary scratch mapping");
+        let other = if volume == r"\device\harddiskvolume999999" {
+            r"\device\harddiskvolume999998"
+        } else {
+            r"\device\harddiskvolume999999"
+        };
+        let mapping_polls = std::cell::Cell::new(0);
+        let time_polls = std::cell::Cell::new(0);
+        let complete = scan_bounded_with(
+            root.clone(),
+            MAX_ENTRIES,
+            || false,
+            |observed| {
+                assert_eq!(observed, root);
+                mapping_polls.set(mapping_polls.get() + 1);
+                Some(volume.clone())
+            },
+            || {
+                time_polls.set(time_polls.get() + 1);
+                false
+            },
+        );
+        assert_eq!(complete.status, Status::Complete);
+        assert_eq!(complete.visited, 2);
+        assert_eq!(complete.entries.len(), 2);
+        assert!(mapping_polls.get() > 2);
+        assert!(time_polls.get() > 2);
+        let unchanged = || {
+            assert_eq!(fs::read(s.0.join("one")).unwrap(), b"first");
+            assert_eq!(fs::read(s.0.join("two")).unwrap(), b"second");
+        };
+        for lost in [false, true] {
+            for stop_at in 2..=mapping_polls.get() {
+                let polls = std::cell::Cell::new(0);
+                let stopped = scan_bounded_with(
+                    root.clone(),
+                    MAX_ENTRIES,
+                    || false,
+                    |observed| {
+                        assert_eq!(observed, root);
+                        polls.set(polls.get() + 1);
+                        if polls.get() == stop_at {
+                            if lost {
+                                None
+                            } else {
+                                Some(other.into())
+                            }
+                        } else {
+                            Some(volume.clone())
+                        }
+                    },
+                    || false,
+                );
+                assert_eq!(
+                    stopped.status,
+                    Status::Partial,
+                    "mapping checkpoint {stop_at}"
+                );
+                assert_eq!(stopped.reason, Some("rootChanged"));
+                assert!(stopped.entries.is_empty());
+                if stop_at == mapping_polls.get() {
+                    assert_eq!(stopped.visited, 2, "late mapping change after both rows");
+                }
+                unchanged();
+            }
+        }
+        let missing = s.0.join("missing").to_str().unwrap().to_string();
+        let polls = std::cell::Cell::new(0);
+        let result = scan_bounded_with(
+            missing.clone(),
+            MAX_ENTRIES,
+            || false,
+            |observed| {
+                assert_eq!(observed, missing);
+                polls.set(polls.get() + 1);
+                (polls.get() == 1).then(|| volume.clone())
+            },
+            || false,
+        );
+        assert_eq!(result.status, Status::Partial);
+        assert_eq!(result.reason, Some("rootChanged"));
+        assert!(result.entries.is_empty());
+
+        for stop_at in 1..=time_polls.get() {
+            let polls = std::cell::Cell::new(0);
+            let stopped = scan_bounded_with(
+                root.clone(),
+                MAX_ENTRIES,
+                || false,
+                |_| Some(volume.clone()),
+                || {
+                    polls.set(polls.get() + 1);
+                    polls.get() >= stop_at
+                },
+            );
+            assert_eq!(stopped.status, Status::Partial, "time checkpoint {stop_at}");
+            assert_eq!(stopped.reason, Some("timeBudget"));
+            assert!(stopped.entries.is_empty());
+            if stop_at == time_polls.get() {
+                assert_eq!(stopped.visited, 2, "late budget refusal after both rows");
+            }
+            unchanged();
+        }
+    }
+
+    fn command_scan(root: &str, id: u64, limit: usize) -> serde_json::Value {
+        serde_json::to_value(tauri::async_runtime::block_on(crate::list_junk(
+            root.to_string(),
+            MAX_MS,
+            id,
+            limit,
+        )))
+        .unwrap()
+    }
+
+    fn command_empty_scan(
+        root: &str,
+        id: u64,
+        status: &str,
+        reason: &str,
+        visited: usize,
+        lookahead: bool,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "schema": 1, "scanId": id, "root": root, "status": status,
+            "reason": reason, "visited": visited, "lookahead": lookahead, "entries": []
+        })
+    }
+
+    // Called only inside the one global-batch test, keeping the real
+    // process-local batch serialized with every existing ownership case.
+    fn exercise_scan_commands(scratch: &Scratch, stale: u64) {
+        let root = scratch.root();
+        let active = crate::begin_scans().unwrap();
+        assert_ne!(active, stale);
+        assert_eq!(crate::begin_scans().unwrap_err(), "scanBusy");
+        assert!(!crate::cancel_scans(stale));
+        assert!(!crate::finish_scans(stale));
+        assert_eq!(
+            command_scan(&root, stale, MAX_ENTRIES),
+            command_empty_scan(&root, stale, "failed", "staleScan", 0, false),
+        );
+        let held = claim(active, MAX_ENTRIES).unwrap();
+        assert_eq!(
+            command_scan(&root, active, MAX_ENTRIES),
+            command_empty_scan(&root, active, "failed", "scanBusy", 0, false),
+        );
+        assert!(!held.canceled());
+        assert!(crate::finish_scans(active));
+        assert!(held.canceled());
+        assert_eq!(crate::begin_scans().unwrap_err(), "scanBusy");
+        drop(held);
+
+        // A new command batch is unaffected by the old cancellation.
+        let id = crate::begin_scans().unwrap();
+        fs::write(
+            scratch.0.join("unvisited").join("nested"),
+            b"outside direct scope",
+        )
+        .unwrap();
+        let direct = scratch.0.join("direct");
+        let modified = fs::metadata(&direct)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert_eq!(
+            command_scan(&root, id, MAX_ENTRIES),
+            serde_json::json!({
+                "schema": 1, "scanId": id, "root": root, "status": "complete",
+                "reason": null, "visited": 2, "lookahead": false,
+                "entries": [{"path": direct.to_str().unwrap(), "dir": false, "bytes": 7, "newest": modified}]
+            }),
+        );
+        let missing = scratch.0.join("missing").to_str().unwrap().to_string();
+        assert_eq!(
+            command_scan(&missing, id, MAX_ENTRIES),
+            command_empty_scan(&missing, id, "missing", "missingRoot", 0, false),
+        );
+        assert_eq!(
+            command_scan(&root, id, 1),
+            command_empty_scan(&root, id, "partial", "entryBudget", 1, true),
+        );
+        assert!(crate::cancel_scans(id));
+        assert_eq!(
+            command_scan(&root, id, MAX_ENTRIES),
+            command_empty_scan(&root, id, "canceled", "canceled", 0, false),
+        );
+        assert!(crate::finish_scans(id));
+        assert!(!crate::finish_scans(id));
+        assert_eq!(
+            command_scan(&root, id, 1),
+            command_empty_scan(&root, id, "failed", "staleScan", 0, false),
+        );
+        assert_eq!(fs::read(direct).unwrap(), b"fixture");
+        assert_eq!(
+            fs::read(scratch.0.join("unvisited").join("nested")).unwrap(),
+            b"outside direct scope"
+        );
+    }
+
+    #[test]
     fn malformed_or_non_directory_root_refuses() {
         let s = Scratch::new();
         fs::write(s.0.join("file"), b"x").unwrap();
@@ -665,6 +918,43 @@ mod tests {
         assert!(!claim2.canceled());
         drop(claim2);
         assert!(finish(second));
+        assert!(!finish(second), "completed token is stale");
+        assert!(matches!(claim(second, MAX_ENTRIES), Err("staleScan")));
+
+        // Actual completed observations refund only unused entry capacity.
+        let scratch = Scratch::new();
+        fs::write(scratch.0.join("direct"), b"fixture").unwrap();
+        fs::create_dir(scratch.0.join("unvisited")).unwrap();
+        let observed = begin().unwrap();
+        let result = claim(observed, MAX_ENTRIES)
+            .unwrap()
+            .scan(scratch.root(), MAX_MS);
+        assert_eq!(result.status, Status::Complete);
+        assert_eq!(result.visited, 2);
+        assert_eq!(result.entries.len(), 1);
+        assert!(!result.lookahead);
+        let a = claim(observed, MAX_ENTRIES).unwrap();
+        assert_eq!(a.limit, 4096);
+        drop(a);
+        let b = claim(observed, MAX_ENTRIES).unwrap();
+        assert_eq!(b.limit, 4092, "only the two visited entries were spent");
+        drop(b);
+        assert!(matches!(
+            claim(observed, MAX_ENTRIES),
+            Err("batchEntryBudget")
+        ));
+        assert!(finish(observed));
+
+        // A pre-canceled worker reports no findings and releases its slot.
+        let stopped = begin().unwrap();
+        let claimed = claim(stopped, MAX_ENTRIES).unwrap();
+        assert!(cancel(stopped));
+        let result = claimed.scan(scratch.root(), MAX_MS);
+        assert_eq!(result.status, Status::Canceled);
+        assert_eq!(result.visited, 0);
+        assert!(result.entries.is_empty());
+        assert!(finish(stopped));
+
         // An uncompleted worker consumes its reservation conservatively.
         let bounded = begin().unwrap();
         let a = claim(bounded, MAX_ENTRIES).unwrap();
@@ -677,7 +967,19 @@ mod tests {
             claim(bounded, MAX_ENTRIES),
             Err("batchEntryBudget")
         ));
-        assert!(finish(bounded));
+        assert_eq!(
+            command_scan(&scratch.root(), bounded, MAX_ENTRIES),
+            command_empty_scan(
+                &scratch.root(),
+                bounded,
+                "partial",
+                "batchEntryBudget",
+                0,
+                false
+            ),
+        );
+        assert!(crate::finish_scans(bounded));
+        exercise_scan_commands(&scratch, bounded);
     }
     #[test]
     fn real_scratch_junction_root_ancestor_and_child_refuse() {

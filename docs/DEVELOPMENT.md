@@ -1,5 +1,221 @@
 # Development record
 
+## 2026-12-30: Historical exact latest-stable upgrade qualification
+
+The one-time workflow introduced at e2345224bb430dbf64590eb26c53953a9be546c8
+qualified only the already-built c18520540de6482e942f1e1d6b9ffbaa30ee0f9e
+candidate (tree 1dd6ee1420419bc3def1d7336d15eaae92c4692f). The workflow
+is retired from later candidates so unrelated PR updates do not repeat the
+same historical qualification. Its successful
+[run 52779603154](https://github.com/SeanShaffer88/Purgeon/actions/runs/52779603154)
+and existing artifact are unchanged.
+
+- Original successful Build run 52774998114, Purgeon-windows artifact
+  18250959364, archive SHA-256
+  56d6606339c73a1760f290de1a25a73507fabc5b9f24157764f335aa385197ae.
+  Archived package inputs matched the exact candidate source.
+- Prior published v1.7.0 Setup SHA-256
+  1b8bf04c10927026947ffd6036ed08d11cc9a4629f66f6b474a1442c544d0399.
+- Tested v1.8.0 Setup SHA-256
+  c0f2f831143d37af9b11f3758b6ddd132a7f978df8c11e76749d98e518a2aadb;
+  installed payload SHA-256
+  039cd6662c99c30a3ca60cd129124c1fa19d48868ce89f6bad178246bc79a924.
+  Verified companion PAF SHA-256
+  67236491912f400fcb17223f95ed706daf37142f1d5ee2caaf2d356cca4f69d8.
+- Sanitized qualification evidence artifact 18252489762, archive SHA-256
+  5d92d857f4c60367a20ac818ec45fdd75857a6be38e7d56c548050fe401dd909.
+  Its provenance.json SHA-256
+  fc11c8862bee2f040c3d9a9287a4879c80b2edfaafabdbf1fa6ec44cf756e5a7
+  and result.json SHA-256
+  2853bb13c66750633b956dea5f5981a84cfb5aba4deccbd5c21f1f72a4c69251
+  were independently checked against the downloaded evidence.
+
+The disposable GitHub-hosted runner passed prior installation, exact
+installed identity, candidate upgrade, reinstall and uninstall, with all
+ten installed CLI checks and four inert preservation sentinels. This is
+silent installer lifecycle evidence only; no GUI, live backup/recovery,
+running-instance upgrade, PAF upgrade, or physical Windows-client/VM
+qualification is claimed. It does not qualify any subsequently rebuilt
+package or current successor bytes. Fresh exact package verification and
+applicable full gates remain required under
+[RELEASE-PROMOTION.md](RELEASE-PROMOTION.md).
+
+
+## 2026-12-30: Hold supplied recovery lease through native execution
+
+Registry write, registry import and service configuration used to validate an
+optional recovery lease under the lease store lock, then release that lock
+before their synchronous native work. A concurrent release could retire the
+exclusive root handle and parent pins while the admitted operation still ran.
+
+A private single-owner guard now borrows the existing lease under the same
+admission lock and keeps it busy until the operation returns, including
+rechecks, readback and normal error exits. Competing release, validation and
+named-child admission refuse during that interval. The global mutex is not
+held across backend calls. Unknown/colliding tokens and a poisoned store fail
+closed. The no-token route and existing named-child durable marker protocol
+are unchanged. The in-process guard is not a crash journal, transaction,
+rollback mechanism, provider-level identity lock or atomicity guarantee.
+
+Planned regressions use fresh owned scratch leases and the existing private
+scripted registry/service backends: cross-thread release refusal, independent
+roots, normal exit/error/unwind, mutual exclusion with the named-child marker,
+token retirement, unchanged inert journal, and actual dispatch rechecks and
+readback while held. The original tokenless dispatch success cases remain.
+No predefined Registry or SCM effects are performed by these fixtures. The
+source-only preparation does not claim test execution, native recovery
+qualification or a release.
+
+
+
+## 2026-12-30: Registry grammar and admission regressions
+
+Additional test-only cases check the exact exported hive spelling without
+conflating CurrentControlSet and a numbered ControlSet; export public
+refusal for invalid extension and unsupported hive; round-trip escaped
+quoted value names containing an equals sign and long multi-line hex
+without retargeting a following key; compiled-value second-read failures
+with the original preparation warning; and an actual scripted DeleteValue
+plan retaining the existing raw value and refusing a changed observation.
+
+The established fresh process-locked private application-hive fixture also
+checks that an owned value containing a line break cannot be exported, then
+removes only that fixture value and verifies the original tree output.
+No predefined registry keys or SCM are used. Production guards, parser,
+caps, deletion primitives and native scope are unchanged. These are planned
+regression assertions until the exact hosted run; no coverage or release
+claim follows from source changes alone.
+
+
+## 2026-12-30: Registry and service plan boundary evidence
+
+The private write and service prepare/execute seams retain real plan
+reservation, caller binding, single-use consumption, optional recovery lease,
+read rechecks and native access ordering. Only their existing IO boundaries
+are substituted. The existing admission fixture checks cross-kind dispatch,
+invalid supplied leases, a foreign-caller inert record, changed prepared
+state, changed held state, exact scripted success and consumed-plan refusal.
+Each test holds one uniquely identified plan at a time and retires only its
+own record; it does not reset shared broker state or change plan expiry.
+
+The export test now uses actual preparation, substituting only the read
+observation. It checks containment, extension, existing leaf, invalid key,
+observation refusal, the encoded import-size limit, exact synthetic UTF-16
+output and a late destination collision. Output is a fresh checkout-owned
+fixture and both success and collision consume their plans. No predefined
+Windows registry keys, production files or SCM services are accessed by
+these tests. Native provider behavior and full release qualification remain
+separate, including the existing recursive deletion limitation.
+
+
+## 2026-12-30: Cleaner scan command and refusal evidence
+
+The existing single global-batch test exercises the actual begin, cancel,
+finish and asynchronous list command functions with checkout-owned fixtures.
+It checks the serialized v1 scan envelope, stale and busy IDs, canceled
+scans, per-root and batch budgets, missing and complete scans, the exact
+direct-file row, and untouched fixture bytes.
+
+The private scan decision function also accepts mapping observations and a
+budget predicate. Production still measures elapsed time from the original
+start and uses the same clamped limit and drive-mapping probes. Synthetic
+observations test the actual refusal checkpoints, including after rows have
+been accumulated and a changed mapping during a missing-root observation.
+Every refusal discards rows. Tests do not remap a real drive, simulate a
+preemptible filesystem call, or establish native device identity, atomic
+snapshot, full Tauri IPC, or release qualification.
+
+
+## 2026-12-30: Registry import dispatch admission
+
+The private effect seam exercises the actual import execute path, retaining
+single-use plan consumption, caller binding, optional recovery lease check,
+and bounded held-file digest verification before any registry effect. The
+checkout-owned fixture checks wrong-kind, invalid supplied lease, same-size
+changed file, oversized file and missing file refusal, and confirms consumed
+plans cannot be reused. An unchanged fresh plan reaches only a scripted
+registry backend, with the exact parsed value and caller, not a real key.
+This is not live registry, SCM or native provider qualification.
+
+Recursive key deletion remains a separate release limitation. The previous
+tree observation walks held child handles and refuses observed links and
+incomplete reads, but deletion still calls the recursive API by name under
+a reopened parent. A fresh held-parent/leaf observation could narrow the
+check-to-delete window; it cannot establish that the API will recursively
+act only on the objects observed, or that no link or subtree was introduced
+after the check. No deletion primitive, access rights, or atomicity claim
+has been changed in this slice. Independent isolated Windows evidence and
+a verified identity-preserving deletion design are still required.
+
+References:
+- https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regdeletetreew
+- https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regdeletekeyexw
+
+
+## 2026-12-30: Typed service status and ordered observations
+
+Service absence and an already-marked-for-deletion result now depend on the
+actual SCM error code (1060 and 1072), not digits in a localized message.
+Other errors remain errors. Single-use plan consumption, the recovery lease,
+SCM access rights, and the query/change order are unchanged.
+
+The private scripted service checks require exact read and mutation handle
+identities, ordering, and close operations. They test refusal of changed
+state, ambiguous errors, failed observations, and unverified configuration.
+A successful deletion request or true marked-for-deletion status means SCM
+accepted or previously accepted the request, not that final removal occurred.
+The tests open no real SCM handle and change no service or registry key.
+Native Windows behaviour and release eligibility remain separate gates.
+
+## 2026-12-30: Bounded registry value enumeration
+
+An indexed Windows registry enumeration obtains metadata, then reads the value
+data. A changed name, type, size or second-call failure now aborts the whole
+read rather than returning a truncated name or a partial list. Exact duplicate
+names, invalid UTF-16 names and excessive cumulative data also fail closed.
+The cumulative raw UTF-16 name plus value-data budget is 64 MiB per enumeration;
+the existing 1 MiB per-value limit remains. This bounds the raw data retained,
+not total process memory. Named and unnamed values retain their original order.
+
+The scripted tests exercise the production decision function without opening or
+changing the Windows registry. They do not prove native API behavior, detect
+every possible concurrent edit (including equal-size data changes), or provide
+an atomic registry snapshot. Native read-only and release qualification remain
+separate requirements.
+
+
+Registry value names containing an embedded NUL are also rejected. Windows
+uses a NUL-terminated name; the supplied name must not refer to a different
+value than the one displayed for review. The default (empty) name remains
+valid. Preparation rejects invalid names before reading an actual key; the
+single-write and whole-import preflight reassert this rule before effects.
+The synthetic tests verify that a late invalid import name cannot allow an
+earlier effect through the decision function.
+
+
+For direct native API coverage, a separate test creates an entirely new private
+Windows application hive in a fresh checkout-owned directory. It passes only
+the returned process-locked handle to the readers/writers, with no HKCU/HKLM
+key path or real installed data. It checks unnamed and named raw values,
+missing values, rejected ambiguous names, exact enumeration and deletion,
+and persistence after closing/reopening read-only. A failed fixture never
+falls back to a system key. This is a test-only mechanism: no installed or
+production registry operation, privilege change, or full guest qualification
+is implied. The test must run on Windows and retain its actual results.
+
+
+The compiled and inventory single-value readers now share their bounded
+two-call logic while retaining their distinct size and raw-type policy.
+A conflicting observed type or byte count, including a smaller second
+result, refuses the read rather than being accepted as the verified state.
+The tests distinguish missing values, first/second failures and valid empty
+data. The native application-hive fixture also exercises the 32 KiB compiled
+reader limit and direct subkey enumeration. This is not an atomic snapshot.
+
+Reference: https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regloadappkeyw
+
+Reference: https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regenumvaluew
+
 ## 2026-12-08: Typed registry, service and elevation operations (migration Batch 1)
 
 The core's reg.exe, sc.exe and net.exe call sites now use typed native
@@ -612,3 +828,24 @@ poisoning, panic, helper/validation/recovery failures and stable IDs. This does 
 qualify actual antivirus removal or vendor utilities.
 
 Qualification at source `38d82c6990398c324fd02122ece9c6e256cc773e` is recorded in `coverage/reviews/security-software-refresh-admission.json`: complete matching Node/native evidence binds all 296 measured files (13 byte-identical, 283 CRLF normalizations, zero unexplained) to source hash `b01811338b06a0bf9c05e3039117c81545de4f2c38b04ac4947e3f83bac63fda`. The unchanged numeric policy passes: Rust changed-critical 22/22, touched AV 773/846 versus 760/833; JavaScript changed lines are 0/0 N/A. Nine primary gates exit 0, with 688 Node and 243 native passes (241 library, two manifest; two existing ignored). RED 101 / GREEN 0 and the initial sandbox public-entry failure remain recorded; the host full run passes that entry. Historical blanket reporting remains below-floor exit 1. Source/helper approval does not activate this candidate: independent combined-record audit, passing final-head CI and merge remain pending; no PR yet. Published beta.1 predates this fix and its notes remain historical. No fresh VM/UAC/vendor-flow or installer lifecycle qualification is claimed; final-head CI must build and verify runtime fixtures.
+
+## Explicit Cleaner scan scope (candidate, not native-qualified)
+
+The interactive Cleaner offers All supported categories (legacy default) or
+Temporary files only before an explicit scan. The latter dispatches the existing
+read-only scan engine with the single fixed internal usertemp category. It does
+not accept arbitrary paths, roots, category arrays, or new mutation authority.
+The request shape and enum are validated before invalidating an existing scan
+or starting any read. The actual observed category roster and candidates are
+bound to the active request, scan token and private review observation.
+
+Changing the scope cancels and discards the prior review and selection; it
+does not start a scan automatically. Temporary-only results explicitly state
+that other categories were not scanned and do not request/display Windows
+system-cleanup options. Existing category cleanup permissions, safety rules,
+unavailable categories, read-only preview and actual writer holds are unchanged.
+
+The native usertemp fixture can now be qualified against a proven scoped
+packaged UI, after a new exact hosted/package gate and isolated native admission.
+This source slice does not qualify the old e066 package or any native read,
+installation, cleanup, recovery, browser, accessibility or other release gate.

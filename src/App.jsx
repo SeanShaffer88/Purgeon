@@ -1,3 +1,4 @@
+import { removalOutcome } from './removal-outcome.js';
 import { optionalDialog } from './optional-dialog.jsx';
 import { tx } from './backend/i18n.js';
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -127,7 +128,7 @@ const VIEW_CHIPS = [
   ['startup', 'Startup', 'Startup programs and scheduled tasks that start with Windows (Ctrl+6)'],
   ['services', 'Services', 'Windows and application services: inspect automatic start and delayed start'],
   ['debloat', 'Debloat', 'Debloat Windows: safe, reversible tweaks that remove Windows ads, telemetry and clutter (Ctrl+5)'],
-  ['junk', 'Cleaner', 'Cleaner: temporary files, crash dumps and caches that can be cleaned (Ctrl+8)'],
+  ['junk', 'Cleaner', 'Cleaner: scan and review eligible files before any cleanup (Ctrl+8)'],
   ['disk', 'Disk Usage', 'Disk Usage: what is using the space on each drive, biggest first (Ctrl+Shift+0)'],
   ['snapshots', 'Snapshots', 'Take snapshots and compare them to see what changed (Ctrl+7)'],
   ['archive', 'Archives', 'Uninstall archive: programs removed so far, with how to get them back (Ctrl+9)'],
@@ -135,6 +136,9 @@ const VIEW_CHIPS = [
 ];
 
 // Icons for the view bar on the left (18px, drawn with the text colour).
+const PRIMARY_VIEW_IDS = ['desktop', 'store', 'junk', 'startup', 'timeline'];
+const isAdvancedView = id => VIEW_CHIPS.some(([candidate]) => candidate === id) && !PRIMARY_VIEW_IDS.includes(id);
+
 const VIEW_ICON_PATHS = {
   desktop: 'M3 4h14v10H3zM7 17h6M10 14v3',
   store: 'M4 7h12l-1 10H5zM7 7a3 3 0 0 1 6 0',
@@ -186,7 +190,7 @@ const VIEW_NOTES = {
   startup: 'Startup · turn entries off and on; nothing is deleted',
   services: 'Services · turn services off and on; nothing is deleted',
   debloat: 'Debloat · every tweak can be undone',
-  junk: 'Cleaner · tick categories, then clean; files go to the Recycle Bin',
+  junk: 'Cleaner · scan and review exact files; recovery depends on the original Recycle Bin copy',
   disk: 'Disk Usage · biggest folders and files first; nothing is changed here',
 };
 
@@ -678,6 +682,8 @@ function MenuBar({ onAction, checked = {}, right = null, controls = null, menus 
 
 export default function App() {
   const [view, setView] = useState('desktop');
+  const [advancedNavOpen, setAdvancedNavOpen] = useState(false);
+  useEffect(() => { if (isAdvancedView(view)) setAdvancedNavOpen(true); }, [view]);
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -1199,20 +1205,20 @@ const [reducedMotion, setReducedMotion] = useState(false);
     }
     setBusy({ message: tx("Backing up and removing selected items…"), canCancel: true, onCancel: () => api.invoke('items:removeCancel').catch(() => { /* Best effort: cancel signal; the operation reports its own outcome. */ }) });
     try {
-      const { results, backupId, queueRetirementUnconfirmed } = queueRevision === undefined
+      const response = queueRevision === undefined
         ? await api.invoke('items:remove', { title, items, owners })
         : await api.invoke('queue:removeLeftovers', { revision: queueRevision, items });
-      if (backupId && owners.length) api.invoke('archive:attachBackup', { keys: owners, backupId }).catch(() => { /* Best effort: bookkeeping; the reported result stands. */ });
+      const { results, note, complete, attachBackup, offerUndo } = removalOutcome(response);
+      const { backupId } = response;
+      if (attachBackup && owners.length) api.invoke('archive:attachBackup', { keys: owners, backupId }).catch(() => { /* Best effort: bookkeeping; the reported result stands. */ });
       setModal({
         type: 'results',
         title: tx("Removal Report"),
         results,
-        note: queueRetirementUnconfirmed
-          ? tx("The removal report is available, but the queue update was not confirmed. Reopen the queue and review remaining items before trying again.")
-          : tx("Recovery records were saved. Undo can restore supported changes while their backup payloads and Recycle Bin copies remain available."),
-        ...(backupId && { onUndo: () => undoRemoval(backupId) }),
+        note: tx(note),
+        ...(offerUndo && { onUndo: () => undoRemoval(backupId) }),
       });
-      return true;
+      return complete;
     } catch (e) {
       setError(e.message);
       return false;
@@ -1450,11 +1456,11 @@ const [reducedMotion, setReducedMotion] = useState(false);
     if (items.length) {
       const ok = await api.invoke('dialog:confirm', {
         confirmId: 'cleanJunk',
-        message: `Clean ${formatBytes(bytes)} of junk files?`,
-        detail: `${categories.map((c) => `• ${tx(c.label)}: ${formatBytes(c.bytes)}`).join('\n')}\n\n${items.length.toLocaleString()} items go to the Recycle Bin. Recovery is available only if Purgeon records the exact Recycle Bin copy and it remains available. Check Tools > Change History for the result.`,
+        message: `Attempt cleanup of ${items.length.toLocaleString()} selected files?`,
+        detail: `${categories.map((c) => `• ${tx(c.label)}: ${formatBytes(c.bytes)}`).join('\n')}\n\nSelected logical file size: ${formatBytes(bytes)}; actual space recovered may differ. Purgeon will attempt to move eligible files to the Recycle Bin. Recovery is available only if Purgeon records the exact Recycle Bin copy and it remains available. Check Tools > Change History for the result.`,
       });
       if (!ok) return;
-      await removeWithBackup(`Junk files (${categories.map((c) => c.label).join(', ')})`, items);
+      if (!(await removeWithBackup(`Junk files (${categories.map((c) => c.label).join(', ')})`, items))) return;
     }
     if (!system.length) return;
     // Windows' own clean-ups are permanent, so they get their own, explicit confirmation.
@@ -2840,7 +2846,7 @@ ${visible.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.version)}</td><td>$
             ) : view === 'debloat' ? (
               tx("Safe, reversible Windows tweaks. Every tweak can be undone here.")
             ) : view === 'junk' ? (
-              tx("Only safe categories — caches, dumps and temporary files Windows rebuilds.")
+              tx("Scan known folders, review exact files and exclude protected or incomplete results.")
             ) : view === 'disk' ? (
               tx("What is using the space on each drive, biggest first. Open a folder to look inside it.")
             ) : view === 'securitySoftware' ? (
@@ -2857,12 +2863,21 @@ ${visible.map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.version)}</td><td>$
         )}
       </div>
       <div className="workspace">
-      {/* The views, as icons; each one's name and shortcut is in its tooltip. */}
+      {/* Named routine destinations; specialized and higher-risk views stay one disclosure away. */}
       <nav className="view-bar-side" aria-label={t('viewsLabel')}>
-        {VIEW_CHIPS.map(([id, label, title]) => (
+        {[
+          ...PRIMARY_VIEW_IDS.map(id => VIEW_CHIPS.find(([candidate]) => candidate === id)),
+          ['advanced-toggle', 'Advanced tools', 'Show specialized and higher-risk views'],
+          ...(advancedNavOpen ? VIEW_CHIPS.filter(([id]) => isAdvancedView(id)) : []),
+        ].map(([id, label, title]) => id === 'advanced-toggle' ? (
+          <button key={id} type="button" className="view-chip advanced-nav-toggle" onClick={() => setAdvancedNavOpen(open => !open)} aria-expanded={advancedNavOpen} title={tx(title)}>
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path fill="none" stroke="currentColor" strokeWidth="1.5" d="M3 7h14M3 13h14M7 3v8M13 9v8" /></svg>
+            <span className="view-chip-label">{tx(label)}</span>
+          </button>
+        ) : (
           <button key={id} className={`view-chip ${view === id ? 'on' : ''}`} onClick={() => (VIEWS[id].button ? toggleView(id) : setView(id))} aria-pressed={view === id} title={`${tx(label)}: ${title}`}>
             <ViewIcon id={id} />
-            <span className="sr-only">{({ desktop: t('viewPrograms'), store: t('viewApps'), monitored: t('viewMonitored'), startup: t('viewStartup'), services: t('viewServices'), debloat: t('viewDebloat'), junk: t('viewJunk'), snapshots: t('viewSnapshots'), timeline: t('viewTimeline'), archive: t('viewArchive') })[id] || label}</span>
+            <span className="view-chip-label">{({ desktop: t('viewPrograms'), store: t('viewApps'), monitored: t('viewMonitored'), startup: t('viewStartup'), services: t('viewServices'), debloat: t('viewDebloat'), junk: t('viewJunk'), snapshots: t('viewSnapshots'), timeline: t('viewTimeline'), archive: t('viewArchive') })[id] || label}</span>
           </button>
         ))}
       </nav>

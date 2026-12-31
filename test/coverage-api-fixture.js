@@ -65,6 +65,7 @@ export async function createCoverageApiFixture() {
       if (script.includes('$records = @()') && script.includes('$Recycle.Bin') && input) {
         const paths = JSON.parse(input);
         const records = paths.flatMap(path => (recycleIds.get(path) || []).map(id => ({ path, id })));
+        if (control.recycleListing) return control.recycleListing(paths, records);
         return JSON.stringify({ complete: true, records });
       }
       // Verification reads the virtual bin; it never restores anything.

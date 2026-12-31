@@ -316,7 +316,8 @@ export function scan(now = Date.now(), options = {}) {
       const policyAtFinish = readReviewPolicy();
       const entries = complete.flatMap(c => c.items.map(i => [ordinaryPath(i.path), { ...i, categoryId: c.id }]));
       const items = new Map(entries);
-      current = { scanId, items, reviewPolicy: reviewPolicyAtStart !== null && reviewPolicyAtStart === policyAtFinish && items.size === entries.length ? policyAtFinish : null };
+      current = { scanId, items, categoryIds: Object.freeze(categories.map(c => c.id)),
+        reviewPolicy: reviewPolicyAtStart !== null && reviewPolicyAtStart === policyAtFinish && items.size === entries.length ? policyAtFinish : null };
     }
     return result;
   };
@@ -341,7 +342,7 @@ export function captureCleanerReview(scanId) {
     if (!rule || rule.id !== item.categoryId || (rule.minAge && Date.now() - item.newest < rule.minAge)) { observed.reviewPolicy = null; throw new Error('Cleaner review rules changed'); }
     candidates.push(Object.freeze({ categoryId: rule.id, path: item.path, bytes: item.bytes, newest: item.newest }));
   }
-  return Object.freeze({ scanId, ruleProjection: observed.reviewPolicy, exclusionProjection: '{"schema":1,"customExclusions":false}',
+  return Object.freeze({ scanId, categoryIds: observed.categoryIds, ruleProjection: observed.reviewPolicy, exclusionProjection: '{"schema":1,"customExclusions":false}',
     candidates: Object.freeze(candidates), isCurrent });
 }
 

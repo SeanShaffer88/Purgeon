@@ -145,6 +145,9 @@ pub(crate) fn pin_existing_parent(target: &Path) -> Result<impl Sized, String> {
 }
 impl Parent {
     fn open(target: &Path) -> Result<Self, String> {
+        Self::open_with_creation(target, true)
+    }
+    fn open_with_creation(target: &Path, create: bool) -> Result<Self, String> {
         let path = target
             .parent()
             .ok_or("Atomic destination has no parent")?
@@ -153,6 +156,9 @@ impl Parent {
         let ancestors: Vec<_> = path.ancestors().map(Path::to_path_buf).collect();
         for ancestor in ancestors.into_iter().rev() {
             if !ancestor.exists() {
+                if !create {
+                    return Err("Registry backup folder is unavailable".into());
+                }
                 // Earlier ancestors remain pinned without delete sharing.
                 fs::create_dir(&ancestor).map_err(|e| e.to_string())?;
             }
@@ -172,6 +178,22 @@ impl Parent {
             verify(file, path, true)?;
         }
         Ok(())
+    }
+    fn identities(&self) -> Result<Vec<(u32, u64)>, String> {
+        self.recheck()?;
+        self.handles
+            .iter()
+            .map(|(_, file)| {
+                let mut info: Information = unsafe { std::mem::zeroed() };
+                if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                    return Err(last_error());
+                }
+                Ok((
+                    info.volume,
+                    (u64::from(info.index_high) << 32) | u64::from(info.index_low),
+                ))
+            })
+            .collect()
     }
 }
 fn canonical_target(path: &Path) -> Result<PathBuf, String> {
@@ -215,8 +237,29 @@ fn destination_check(target: &Path) -> Result<(), String> {
     }
 }
 fn rename(file: &File, parent: &Parent, target: &Path) -> Result<(), String> {
+    rename_with_policy(file, parent, target, true)
+}
+
+fn require_new_destination(target: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(target) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+        Ok(_) => Err("Registry backup destination already exists; choose a new file".into()),
+    }
+}
+
+fn rename_with_policy(
+    file: &File,
+    parent: &Parent,
+    target: &Path,
+    replace: bool,
+) -> Result<(), String> {
     parent.recheck()?;
-    destination_check(target)?;
+    if replace {
+        destination_check(target)?;
+    } else {
+        require_new_destination(target)?;
+    }
     let canonical = canonical_target(target)?;
     let name: Vec<u16> = canonical.as_os_str().encode_wide().collect();
     if name.contains(&0) {
@@ -239,7 +282,7 @@ fn rename(file: &File, parent: &Parent, target: &Path) -> Result<(), String> {
     let mut buffer = vec![0u64; length.div_ceil(8)];
     let info = buffer.as_mut_ptr().cast::<RenameInformation>();
     unsafe {
-        (*info).replace = 1;
+        (*info).replace = u8::from(replace);
         (*info).root = std::ptr::null_mut();
         (*info).length = name_bytes;
         std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).name.as_mut_ptr(), name.len());
@@ -313,7 +356,21 @@ pub fn write_stream<T>(
     let target = Path::new(target);
     canonical_target(target)?;
     let parent = Parent::open(target)?;
-    destination_check(target)?;
+    write_stream_pinned(target, &parent, true, writer)
+}
+
+fn write_stream_pinned<T>(
+    target: &Path,
+    parent: &Parent,
+    replace: bool,
+    writer: impl FnOnce(&mut File) -> Result<T, String>,
+) -> Result<T, String> {
+    parent.recheck()?;
+    if replace {
+        destination_check(target)?;
+    } else {
+        require_new_destination(target)?;
+    }
     let temporary = parent
         .path
         .join(format!(".purgeon-{}.tmp", crate::broker::random_id()?));
@@ -323,7 +380,7 @@ pub fn write_stream<T>(
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .access_mode(0x40000000 | READ_ATTRIBUTES | DELETE)
+        .access_mode(0x40000000 | READ_ATTRIBUTES | DELETE | if replace { 0 } else { 0x80000000 })
         .share_mode(0)
         .custom_flags(OPEN_REPARSE)
         .open(&temporary)
@@ -340,11 +397,11 @@ pub fn write_stream<T>(
         stage.file.sync_all().map_err(|e| e.to_string())?;
         #[cfg(test)]
         injected_failure("commit")?;
-        rename(&stage.file, &parent, target)?;
+        rename_with_policy(&stage.file, parent, target, replace)?;
         // The syscall already committed. A later verification error must never
         // delete the committed destination through the cleanup guard.
         stage.committed = true;
-        verify_committed(&stage.file, &parent, target)?;
+        verify_committed(&stage.file, parent, target)?;
         Ok(value)
     })()
 }
@@ -385,6 +442,83 @@ pub fn commit_staged(source: &str, target: &str) -> Result<(), String> {
     file.sync_all().map_err(|e| e.to_string())?;
     rename(&file, &parent, target)?;
     verify_committed(&file, &parent, target)
+}
+
+/// Registry backups must be new, ordinary files under the application data
+/// root. Capture directory identities at prepare, then reopen and compare
+/// every ancestor before committing a verified sibling stage. Do not retain
+/// directory locks in abandoned/expired plans.
+pub(crate) struct RegistryExportDestination {
+    path: PathBuf,
+    data_root: PathBuf,
+    ancestor_ids: Vec<(u32, u64)>,
+}
+
+impl RegistryExportDestination {
+    pub(crate) fn selected(path: PathBuf, data_root: &Path) -> Result<Self, String> {
+        let name = path.to_str().ok_or("Invalid registry backup destination")?;
+        crate::security::checked_path(name)?;
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("reg"))
+        {
+            return Err("Registry files must use the .reg extension".into());
+        }
+        let parent = Self::checked_parent(&path, data_root)?;
+        require_new_destination(&path)?;
+        let ancestor_ids = parent.identities()?;
+        Ok(Self {
+            path,
+            data_root: data_root.to_path_buf(),
+            ancestor_ids,
+        })
+    }
+
+    fn checked_parent(path: &Path, data_root: &Path) -> Result<Parent, String> {
+        let parent = Parent::open_with_creation(path, false)?;
+        parent.recheck()?;
+        let canonical_parent = fs::canonicalize(&parent.path).map_err(|e| e.to_string())?;
+        let canonical_root = fs::canonicalize(data_root).map_err(|e| e.to_string())?;
+        let parent_name = canonical_parent
+            .to_str()
+            .ok_or("Invalid registry backup folder")?
+            .to_lowercase();
+        let root_name = canonical_root
+            .to_str()
+            .ok_or("Invalid application data folder")?
+            .trim_end_matches('\\')
+            .to_lowercase();
+        if parent_name != root_name && !parent_name.starts_with(&(root_name + "\\")) {
+            return Err("Registry files must stay inside the Purgeon data folder".into());
+        }
+        Ok(parent)
+    }
+
+    pub(crate) fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let parent = Self::checked_parent(&self.path, &self.data_root)?;
+        if parent.identities()? != self.ancestor_ids {
+            return Err("Registry backup folder changed after preparation".into());
+        }
+        write_stream_pinned(&self.path, &parent, false, |file| {
+            file.write_all(bytes).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            if file.metadata().map_err(|e| e.to_string())?.len() != bytes.len() as u64 {
+                return Err("Registry backup length changed before commit".into());
+            }
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            let mut buffer = vec![0u8; 64 * 1024];
+            for chunk in bytes.chunks(buffer.len()) {
+                file.read_exact(&mut buffer[..chunk.len()])
+                    .map_err(|e| e.to_string())?;
+                if buffer[..chunk.len()] != *chunk {
+                    return Err("Registry backup data changed before commit".into());
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Native save-picker authority for one create-only EVTX delivery. The caller
@@ -544,6 +678,81 @@ mod tests {
         drop(bad);
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn registry_backup_never_overwrites_and_retains_existing_parent() {
+        let root = scratch();
+        let folder = root.join("backups");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("proof.reg");
+        let target = RegistryExportDestination::selected(file.clone(), &root).unwrap();
+        assert!(!file.exists());
+        // Preparing a backup must not leave directories locked when the plan
+        // is abandoned. Replacing one after prepare must still refuse delivery.
+        let moved = root.join("moved");
+        fs::rename(&folder, &moved).unwrap();
+        fs::create_dir(&folder).unwrap();
+        assert!(target
+            .write_bytes(b"must not be delivered")
+            .unwrap_err()
+            .contains("changed"));
+        assert!(!file.exists());
+        assert!(!moved.join("proof.reg").exists());
+        fs::remove_dir(&folder).unwrap();
+        fs::rename(&moved, &folder).unwrap();
+        fs::write(&file, b"existing bytes").unwrap();
+        assert!(target.write_bytes(b"replacement").is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"existing bytes");
+        assert!(RegistryExportDestination::selected(file.clone(), &root).is_err());
+        assert!(RegistryExportDestination::selected(root.join("bad.txt"), &root).is_err());
+        assert!(RegistryExportDestination::selected(root.join("missing\\new.reg"), &root).is_err());
+        assert!(!root.join("missing").exists());
+        assert!(RegistryExportDestination::selected(root.join("outside.reg"), &folder).is_err());
+        let good = folder.join("fresh.reg");
+        let target_good = RegistryExportDestination::selected(good.clone(), &root).unwrap();
+        let bytes = vec![0x5a; 65537];
+        for phase in ["create", "flush", "commit"] {
+            FAIL_STAGE.with(|stage| stage.set(Some(phase)));
+            assert!(target_good.write_bytes(&bytes).is_err());
+            assert!(!good.exists());
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        }
+        target_good.write_bytes(&bytes).unwrap();
+        assert_eq!(fs::read(&good).unwrap(), bytes);
+        assert!(target_good.write_bytes(b"again").is_err());
+
+        // A destination may also appear while the sibling stage is written.
+        let late = folder.join("late.reg");
+        let parent = Parent::open_with_creation(&late, false).unwrap();
+        assert!(write_stream_pinned(&late, &parent, false, |stage| {
+            stage.write_all(b"candidate").map_err(|e| e.to_string())?;
+            fs::write(&late, b"late existing bytes").map_err(|e| e.to_string())
+        })
+        .is_err());
+        assert_eq!(fs::read(&late).unwrap(), b"late existing bytes");
+        drop(parent);
+        fs::remove_file(late).unwrap();
+
+        // A post-rename verification failure is reported as a failure, but
+        // must not remove the already committed recovery evidence.
+        let uncertain = folder.join("uncertain.reg");
+        let target_uncertain =
+            RegistryExportDestination::selected(uncertain.clone(), &root).unwrap();
+        FAIL_STAGE.with(|stage| stage.set(Some("postverify")));
+        assert!(target_uncertain
+            .write_bytes(&bytes)
+            .unwrap_err()
+            .contains("committed"));
+        assert_eq!(fs::read(&uncertain).unwrap(), bytes);
+        fs::remove_file(uncertain).unwrap();
+
+        drop(target_good);
+        drop(target);
+        fs::remove_file(file).unwrap();
+        fs::remove_file(good).unwrap();
+        fs::remove_dir(folder).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
     fn scratch() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "purgeon-atomic-{}",

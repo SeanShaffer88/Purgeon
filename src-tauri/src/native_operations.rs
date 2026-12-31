@@ -2212,6 +2212,73 @@ mod tests {
         assert!(final_record.artifact.is_none());
     }
     #[test]
+    fn post_capture_drift_or_read_failure_keeps_evidence_and_refuses_delivery() {
+        for unreadable in [false, true] {
+            let mut changed = config();
+            changed.properties[0] = logs::Property::Boolean(false);
+            let observed = if unreadable {
+                Err("injected configuration observation failure".into())
+            } else {
+                Ok(changed)
+            };
+            let mut fake = FakeExecutor {
+                configs: VecDeque::from([Ok(config()), Ok(config()), observed]),
+                ..FakeExecutor::default()
+            };
+            let error = perform(
+                &envelope(ResolvedOperation::Export),
+                &mut fake,
+                || Ok(()),
+                |_| panic!("uncertain capture must not deliver"),
+            )
+            .unwrap_err();
+            assert!(error.contains("configuration changed or became unreadable after capture"));
+            assert!(matches!(fake.records[0].state, JournalState::Intent));
+            let retained = fake.records.last().unwrap();
+            assert!(matches!(retained.state, JournalState::Uncertain));
+            assert_eq!(retained.artifact, Some(artifact()));
+            assert!(retained
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("configuration changed"));
+            assert!(!fake.calls.iter().any(|call| call == "persist:Verified"));
+        }
+    }
+
+    #[test]
+    fn post_enable_readback_mismatch_retains_uncertain_result_not_success() {
+        let mut fake = FakeExecutor {
+            configs: VecDeque::from([Ok(config()), Ok(config()), Ok(config())]),
+            ..FakeExecutor::default()
+        };
+        let error = perform(
+            &envelope(ResolvedOperation::SetEnabled { enabled: false }),
+            &mut fake,
+            || Ok(()),
+            |_| panic!("enable change does not deliver a file"),
+        )
+        .unwrap_err();
+        assert!(error.contains("does not match the requested enabled state"));
+        assert_eq!(
+            fake.calls
+                .iter()
+                .filter(|call| *call == "setEnabled")
+                .count(),
+            1
+        );
+        assert!(matches!(fake.records[0].state, JournalState::Intent));
+        let retained = fake.records.last().unwrap();
+        assert!(matches!(retained.state, JournalState::Uncertain));
+        assert!(retained
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("requested enabled state"));
+        assert!(!fake.calls.iter().any(|call| call == "persist:Verified"));
+    }
+
+    #[test]
     fn exports_distinguish_capture_delivery_and_delivery_failure() {
         let request = envelope(ResolvedOperation::Export);
         let mut fake = FakeExecutor::default();

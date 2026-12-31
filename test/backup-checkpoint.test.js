@@ -90,6 +90,9 @@ test('failed file completion checkpoint stops before the next item and retains u
   assert.equal(result.interrupted, true);
   assert.equal(result.recoveryRequired, true);
   assert.equal(result.results[0].ok, false);
+  assert.equal(result.results[0].uncertain, true);
+  assert.equal(result.results[0].outcome, 'uncertain');
+  assert.equal(result.cancelled, false);
   assert.match(result.results[0].detail, /recovery|checkpoint/i);
   assert.match(result.results[1].detail, /Left in place/);
   assert.equal(f.manifestWrites(), 3, 'failed checkpoint is not retried or sealed');
@@ -142,6 +145,8 @@ test('failed junk completion checkpoint halts later junk even when every subsequ
   assert.equal(f.calls.filter(([kind]) => kind === 'trash').length, 1);
   assert.equal(result.interrupted, true);
   assert.equal(result.recoveryRequired, true);
+  assert.equal(result.results[0].outcome, 'uncertain');
+  assert.equal(result.cancelled, false);
   assert.equal(f.manifestWrites(), 3);
   assertRetained(f);
 });
@@ -229,5 +234,24 @@ test('normal success seals a backup and cancellation still seals only confirmed 
     assert.equal(f.manifest().complete, true);
     assert.equal(f.manifest().entries.length, cancel ? 1 : 2);
     assert.equal([...f.files.keys()].some((path) => path.endsWith('pending.json')), false);
+  }
+});
+
+
+test('provider rejection after intent is uncertain, halts the next item, and is not user cancellation', async () => {
+  for (const kind of ['file','junk']) {
+    const f = await fixture();
+    const first = item('first', kind), second = item('second', kind);
+    const result = await f.run([first, second], { trashItem: async path => {
+      f.calls.push(['trash', path]); throw Error('synthetic provider returned no confirmed outcome');
+    } });
+    assert.equal(result.interrupted, true);
+    assert.equal(result.recoveryRequired, true);
+    assert.equal(result.cancelled, false);
+    assert.equal(result.summary.uncertain, 1);
+    assert.equal(result.results[0].outcome, 'uncertain');
+    assert.match(result.results[1].detail, /earlier removal outcome needs review/);
+    assert.deepEqual(f.calls.filter(([kind]) => kind === 'trash'), [['trash',first.path]]);
+    assertRetained(f);
   }
 });
