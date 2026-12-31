@@ -107,3 +107,77 @@ test('old interactive scan cancel cannot invalidate newer uniquely requested rev
   const review = await __handlers['junk:reviewPrepare']({ ...next, reviewRequestId: 'fresh', selectedIds: [issued.rows[0].id] });
   assert.equal(review.reviewOnly, true);
 });
+
+test('explicit temporary-only scan reads exactly the fixed local Temp root and binds review membership', async () => {
+  const roots = [];
+  host('C:\\Fixture\\Local', root => {
+    roots.push(root);
+    assert.equal(root, temp);
+    return [{ path: temp + '\\keep.tmp', bytes: 42, newest: leaf.newest, dir: false }];
+  });
+  const requestId = 'temp-only';
+  const cats = await __handlers['junk:scan']({ requestId, scope: 'usertemp' });
+  assert.deepEqual(roots, [temp]);
+  assert.deepEqual(cats.map(c => c.id), ['usertemp']);
+  assert.equal(cats[0].status, 'complete');
+  const context = { requestId, scanId: cats[0].scanId, sessionId: 'temp-only-review' };
+  const capture = captureCleanerReview(context.scanId);
+  assert.deepEqual(capture.categoryIds, ['usertemp']);
+  const inv = await __handlers['junk:reviewInventory'](context);
+  assert.deepEqual(inv.rows.map(row => row.categoryId), ['usertemp']);
+  assert.equal(inv.rows[0].path, temp + '\\keep.tmp');
+  const review = await __handlers['junk:reviewPrepare']({ ...context, reviewRequestId: 'scope-attempt', selectedIds: [inv.rows[0].id] });
+  assert.equal(review.reviewOnly, true);
+  assert.equal(__handlers['junk:reviewAcknowledge']({ ...context, reviewRequestId: 'scope-attempt', token: review.token, reviewDigest: review.reviewDigest }).executionAuthorized, false);
+});
+
+test('invalid scope or extra root is refused before reading, canceling or invalidating current review', async () => {
+  const roots = [];
+  host('C:\\Fixture\\Local', root => {
+    roots.push(root);
+    return [{ path: temp + '\\keep.tmp', bytes: 42, newest: leaf.newest, dir: false }];
+  });
+  const requestId = 'valid-before-invalid';
+  const cats = await __handlers['junk:scan']({ requestId, scope: 'usertemp' });
+  const context = { requestId, scanId: cats[0].scanId, sessionId: 'valid-inventory' };
+  const inv = await __handlers['junk:reviewInventory'](context);
+  for (const bad of [
+    { requestId: 'bad', scope: 'unknown' }, { requestId: 'bad', scope: ['usertemp'] },
+    { requestId: 'bad', scope: null }, { requestId: 'bad', scope: true },
+    { requestId: 'bad', scope: 'usertemp', roots: ['C:\\Other'] },
+    { requestId: 'bad', scope: 'usertemp', categoryIds: ['dumps'] },
+    { requestId: 'bad', scope: 'usertemp', path: 'C:\\Other' },
+    { requestId: 'bad request', scope: 'usertemp' }, null, []
+  ]) await assert.rejects(__handlers['junk:scan'](bad), /Invalid Cleaner scan request/);
+  assert.deepEqual(roots, [temp]);
+  const review = await __handlers['junk:reviewPrepare']({ ...context, reviewRequestId: 'still-current', selectedIds: [inv.rows[0].id] });
+  assert.equal(review.reviewOnly, true);
+});
+
+test('legacy all scan and explicit all retain same roots; scope change invalidates old review and cancel cannot revive it', async () => {
+  const missing = { status: 'missing', reason: 'missingRoot', visited: 0, entries: [] };
+  const reads = [];
+  host('C:\\Fixture\\Local', root => {
+    reads.push(root);
+    return root === temp ? [{ path: temp + '\\keep.tmp', bytes: 42, newest: leaf.newest, dir: false }] : missing;
+  });
+  const legacy = await __handlers['junk:scan']({ requestId: 'compat-default' });
+  const legacyRoots = reads.splice(0);
+  assert.ok(legacyRoots.length > 1);
+  assert.ok(legacy.some(c => c.id === 'dumps'));
+  const all = await __handlers['junk:scan']({ requestId: 'compat-all', scope: 'all' });
+  assert.deepEqual(reads.splice(0), legacyRoots);
+  assert.deepEqual(all.map(c => c.id), legacy.map(c => c.id));
+  const old = { requestId: 'compat-all', scanId: all.find(c => c.id === 'usertemp').scanId, sessionId: 'old-all-review' };
+  const issued = await __handlers['junk:reviewInventory'](old);
+  const tempOnly = await __handlers['junk:scan']({ requestId: 'new-temp', scope: 'usertemp' });
+  assert.deepEqual(reads, [temp]);
+  await assert.rejects(__handlers['junk:reviewPrepare']({ ...old, reviewRequestId: 'stale-all', selectedIds: [issued.rows[0].id] }), /stale/);
+  assert.equal(await __handlers['junk:scanCancel']({ requestId: 'compat-all' }), false);
+  const next = { requestId: 'new-temp', scanId: tempOnly[0].scanId, sessionId: 'new-temp-review' };
+  const opening = __handlers['junk:reviewInventory'](next);
+  // The backend scanner already finished; native cancel returns false, but the interactive generation is retired.
+  assert.equal(await __handlers['junk:scanCancel']({ requestId: 'new-temp' }), false);
+  await assert.rejects(opening, /stale/);
+  await assert.rejects(__handlers['junk:reviewInventory'](next), /stale/);
+});

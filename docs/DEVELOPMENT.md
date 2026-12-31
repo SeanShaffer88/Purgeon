@@ -828,3 +828,24 @@ poisoning, panic, helper/validation/recovery failures and stable IDs. This does 
 qualify actual antivirus removal or vendor utilities.
 
 Qualification at source `38d82c6990398c324fd02122ece9c6e256cc773e` is recorded in `coverage/reviews/security-software-refresh-admission.json`: complete matching Node/native evidence binds all 296 measured files (13 byte-identical, 283 CRLF normalizations, zero unexplained) to source hash `b01811338b06a0bf9c05e3039117c81545de4f2c38b04ac4947e3f83bac63fda`. The unchanged numeric policy passes: Rust changed-critical 22/22, touched AV 773/846 versus 760/833; JavaScript changed lines are 0/0 N/A. Nine primary gates exit 0, with 688 Node and 243 native passes (241 library, two manifest; two existing ignored). RED 101 / GREEN 0 and the initial sandbox public-entry failure remain recorded; the host full run passes that entry. Historical blanket reporting remains below-floor exit 1. Source/helper approval does not activate this candidate: independent combined-record audit, passing final-head CI and merge remain pending; no PR yet. Published beta.1 predates this fix and its notes remain historical. No fresh VM/UAC/vendor-flow or installer lifecycle qualification is claimed; final-head CI must build and verify runtime fixtures.
+
+## Explicit Cleaner scan scope (candidate, not native-qualified)
+
+The interactive Cleaner offers All supported categories (legacy default) or
+Temporary files only before an explicit scan. The latter dispatches the existing
+read-only scan engine with the single fixed internal usertemp category. It does
+not accept arbitrary paths, roots, category arrays, or new mutation authority.
+The request shape and enum are validated before invalidating an existing scan
+or starting any read. The actual observed category roster and candidates are
+bound to the active request, scan token and private review observation.
+
+Changing the scope cancels and discards the prior review and selection; it
+does not start a scan automatically. Temporary-only results explicitly state
+that other categories were not scanned and do not request/display Windows
+system-cleanup options. Existing category cleanup permissions, safety rules,
+unavailable categories, read-only preview and actual writer holds are unchanged.
+
+The native usertemp fixture can now be qualified against a proven scoped
+packaged UI, after a new exact hosted/package gate and isolated native admission.
+This source slice does not qualify the old e066 package or any native read,
+installation, cleanup, recovery, browser, accessibility or other release gate.

@@ -13,7 +13,7 @@ export { formatBytes };
 const api = window.api;
 const categoryStatusText = { complete: 'Completed', missing: 'Folder not found', partial: 'Incomplete scan', failed: 'Scan failed', unavailable: 'Unavailable', canceled: 'Cancelled' };
 const categoryCountText = { complete: '{p0} completed', missing: '{p0} missing', partial: '{p0} incomplete', failed: '{p0} failed', unavailable: '{p0} unavailable', canceled: '{p0} cancelled' };
-export function CleanerReviewPreviewDialog({ categories, state, onClose }) {
+export function CleanerReviewPreviewDialog({ categories, state, onClose, scanScope = "all" }) {
   const counts = Object.fromEntries(Object.keys(categoryCountText).map(key => [key, 0]));
   for (const category of categories) counts[reviewCategoryStatus(category)]++;
   const summary = Object.keys(counts).filter(key => counts[key]).map(key => tx(categoryCountText[key], { p0: counts[key] })).join(' · ');
@@ -28,6 +28,7 @@ export function CleanerReviewPreviewDialog({ categories, state, onClose }) {
   );
   return (
     <Dialog title={tx('Cleaner review preview')} width={760} onClose={onClose} buttons={<button type="button" className="primary" data-safe-default onClick={onClose}>{tx('Close review preview')}</button>}>
+      <p>{tx("Scan scope")}: {scanScope === "usertemp" ? tx("Temporary files only") : tx("All supported categories")}</p>
       {state.phase !== 'ready' && categoryStatus}
       {state.phase === 'loading' && <p role="status">{tx('Preparing the review-only file inventory.')}</p>}
       {state.phase === 'failed' && <p role="alert">{tx('Could not open the current review. Close this preview and scan again. Nothing was cleaned.')}</p>}
@@ -47,6 +48,7 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
   const [system, setSystem] = useState(null);
   const [chosenSys, setChosenSys] = useState(new Set());
   const [scanRun, setScanRun] = useState(0);
+  const [scanScope, setScanScope] = useState('all');
   const [scanCancelled, setScanCancelled] = useState(false);
   const [scanError, setScanError] = useState(false);
   const activeRun = useRef(null);
@@ -87,7 +89,7 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
   useEffect(() => {
     if (scanRun === 0) return;
     closeReview();
-    const run = { requestId: crypto.randomUUID(), canceled: false };
+    const run = { requestId: crypto.randomUUID(), scope: scanScope, canceled: false };
     activeRun.current = run;
     const live = () => activeRun.current === run && !run.canceled;
     setScanCancelled(false);
@@ -98,7 +100,7 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
     setChosenSys(new Set());
     setOpen(null);
     setLegacyOpen(false);
-    api.invoke('junk:scan', { requestId: run.requestId })
+    api.invoke('junk:scan', { requestId: run.requestId, scope: run.scope })
       .then((c) => {
         if (!live()) return;
         setCats(c);
@@ -111,16 +113,20 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
         setScanError(true);
         setCats([]);
       });
-    api.invoke('junk:scanSystem')
-      .then(c => { if (live()) setSystem(c); })
-      .catch(() => { if (live()) setSystem([]); });
+    if (run.scope === 'all') {
+      api.invoke('junk:scanSystem')
+        .then(c => { if (live()) setSystem(c); })
+        .catch(() => { if (live()) setSystem([]); });
+    } else setSystem([]);
     return () => {
       if (activeRun.current === run) discardReviewSession();
-      run.canceled = true;
-      api.invoke('junk:scanCancel', { requestId: run.requestId }).catch(() => {});
+      if (!run.canceled) {
+        run.canceled = true;
+        api.invoke('junk:scanCancel', { requestId: run.requestId }).catch(() => {});
+      }
       if (activeRun.current === run) activeRun.current = null;
     };
-  }, [scanRun]);
+  }, [scanRun, scanScope]);
 
   const cancelScan = () => {
     closeReview();
@@ -135,6 +141,27 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
     setChosen(new Set());
     setChosenSys(new Set());
   };
+  const chooseScope = scope => {
+    if (!['all', 'usertemp'].includes(scope) || scope === scanScope) return;
+    // Changing scope invalidates the prior review and selection. It never scans
+    // until the user explicitly starts again.
+    cancelScan();
+    setScanRun(0);
+    setScanCancelled(false);
+    setScanError(false);
+    setScanScope(scope);
+    setCats(null);
+    setSystem(null);
+    setOpen(null);
+    setLegacyOpen(false);
+  };
+  const scopeLabel = scanScope === 'usertemp' ? tx('Temporary files only') : tx('All supported categories');
+  const scopeControl = (
+    <label>{tx('Scan scope')} <select value={scanScope} onChange={event => chooseScope(event.target.value)}>
+      <option value="all">{tx('All supported categories')}</option>
+      <option value="usertemp">{tx('Temporary files only')}</option>
+    </select></label>
+  );
   const picked = (cats || []).filter((c) => chosen.has(c.id) && categoryPresentation(c, admin).available);
   const total = picked.reduce((n, c) => n + c.bytes, 0);
   const count = picked.reduce((n, c) => n + c.items.length, 0);
@@ -166,23 +193,26 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
   if (scanError) return (
     <div className="list-empty-actionable">
       <div>{tx("Cleaner scan failed. Nothing was cleaned.")}</div>
+      {scopeControl}
       <button className="btn" onClick={() => setScanRun(n => n + 1)}>{tx("Scan Again")}</button>
     </div>
   );  if (scanCancelled) return (
     <div className="list-empty-actionable">
       <div>{tx("Scan cancelled — nothing was cleaned.")}</div>
+      {scopeControl}
       <button className="btn" onClick={() => setScanRun((n) => n + 1)}>{tx("Scan Again")}</button>
     </div>
   );
   if (scanRun === 0 && !scanCancelled) return (
     <div className="list-empty-actionable">
       <div>{tx("Nothing is scanned until you start it. The scan only reads the known junk folders; existing cleanup actions still ask for confirmation.")}</div>
+      {scopeControl}
       <button className="btn" onClick={() => setScanRun((n) => n + 1)}>{tx("Scan for junk files")}</button>
     </div>
   );
   if (!cats) return (
     <div className="list-empty-actionable">
-      <div>{tx("Scanning temporary files, crash dumps and caches…")}</div>
+      <div>{scanScope === "usertemp" ? tx("Scanning temporary files only.") : tx("Scanning temporary files, crash dumps and caches…")}</div>
       <button className="btn" onClick={cancelScan}>{tx("Cancel Scan")}</button>
     </div>
   );
@@ -191,6 +221,8 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
     <div className="cleaner-workspace">
       <header className="cleaner-heading">
         <h2>{tx('Review cleanup')}</h2>
+        <p>{tx('Scan scope')}: {scopeLabel}</p>
+        {scanScope === 'usertemp' && <p>{tx('Other categories were not scanned.')}</p>}
         <p role="status">{workspace.incompleteCount ? tx('Scan incomplete; unverified categories are excluded.') : tx('Scan finished; review results before any cleanup.')}</p>
         <div className="cleaner-metrics" aria-label={tx('Scan summary')}>
           <span><b>{workspace.reviewableCount}</b> {tx('ready for file review')}</span>
@@ -201,6 +233,7 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
       <div className="cleaner-body">
         <section aria-label={tx('Cleanup categories')} className="cleaner-table-region">
           <div className="cleaner-tools">
+            {scopeControl}
             <button className="btn" onClick={() => setScanRun(n => n + 1)}>{tx("Scan Again")}</button>
             <button type="button" className="btn primary" disabled={!workspace.reviewableCount || !!reviewState} onClick={openReview}>{tx('Review files (preview)')}</button>
           </div>
@@ -235,7 +268,7 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
         <span>{tx('Logical file sizes are not guaranteed reclaimed space.')}</span>
         <span>{tx('Review files opens a separate exact-file list. Nothing is selected automatically.')}</span>
       </footer>
-      {reviewState && <CleanerReviewPreviewDialog categories={cats || []} state={reviewState} onClose={closeReview} />}
+      {reviewState && <CleanerReviewPreviewDialog categories={cats || []} state={reviewState} onClose={closeReview} scanScope={scanScope} />}
       <details className="cleaner-advanced" open={legacyOpen} onToggle={event => {
         const expanded = event.currentTarget.open;
         setLegacyOpen(expanded);
@@ -258,7 +291,7 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
             {sysPicked.length ? tx(" + {p0} Windows clean-up{p1}", { p0: sysPicked.length, p1: sysPicked.length === 1 ? '' : 's' }) : ''}
           </button>
         </section>
-      <section className="tweak-group">
+      {scanScope === "all" && <section className="tweak-group">
         <div className="tweak-group-head">
           <span>{tx("Windows clean-up · permanent")}</span>
           <span className="muted">{tx("done by Windows itself; cannot be undone")}</span>
@@ -292,7 +325,7 @@ export function JunkView({ filter, admin, onError, onStatus, onClean }) {
             </label>
           );
         })}
-      </section>
+      </section>}
       </details>
       <p className="footnote junk-note">{tx("Recovery requires the exact Recycle Bin copy to remain available. Review Change History before emptying it. No whole folders or protected browser data are eligible.")}</p>
     </div>

@@ -29,6 +29,7 @@ const markup = (Component, props) => renderToStaticMarkup(React.createElement(Co
 test('actual Cleaner initial render offers scan but no auto scan, review or cleanup controls', () => {
   const html = markup(module.exports.JunkView, { filter: '', admin: false, onError: noop, onStatus: noop, onClean: noop });
   assert.match(html, /Nothing is scanned until you start it/); assert.match(html, /Scan for junk files/);
+  assert.match(html, /Scan scope/); assert.match(html, /All supported categories/); assert.match(html, /Temporary files only/);
   assert.doesNotMatch(html, /Review files \(preview\)|Clean Selected|Review-only panel seam/);
 });
 test('actual integrated review dialog retains unavailable/incomplete/missing/failed/canceled category states and explicit close', () => {
@@ -38,6 +39,8 @@ test('actual integrated review dialog retains unavailable/incomplete/missing/fai
   for (const label of ['Missing: Folder not found', 'Partial: Incomplete scan', 'Blocked: Unavailable', 'Failed: Scan failed', 'Stopped: Cancelled']) assert.ok(ready.includes(label), label);
   assert.match(ready, /Completed: Completed/); assert.match(ready, /<details><summary tabindex="0"/); assert.doesNotMatch(ready, /<details[^>]*open/); assert.match(ready, /1 completed · 1 missing · 1 incomplete · 1 failed · 1 unavailable · 1 cancelled/); assert.match(ready, /Review-only panel seam/);
   assert.match(ready, /data-safe-default="true">Close review preview/); assert.doesNotMatch(ready, /<button[^>]*>(?:Clean|Remove|Delete)/);
+  const scoped = markup(module.exports.CleanerReviewPreviewDialog, { ...props, scanScope: 'usertemp', state: { phase: 'ready', controller: {} } });
+  assert.match(scoped, /Scan scope: Temporary files only/);
   const opening = markup(module.exports.CleanerReviewPreviewDialog, { ...props, state: { phase: 'loading' } });
   assert.match(opening, /role="status">Preparing the review-only file inventory/);
   const failed = markup(module.exports.CleanerReviewPreviewDialog, { ...props, state: { phase: 'failed' } });

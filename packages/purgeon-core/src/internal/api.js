@@ -104,7 +104,19 @@ let confirmUI = null;
 // fresh stop flag, the matching cancel request flips it, and the operation
 // polls it between steps.
 let cleanerRun = null;
-const cleanerReview = createCleanerReviewService({ capture: junk.captureCleanerReview,
+const cleanerCategoryIds = scope => scope === 'usertemp' ? ['usertemp'] : junk.CATEGORIES.map(c => c.id);
+const cleanerReview = createCleanerReviewService({
+  capture: scanId => {
+    const run = cleanerRun;
+    const observation = junk.captureCleanerReview(scanId);
+    const expected = run && cleanerCategoryIds(run.scope);
+    if (!run || run.canceled || run.token !== scanId || expected.length !== observation.categoryIds.length
+      || expected.some((id, index) => id !== observation.categoryIds[index])
+      || observation.candidates.some(row => !expected.includes(row.categoryId))) {
+      throw new Error('Current Cleaner review scope unavailable');
+    }
+    return observation;
+  },
   currentScope: (requestId, scanId) => cleanerRun?.requestId === requestId && !cleanerRun.canceled && cleanerRun.token === scanId });
 const opStops = { measure: null, removeItems: null, cleanSystem: null, diskMap: null, diskScan: null, eraseRun: null, orphanScan: null, restoreRun: null, gamesLoad: null, graphLoad: null, verifyRun: null, healthRun: null };
 const newStop = (name) => (opStops[name] = { stopped: false });
@@ -356,11 +368,16 @@ const handlers = {
   'snapshots:cancel': () => (sys.cancelSnapshot ? sys.cancelSnapshot() : undefined),
   'snapshots:cleanupItems': ({ before, selected }) => snapshots.cleanupItems(before, selected),
   'junk:scan': async (arg = {}) => {
-    const requestId = arg?.requestId ?? crypto.randomUUID();
-    if (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(requestId)) throw new Error('Invalid Cleaner scan request');
+    if (arg === null || typeof arg !== 'object' || Array.isArray(arg)
+      || Object.keys(arg).some(key => !['requestId', 'scope'].includes(key))) throw new Error('Invalid Cleaner scan request');
+    const requestId = Object.hasOwn(arg, 'requestId') ? arg.requestId : crypto.randomUUID();
+    const scope = Object.hasOwn(arg, 'scope') ? arg.scope : 'all';
+    if (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(requestId)
+      || !['all', 'usertemp'].includes(scope)) throw new Error('Invalid Cleaner scan request');
+    // Validate the entire fixed scope before invalidating or starting any scan.
     cleanerReview.invalidate();
     const previous = cleanerRun;
-    const run = { requestId, canceled: false, token: null };
+    const run = { requestId, scope, canceled: false, token: null };
     cleanerRun = run;
     if (previous) {
       previous.canceled = true;
@@ -368,7 +385,9 @@ const handlers = {
         junk.invalidateScan(previous.token);
         sys.cancelScans(previous.token).catch(() => {});
       }
-    }    return junk.scan(Date.now(), {
+    }
+    return junk.scan(Date.now(), {
+      categoryIds: cleanerCategoryIds(scope),
       shouldStop: () => run.canceled || cleanerRun !== run,
       onToken: token => { run.token = token; },
     });
